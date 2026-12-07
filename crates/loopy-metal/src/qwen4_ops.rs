@@ -68,6 +68,14 @@ pub struct Q4oCopyParams {
     pub _pad: [u32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4oArgmaxMergeParams {
+    pub n1: u32,
+    pub n2: u32,
+    pub _pad: [u32; 2],
+}
+
 /// `mode`: 0 RMSNorm `(x * inv_rms) * w`, 1 L2 norm `x / sqrt(sum(x^2) + eps)`.
 /// Weight row for output row `r` is `r % w_rows` (`w_rows = 0`: no weight), which makes grouped
 /// RMSNorm of `res_hc [T][4][2048]` a call with `n_rows = 4T`, `w_rows = 4`.
@@ -447,6 +455,7 @@ impl Qwen4OpsKernels {
     pub fn precompile(&self) -> Result<(), MetalError> {
         for name in [
             "q4o_copy_f32",
+            "q4o_argmax_merge",
             "q4o_norm_rows",
             "q4o_hc_scale_silu",
             "q4o_hc_collapse",
@@ -487,6 +496,29 @@ impl Qwen4OpsKernels {
         cmd.set_view(1, dst);
         cmd.set_bytes(2, &Q4oCopyParams { n, _pad: [0; 3] });
         cmd.dispatch_threadgroups([n.div_ceil(256), 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Argmax of one token over `n1` lm-head partials with vocabulary rows followed by `n2`
+    /// partials whose rows index `ids` (see `Qwen4QuantKernels::lm_head_argmax_partials`).
+    pub fn argmax_merge(
+        &self,
+        cmd: &CommandBatch<'_>,
+        part: &BufferView,
+        n1: u32,
+        n2: u32,
+        ids: &BufferView,
+        out_tok: &BufferView,
+    ) -> Result<(), MetalError> {
+        check_len("argmax_merge", "part", part, (n1 + n2) as usize * 8)?;
+        check_len("argmax_merge", "out_tok", out_tok, 4)?;
+        let pso = self.pso("q4o_argmax_merge")?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, part);
+        cmd.set_view(1, ids);
+        cmd.set_view(2, out_tok);
+        cmd.set_bytes(3, &Q4oArgmaxMergeParams { n1, n2, _pad: [0; 2] });
+        cmd.dispatch_threadgroups([1, 1, 1], [256, 1, 1]);
         Ok(())
     }
 

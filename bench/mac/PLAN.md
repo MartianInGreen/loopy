@@ -732,3 +732,86 @@ After a verify accepts drafts, the MTP KV of the accepted positions has to be re
 | story_gen | 55.10 / 54.92 / 54.73 | 56.66 / 56.69 / 56.27 |
 
 MTP gains 0.9% to 1.4% on the three prompts that accept 75% to 88% of drafts. story_gen accepts 48%, so it refreshes half as often, and gains next to nothing (still above both controls). Off mode does not run this code (long_context off in the first control has two slow runs, 51.0 and 51.5, out of five). Same tokens in all runs, off and mtp1 agree.
+
+### 2026-12-07 11:35 UTC: what barriers cost, and the draft shortlist size
+
+Upper bound for barrier work: `LOOPY_QWEN4_NOBARRIER=1` (timing only, the tokens are garbage) drops every barrier the engine puts between dependent steps, so all ~457 dispatches of a window may overlap. `decode_bench` window times, GPU ms:
+
+| Window | with barriers | no barriers |
+| --- | ---: | ---: |
+| 1 token | 18.2 to 18.5 | 13.8 to 13.9 |
+| 2 tokens | 24.6 to 24.9 | 18.5 to 18.8 |
+
+So the dependent chain leaves about a quarter of the GPU idle. Almost all of those barriers are true dependencies (hc_down then hc_up then the projection, GDN or attention, the output projection, router GEMV then top-k then MoE gate/up then down), so the bound is not reachable by dropping barriers. It is the budget for anything that overlaps work across the chain.
+
+Draft shortlist (`LOOPY_QWEN4_DRAFT_VOCAB`, the leading rows of the output head the MTP draft head scans; verify always scans all 248k), MTP k=1 after the two changes above, tok/s with accepted tokens per step in brackets:
+
+| Rows | draft ms | short_qa | code_refactor | long_context | story_gen |
+| ---: | ---: | --- | --- | --- | --- |
+| 16384 | 1.18 | 71.67 (1.84) | 61.74 (1.62) | 65.84 (1.83) | 58.44 (1.52) |
+| 32768 | 1.29 | 72.38 (1.87) | 64.06 (1.68) | 66.65 (1.85) | 58.24 (1.52) |
+| 49152 (default) | 1.39 | 72.08 (1.87) | 66.33 (1.75) | 67.52 (1.88) | 56.69 (1.48) |
+| all 248320 | 2.75 | 69.35 (1.90) | 66.78 (1.85) | 64.16 (1.88) | 54.36 (1.50) |
+
+Every prompt wants a different size. code_refactor loses 0.1 accepted tokens per step to the 49152 cut (its identifiers have high ids), story_gen accepts more with a smaller list. That points at a shortlist that follows the text rather than a fixed prefix (next entry).
+
+### 2026-12-07 11:35 UTC: cache warm-up dispatches beside compute-only steps (rejected)
+
+The window reads weights at about 125 GB/s of the 200 the box can do, and the no-barrier bound says the chain leaves the GPU idle a quarter of the time. `LOOPY_QWEN4_PREFETCH` puts a `q4o_prefetch` dispatch (one 4-byte read per 128-byte line) in the same barrier segment as a compute-only step, aimed at the next weight kernel: `gdn` warms `ssm_out` during the GDN recurrence, `attn` warms `attn_output` during attention, `moe_dn` warms the 8 routed down experts (ids read on the GPU) and the shared down during gate/up. Screen on short_qa, 3 timed runs each:
+
+| Prefetch | off tok/s | MTP tok/s | 2-token window GPU ms |
+| --- | ---: | ---: | ---: |
+| none | 55.22 | 74.21 | 25.33 / 24.10 |
+| gdn | 57.76 | 71.30 | 24.85 / 25.18 |
+| attn | 54.66 | 71.73 | 24.44 / 24.90 |
+| moe_dn | 54.46 | 71.48 | 24.80 / 25.07 |
+| all three | 54.34 | 70.64 | 25.01 / 25.25 |
+| none | 54.87 | 71.99 | 24.59 / 24.86 |
+
+No site helps and all three together are the slowest. The gdn off number (57.76) comes from a 3-run set spread from 52.2 to 58.0 and its MTP run is below both controls. The warm-up reads either land in a cache too small to hold them until use, or compete with the weight kernels for bandwidth. The kernel and knob stay out of the default path. Note also the spread between the two controls (74.2 against 72.0 MTP), larger than in earlier jobs; the other agent's builds share the VM's CPUs, so every verdict here rests on adjacent controls.
+
+### 2026-12-07 12:10 UTC: draft head scans the shortlist plus the context's own tokens (accepted)
+
+`DraftCtx` keeps a copy of the output-head rows of every prompt and output token whose id lies past the shortlist (byte copies of `output.weight` rows, up to 4096, reset per sequence). The MTP draft head runs `lm_head_argmax` stage 1 over the shortlist and over the copied rows into one partials buffer, then `q4o_argmax_merge` maps the copied rows' partials back to their vocabulary ids and picks the max (ties to the lower id, like the full head). Verify still scans all 248320 rows, so the tokens cannot change. With the context rows in, the shortlist can shrink: the default goes from 49152 to 32768 rows. The kernel suite checks the merge against the GPU logits argmax over the union.
+
+First screen (job e5_ctx, MTP k=1 tok/s, two controls at 49152 without context rows):
+
+| Setting | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| control | 71.76 | 66.23 | 67.10 | 56.36 |
+| ctx + 49152 | 72.75 | 66.16 | 66.98 | 57.07 |
+| ctx + 16384 | 71.34 | 65.94 | 67.58 | 59.04 |
+| ctx + 32768 | 73.17 | 65.51 | 67.27 | 58.74 |
+| control | 71.74 | 66.13 | 67.09 | 56.42 |
+
+Repeat of the winner (job e57, C/X/C/X/C plus one more X from the next A/B):
+
+| Run | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| control | 71.75 | 66.17 | 67.06 | 56.41 |
+| ctx + 32768 | 73.28 | 67.70 | 67.33 | 58.91 |
+| control | 71.81 | 66.20 | 67.14 | 56.39 |
+| ctx + 32768 | 73.20 | 65.56 | 67.34 | 58.77 |
+| control | 71.89 | 66.24 | 67.22 | 56.51 |
+| ctx + 32768 | 73.25 | 65.48 | 67.30 | 58.74 |
+
+short_qa +2.0%, story_gen +4.2%, long_context +0.2%, all above every control. code_refactor is bimodal: one set at 67.70, three at 65.5, so about 1% under the controls. Its accepted tokens per step go from 1.75 to 1.73, because its output has only 9 tokens past id 49152 and the smaller prefix costs a few drafts. Mean over the four prompts +1.3%. The draft costs 1.25 to 1.30 ms against 1.37 to 1.41 before. Accepted: the one loss is inside 3% and the mean gain repeats in four sets.
+
+### 2026-12-07 12:10 UTC: MTP refresh of the accepted row beside the verify head (rejected)
+
+Idea: in a k=1 step the MTP refresh of verify row 0 (h of `cur`, token d1) does not depend on the verify head, so it could run beside it in its own encoder of the verify command buffer (second scratch, `LOOPY_QWEN4_MTP_SPEC_REFRESH`). On accept the next draft then skips the refresh row. First a direct test of encoder overlap (`class_bench` classes `ovl_serial` and `ovl`): the HC chain of all layers followed by the router chain on other buffers, in one encoder or in two encoders of one command buffer.
+
+| n | one encoder | two encoders |
+| ---: | ---: | ---: |
+| 1 | 4.557 ms | 4.536 ms |
+| 2 | 7.848 ms | 7.794 ms |
+
+Two concurrent encoders in one command buffer run one after the other on this GPU (0.5% apart). The A/B (job e57, on top of the context rows) agrees:
+
+| Run | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| spec refresh | 72.14 | 64.41 | 66.31 | 57.67 |
+| control | 73.25 | 65.48 | 67.30 | 58.74 |
+| spec refresh | 72.14 | 64.46 | 66.30 | 57.72 |
+
+1.5% slower on every prompt: the extra encoder costs its own start and the refresh row runs serially anyway, while the merged refresh row in the next draft window was nearly free. Code removed; `CommandBatch::split_encoder` and the `ovl` classes stay as the measurement.

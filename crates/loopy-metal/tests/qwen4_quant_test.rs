@@ -865,6 +865,50 @@ fn lm_head_argmax_and_logits() {
         let gap = best64.1 - lg[tok16[t] as usize] as f64;
         assert!(gap.abs() < 1e-3, "argmax t{t}: gpu {} f64 {}", tok16[t], best64.0);
     }
+    // Prefix scan plus rows copied out of the vocabulary (the MTP draft head's context rows):
+    // two stage-1 partial sets merged by `q4o_argmax_merge` give the argmax of the GPU logits over
+    // the union, with vocabulary ids. The best row past the prefix is always in the copied set, so
+    // the copied rows win for some tokens and the id remap is exercised.
+    {
+        let ops = loopy_metal::qwen4_ops::Qwen4OpsKernels::new(Arc::new(PipelineCache::new(c.dev.clone())));
+        let rb = ty.row_bytes(d);
+        let n1 = 5000usize;
+        let mut copied_wins = 0;
+        for t in 0..6 {
+            let lg = &log16[t * vocab..(t + 1) * vocab];
+            let tail_best = (n1..vocab).fold(n1, |b, v| if lg[v] > lg[b] { v } else { b }) as u32;
+            let mut extra: Vec<u32> = (0..36u32).map(|i| 5003 + i * 397).collect();
+            if !extra.contains(&tail_best) {
+                extra.push(tail_best);
+            }
+            let mut ew = Vec::with_capacity(extra.len() * rb);
+            for &id in &extra {
+                ew.extend_from_slice(&w[id as usize * rb..(id as usize + 1) * rb]);
+            }
+            let ewv = Q4Weight { view: c.bytes(&ew), ty };
+            let ids = c.u32s(&extra);
+            let xv = c.f32s(&x[t * d..(t + 1) * d]);
+            let part = c.zeros(Qwen4QuantKernels::lm_head_scratch_bytes(1, vocab as u32));
+            let out = c.zeros(16);
+            c.run(|cmd| {
+                let a = c.k.lm_head_argmax_partials(cmd, &wv, d as u32, &xv, &part, n1 as u32).unwrap();
+                let p2 = part.slice(a as usize * 8, part.len - a as usize * 8);
+                let b = c.k.lm_head_argmax_partials(cmd, &ewv, d as u32, &xv, &p2, extra.len() as u32).unwrap();
+                assert_eq!(b, (extra.len() as u32).div_ceil(16));
+                cmd.memory_barrier_buffers();
+                ops.argmax_merge(cmd, &part, a, b, &ids, &out).unwrap();
+            });
+            let mut best = 0usize;
+            for v in (1..n1).chain(extra.iter().map(|&e| e as usize)) {
+                if lg[v] > lg[best] || (lg[v] == lg[best] && v < best) {
+                    best = v;
+                }
+            }
+            copied_wins += (best >= n1) as usize;
+            assert_eq!(read_u32(&out, 1)[0] as usize, best, "prefix + copied rows argmax t{t}");
+        }
+        assert!(copied_wins > 0, "no token picked a copied row");
+    }
     // Prefix scan (shortlist hook).
     let (tokp, _) = run(2, &x[..2 * d], 1000);
     for t in 0..2 {

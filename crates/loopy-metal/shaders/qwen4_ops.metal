@@ -140,6 +140,54 @@ kernel void q4o_copy_f32(
 }
 
 // ---------------------------------------------------------------------------
+// Argmax over two sets of lm-head stage-1 partials `(f32 bits, row)`: `n1` pairs whose rows are
+// vocabulary ids, then `n2` pairs whose rows index `ids` (rows copied out of the vocabulary).
+// Ties go to the lower id. One threadgroup of 256 threads, one token.
+// ---------------------------------------------------------------------------
+
+struct Q4oArgmaxMergeParams {
+    uint n1;
+    uint n2;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline bool q4o_better(float v, uint i, float bv, uint bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+kernel void q4o_argmax_merge(
+    device const uint* part [[buffer(0)]],
+    device const uint* ids [[buffer(1)]],
+    device uint* out_tok [[buffer(2)]],
+    constant Q4oArgmaxMergeParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float bvs[256];
+    threadgroup uint bis[256];
+    float bv = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = tid; i < p.n1 + p.n2; i += 256u) {
+        float v = as_type<float>(part[2u * i]);
+        uint id = part[2u * i + 1u];
+        if (i >= p.n1) id = ids[id];
+        if (q4o_better(v, id, bv, bi)) { bv = v; bi = id; }
+    }
+    bvs[tid] = bv;
+    bis[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            float v = bvs[tid + s];
+            uint id = bis[tid + s];
+            if (q4o_better(v, id, bvs[tid], bis[tid])) { bvs[tid] = v; bis[tid] = id; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out_tok[0] = bis[0] == 0xFFFFFFFFu ? 0u : bis[0];
+}
+
+// ---------------------------------------------------------------------------
 // Norms: RMSNorm (optionally grouped: weight row = row % w_rows) and L2 norm.
 // RMS: out = (x * (1 / sqrt(sum(x^2) / dim + eps))) * w. L2: out = x * (1 / sqrt(sum(x^2) + eps)).
 // One threadgroup of 256 threads per row.
