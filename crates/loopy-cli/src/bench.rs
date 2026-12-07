@@ -1088,6 +1088,9 @@ fn execute_qwen4_bench(
             if prof {
                 qwen4_profiler_range(false);
             }
+            if batch_engine.shared_prefills > 0 {
+                eprintln!("[loopy] batch {b}: {} of {} slots copied an identical prompt's prefill", batch_engine.shared_prefills, b);
+            }
             let eff_gb_s = if stats.decode_gpu_ms > 0.0 {
                 let steps = (stats.decode_tokens as f64) / (b as f64);
                 (steps * active_bytes) / (stats.decode_gpu_ms * 1e6)

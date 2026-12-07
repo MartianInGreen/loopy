@@ -679,6 +679,55 @@ impl MetalQwen4Engine {
         Ok(())
     }
 
+    /// Makes sequence `dst` an exact copy of sequence `src` (recurrent and PLE states, attention
+    /// caches, history, position). Used to share the prefill of an identical prompt between batch
+    /// slots: the copy decodes exactly as `src` would. Nothing may be in flight for either.
+    pub(crate) fn copy_seq(&mut self, src: usize, dst: usize) -> Result<()> {
+        if src == dst {
+            return Ok(());
+        }
+        self.drain_inflight()?;
+        if self.seqs[dst].kv_cap != self.seqs[src].kv_cap {
+            let cfg = self.weights.config().clone();
+            let with_mtp = self.seqs[dst].mtp_qsa.is_some();
+            let dev = self.device.clone();
+            let cap = self.seqs[src].kv_cap;
+            self.seqs[dst].alloc_kv(&dev, &cfg, cap, with_mtp)?;
+        }
+        let copy = |a: &BufferView, b: &BufferView| {
+            assert_eq!(a.len, b.len);
+            // Safety: both views are in bounds of shared buffers and no GPU work is in flight.
+            unsafe { std::ptr::copy_nonoverlapping(a.buffer.contents_ptr().add(a.offset), b.buffer.contents_ptr().add(b.offset), a.len) };
+        };
+        let (s, d) = if src < dst {
+            let (l, r) = self.seqs.split_at_mut(dst);
+            (&l[src], &mut r[0])
+        } else {
+            let (l, r) = self.seqs.split_at_mut(src);
+            (&r[0], &mut l[dst])
+        };
+        copy(&s.state_buf.full_view(), &d.state_buf.full_view());
+        for (a, b) in s.qsa.iter().zip(d.qsa.iter()) {
+            if let (Some(a), Some(b)) = (a, b) {
+                copy(&a.k, &b.k);
+                copy(&a.v, &b.v);
+                copy(&a.k_raw, &b.k_raw);
+                copy(&a.k_pool, &b.k_pool);
+            }
+        }
+        if let (Some(a), Some(b)) = (&s.mtp_qsa, &d.mtp_qsa) {
+            copy(&a.k, &b.k);
+            copy(&a.v, &b.v);
+            copy(&a.k_raw, &b.k_raw);
+            copy(&a.k_pool, &b.k_pool);
+        }
+        d.parity = s.parity;
+        d.history = s.history.clone();
+        d.seq_len = s.seq_len;
+        d.shape = s.shape;
+        Ok(())
+    }
+
     fn drain_inflight(&mut self) -> Result<()> {
         for p in self.inflight.drain(..) {
             p.wait()?;

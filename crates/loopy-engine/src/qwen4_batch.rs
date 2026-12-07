@@ -29,6 +29,8 @@ pub struct BatchQwen4Engine {
     eng: MetalQwen4Engine,
     max_batch: usize,
     config: BatchEngineConfig,
+    /// Slots of the last `generate_batch_greedy` that copied an identical prompt's prefill.
+    pub shared_prefills: usize,
 }
 
 impl BatchQwen4Engine {
@@ -38,7 +40,7 @@ impl BatchQwen4Engine {
         let eng_cfg = EngineConfig { profile: config.profile, initial_full_kv_capacity: max_ctx, ..EngineConfig::default() };
         let chunk = env_usize("LOOPY_QWEN4_BATCH_PREFILL_CHUNK", DEFAULT_BATCH_PREFILL_CHUNK);
         let eng = MetalQwen4Engine::build(weights, eng_cfg, max_batch, 256, max_ctx, false, false, chunk)?;
-        Ok(Self { eng, max_batch, config })
+        Ok(Self { eng, max_batch, config, shared_prefills: 0 })
     }
 
     pub fn weights(&self) -> &Arc<Qwen4Weights> {
@@ -130,6 +132,7 @@ impl BatchQwen4Engine {
             }
         }
         let n_req = prompts.len();
+        self.shared_prefills = 0;
         let is_stop = |tok: u32| -> Option<StopReason> {
             if eos_token_id == Some(tok) {
                 Some(StopReason::Eos)
@@ -157,6 +160,11 @@ impl BatchQwen4Engine {
         if sjf {
             admit.sort_by_key(|&i| prompts[i].len());
         }
+        // Identical prompts admitted before the next decode step share one prefill: the later
+        // slot gets an exact copy of the first slot's state (LOOPY_QWEN4_BATCH_SHARE=0 prefills
+        // every slot). A donor is only valid until the batch steps, which advances its state.
+        let share = std::env::var("LOOPY_QWEN4_BATCH_SHARE").map_or(true, |v| v.trim() != "0");
+        let mut donors: Vec<(usize, usize, u32)> = Vec::new(); // (request, slot, first token)
         let mut next_req = 0usize;
         let mut active: Vec<(usize, usize, u32)> = Vec::with_capacity(self.max_batch);
         let mut free_slots: Vec<usize> = (0..self.max_batch).rev().collect();
@@ -169,22 +177,35 @@ impl BatchQwen4Engine {
                 let req = admit[next_req];
                 next_req += 1;
                 let t_pf = Instant::now();
-                self.ensure_slot_capacity(slot, prompts[req].len() + max_tokens + SLOT_KV_SLACK)?;
-                let pf = self.prefill_slot(slot, prompts[req], chunk_size, SamplingMode::Greedy)?;
+                let donor = donors.iter().find(|&&(r, _, _)| prompts[r] == prompts[req]).copied();
+                let first = if let Some((_, dslot, tok)) = donor {
+                    self.eng.copy_seq(dslot, slot)?;
+                    self.shared_prefills += 1;
+                    tok
+                } else {
+                    self.ensure_slot_capacity(slot, prompts[req].len() + max_tokens + SLOT_KV_SLACK)?;
+                    let pf = self.prefill_slot(slot, prompts[req], chunk_size, SamplingMode::Greedy)?;
+                    if share {
+                        donors.push((req, slot, pf.next_token_id));
+                    }
+                    pf.next_token_id
+                };
                 prefill_wall_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
                 let st = &mut streams[req];
                 st.slot = slot;
                 st.ttft_ms = run_start.elapsed().as_secs_f64() * 1000.0;
-                let first = pf.next_token_id;
                 if let Some(r) = is_stop(first) {
                     st.finished = true;
                     st.stop_reason = r;
                     free_slots.push(slot);
+                    // The next request may reuse the slot, so it can no longer be a donor.
+                    donors.retain(|d| d.1 != slot);
                 } else {
                     st.generated.push(first);
                     if st.generated.len() >= max_tokens {
                         st.finished = true;
                         free_slots.push(slot);
+                        donors.retain(|d| d.1 != slot);
                     } else {
                         active.push((slot, req, first));
                     }
@@ -193,6 +214,7 @@ impl BatchQwen4Engine {
             if active.is_empty() {
                 break;
             }
+            donors.clear();
             let step_in: Vec<(usize, u32)> = active.iter().map(|&(s, _, t)| (s, t)).collect();
             let out = self.step_batch(&step_in)?;
             decode_wall_ms += out.wall_ms;
