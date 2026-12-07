@@ -719,3 +719,16 @@ The MTP step used to be strictly serial: commit the draft, wait, read the draft 
 | story_gen | 54.79 / 56.28 / 54.88 | 27.0 / 26.3 | 27.0 / 26.5 |
 
 +2.4% to +2.7% on every prompt, the same tokens in all three runs. The CPU gap was smaller than I expected (wall was only 0.3 ms above GPU in the control); most of the gain shows up as lower GPU time per step, which fits the GPU starting the next command buffer without going idle between them.
+
+### 2026-12-07 11:30 UTC: MTP refresh and the next draft as one MTP window (accepted)
+
+After a verify accepts drafts, the MTP KV of the accepted positions has to be rewritten with the trunk's hidden states. That was a separate 1-row MTP pass (about 15 dependent dispatches) at the start of the next draft's command buffer, before the 1-row draft pass. Now (`LOOPY_QWEN4_MTP_MERGE`, default on) the refresh rows and the first draft row run as one MTP window of `accepted + 1` rows at consecutive positions, and the draft head runs on the last row only. Row t of a window has the bits of a 1-row pass (the decode kernel contract), so the drafts and the output do not change.
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 54.79 / 55.02 / 54.84 | 71.21 / 72.08 / 71.13 |
+| code_refactor | 54.07 / 54.18 / 54.04 | 65.75 / 66.33 / 65.49 |
+| long_context | 53.36 / 51.39 / 51.36 | 66.65 / 67.52 / 66.52 |
+| story_gen | 55.10 / 54.92 / 54.73 | 56.66 / 56.69 / 56.27 |
+
+MTP gains 0.9% to 1.4% on the three prompts that accept 75% to 88% of drafts. story_gen accepts 48%, so it refreshes half as often, and gains next to nothing (still above both controls). Off mode does not run this code (long_context off in the first control has two slow runs, 51.0 and 51.5, out of five). Same tokens in all runs, off and mtp1 agree.

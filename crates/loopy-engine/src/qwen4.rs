@@ -494,6 +494,9 @@ pub struct MetalQwen4Engine {
     /// MTP steps queue the draft and the verify window's layers before the PLE layer back to
     /// back, and encode the rest of the window while the GPU runs them (`LOOPY_QWEN4_SPEC_PIPE`).
     spec_pipe: bool,
+    /// The MTP refresh of accepted rows and the next draft row run as one MTP window
+    /// (`LOOPY_QWEN4_MTP_MERGE`).
+    mtp_merge: bool,
     /// GPU ms of the MTP steps of the current generation (drafts and verify windows).
     spec_gpu_ms: f64,
 }
@@ -608,6 +611,7 @@ impl MetalQwen4Engine {
             step_timing: env_flag("LOOPY_QWEN4_STEP_TIMING"),
             spec_pipe: std::env::var("LOOPY_QWEN4_SPEC_PIPE").map_or(true, |v| v.trim() != "0"),
             spec_gpu_ms: 0.0,
+            mtp_merge: std::env::var("LOOPY_QWEN4_MTP_MERGE").map_or(true, |v| v.trim() != "0"),
         })
     }
 
@@ -1308,7 +1312,7 @@ impl MetalQwen4Engine {
     }
 
     /// MTP layer (`blk.40`) over `n` pairs `(tok_src[i], h_src[i])` at MTP positions `pos..` of
-    /// sequence 0. With `head`, the draft argmax of every row goes to `head[i]`. Leaves the MTP
+    /// sequence 0. With `head`, the draft argmax of the last row goes to `head[0]`. Leaves the MTP
     /// `h_nextn` of each row in `res_hc`.
     fn enc_mtp(&self, cmd: &mut CommandBatch<'_>, tok_src: &BufferView, h_src: &BufferView, n: usize, pos: usize, head: Option<&BufferView>) -> Result<()> {
         let mw = self.weights.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("model has no MTP layer".into()))?;
@@ -1351,18 +1355,56 @@ impl MetalQwen4Engine {
         self.enc_hc_pre(cmd, &lw.hc_ffn, 0, n, mode, "mtp_hc")?;
         self.enc_moe(cmd, &lw.moe, n, mode)?;
         if let Some(out) = head {
-            self.enc_hc_pre(cmd, &mw.hc_head, 0, n, Mode::Seq, "mtp_head")?;
-            let cur = rows(&self.s.cur, 0, n, d);
+            self.enc_hc_pre(cmd, &mw.hc_head, n - 1, 1, Mode::Seq, "mtp_head")?;
+            let cur = rows(&self.s.cur, n - 1, 1, d);
             let w = self.weights.output.q4w();
-            self.q.lm_head_argmax(cmd, &w, d as u32, &cur, d as u32, &self.s.lm_scratch, out, n as u32, self.draft_rows)?;
+            self.q.lm_head_argmax(cmd, &w, d as u32, &cur, d as u32, &self.s.lm_scratch, out, 1, self.draft_rows)?;
             self.step(cmd, 2, "mtp_lm")?;
+        }
+        Ok(())
+    }
+
+    /// Encodes the pending verify bookkeeping and a `k`-token MTP draft chain after `draft[0]`,
+    /// from MTP position `start`, writing the drafts to `draft[1..=k]`. With `mtp_merge`, a
+    /// pending MTP refresh of the accepted rows and the first draft row run as one MTP window
+    /// (`T = accepted + 1`); row `t` of a window has the bits of a 1-row pass, so the drafts do not
+    /// change.
+    fn enc_draft_chain(&self, cmd: &mut CommandBatch<'_>, draft: &BufferView, start: usize, k: usize) -> Result<()> {
+        let hcd = self.cfg().hc_dim();
+        let ms = self.s.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("MTP buffers not allocated".into()))?;
+        let merge = match self.pending.refresh {
+            Some((p, na)) if self.mtp_merge && p + na == start && na == self.h_draft_row && na < QWEN4_METAL_MAX_WINDOW => Some(na),
+            _ => None,
+        };
+        let mut h_row = rows(&ms.h_saved, self.h_draft_row, 1, hcd);
+        let mut j0 = 0;
+        if let Some(na) = merge {
+            self.enc_pending_parts(cmd, true, false)?;
+            // Rows 0..na are the refresh pairs (h_saved[i], accepted[i]) and row na the first
+            // draft pair (h_saved[na], cur); their tokens sit contiguously in `mtp.tok`.
+            let cur = Self::read_u32(draft, 0, 1);
+            Self::write_u32(&ms.tok, na, &cur);
+            let n = na + 1;
+            self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, start - na, Some(&draft.slice(4, 4)))?;
+            h_row = rows(&self.s.res_hc, na, 1, hcd);
+            j0 = 1;
+        } else {
+            self.enc_pending(cmd)?;
+        }
+        for j in j0..k {
+            let h = if j == j0 { h_row.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
+            self.enc_mtp(cmd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
         }
         Ok(())
     }
 
     /// Encodes the verify bookkeeping left by `commit_verify_replay` (replay, then MTP refresh).
     fn enc_pending(&self, cmd: &mut CommandBatch<'_>) -> Result<()> {
-        if let Some(n_keep) = self.pending.replay {
+        self.enc_pending_parts(cmd, true, true)
+    }
+
+    fn enc_pending_parts(&self, cmd: &mut CommandBatch<'_>, do_replay: bool, do_refresh: bool) -> Result<()> {
+        if let Some(n_keep) = self.pending.replay.filter(|_| do_replay) {
             let cfg = self.cfg();
             let sq = &self.seqs[0];
             let p_new = sq.parity;
@@ -1420,7 +1462,7 @@ impl MetalQwen4Engine {
             }
             self.step(cmd, nd, "replay")?;
         }
-        if let Some((pos, n)) = self.pending.refresh {
+        if let Some((pos, n)) = self.pending.refresh.filter(|_| do_refresh) {
             let ms = self.s.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("MTP buffers not allocated".into()))?;
             let hcd = self.cfg().hc_dim();
             self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, pos, None)?;
@@ -2045,18 +2087,13 @@ impl MetalQwen4Engine {
         if start + k > self.seqs[0].kv_cap {
             return Ok(Vec::new());
         }
-        let hcd = self.cfg().hc_dim();
-        let (draft, h0) = {
+        let draft = {
             let ms = self.s.mtp.as_ref().unwrap();
             Self::write_u32(&ms.draft, 0, &[cur_tok]);
-            (ms.draft.clone(), rows(&ms.h_saved, self.h_draft_row, 1, hcd))
+            ms.draft.clone()
         };
         let mut cmd = self.begin("qwen4_mtp_draft")?;
-        self.enc_pending(&mut cmd)?;
-        for j in 0..k {
-            let h = if j == 0 { h0.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
-            self.enc_mtp(&mut cmd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
-        }
+        self.enc_draft_chain(&mut cmd, &draft, start, k)?;
         self.spec_gpu_ms += self.finish(cmd.commit_async()?)?;
         self.pending = PendingCommit::default();
         self.mtp_kv_len = start + 1;
@@ -2081,21 +2118,17 @@ impl MetalQwen4Engine {
         let hcd = self.cfg().hc_dim();
         let n_layers = self.cfg().n_trunk_layers;
         let split = self.ple_layer.min(n_layers);
-        let (draft, h0, h_saved) = {
+        let (draft, h_saved) = {
             let ms = self.s.mtp.as_ref().unwrap();
             Self::write_u32(&ms.draft, 0, &[cur]);
-            (ms.draft.clone(), rows(&ms.h_saved, self.h_draft_row, 1, hcd), ms.h_saved.clone())
+            (ms.draft.clone(), ms.h_saved.clone())
         };
         let dev = self.device.clone();
         let wts = self.weights.clone();
         let rs = wts.residency_set();
         let prof = self.profiling;
         let mut cd = begin_cb(&dev, rs, prof, "qwen4_mtp_draft")?;
-        self.enc_pending(&mut cd)?;
-        for j in 0..k {
-            let h = if j == 0 { h0.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
-            self.enc_mtp(&mut cd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
-        }
+        self.enc_draft_chain(&mut cd, &draft, start, k)?;
         let pd = cd.commit_async()?;
         self.pending = PendingCommit::default();
         self.mtp_kv_len = start + 1;
