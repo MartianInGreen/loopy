@@ -179,7 +179,7 @@ Where decode time goes, from knock-out runs (`bench/mac/jobs/qwen4_skip_profile.
 | router (80) | 1.06 | 6% |
 | QSA prep + attention (20) | 0.63 | 3% |
 
-Leaving GDN out made the token slower, probably because the garbage inputs downstream got more expensive, so it has no row. At about 23 us in the microbench, its 30 dispatches cost about 0.7 ms. The HC kernels move about 232 MB per token, which is 1.2 ms at 200 GB/s, but they take 4.35 ms. MoE moves about 0.46 GB, 2.3 ms at 200 GB/s, but takes 4.46 ms. Those two are the first targets.
+Leaving GDN out made the token slower, probably because the garbage inputs downstream got more expensive, so it has no row. At about 23 us in the microbench, its 30 dispatches cost about 0.7 ms. The HC kernels move about 232 MB per token, which is 1.2 ms at 200 GB/s, but they take 4.35 ms. MoE moves about 0.4 GB, 2.0 ms at 200 GB/s, but takes 4.46 ms. Those two are the first targets.
 
 Prefill profile for long_context (3029 tokens, one command buffer per stage via `LOOPY_QWEN4_PROFILE=1`, so only the shares are meaningful): moe_gate_up 22%, moe_down 12%, hc_attn 12%, gdn_proj (qkvz GEMM) 12%, qsa_attn 7%, hc_ffn 6%, gdn 4%, ssm_out 4.5%.
 
