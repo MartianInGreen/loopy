@@ -517,10 +517,18 @@ fn barrier_sweep() {
         }
         (skip, nb)
     };
-    // Engine knob `route:<0|1>`; the default is restored before each config.
+    // Kernel knobs: `attn:<keys per load step>`, `route:<0|1>`; the defaults are restored before each config.
+    let attn0 = e.debug_kernels_mut().1.attn_unroll;
     let route0 = e.route_in_gate_up;
     let set_knobs = |e: &mut MetalQwen4Engine, c: &str| {
         e.route_in_gate_up = route0;
+        let (_, o) = e.debug_kernels_mut();
+        o.attn_unroll = attn0;
+        for part in c.split('+') {
+            if let Some(x) = part.strip_prefix("attn:") {
+                o.attn_unroll = x.parse().unwrap();
+            }
+        }
         for part in c.split('+') {
             if let Some(x) = part.strip_prefix("route:") {
                 e.route_in_gate_up = x == "1";

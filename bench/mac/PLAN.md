@@ -1082,3 +1082,18 @@ Two A/Bs of `LOOPY_QWEN4_ROUTE_GU=0` against `=1` (C X C X C, MTP mean of 4 prom
 | fx_route2 | 67.24 | 67.39 | 67.14 | 67.45 | 67.24 | 53.36 / 53.82 | |
 
 The first control's 67.94 comes from one short_qa run at 77.04 (the known short_qa outlier; its other runs are 74.2 to 74.3). Per-prompt MTP medians favour the candidate on all four prompts in both runs (+0.2 to +0.5%), off mode +0.9%, tg128 +0.9%. Small and consistent. Made the default.
+
+### 2026-12-07 20:12 UTC: decode attention loads 4 keys before using them (accepted)
+
+The ops bench put `q4o_qsa_attn` at 45 to 55 us per dispatch whatever the key count (4.7 GB/s at 128 keys), so it is bound by latency, not bytes: a simdgroup walks its keys one at a time, and each key's K row load, `simd_sum` and V row load wait on the one before. The kernel body is now a template over U, the keys whose K and V rows are loaded before any of them is used. The per-key arithmetic and the key order do not change, so every U gives the same bits (`qsa_attn_unroll_same_bits` checks U=4 against U=1 on dense windows of 1 to 16 tokens and a sparse window at position 2200).
+
+Ops bench, us per call (L keys, T tokens): U=1 56 / 55 / 86 / 187 / 267 for L=128, 512, 2048, 2048 T=4, 8000; U=4 53 / 49 / 76 / 224 / not run; U=8 55 / 61 / 91 / 283 / 297. Sweep on short_qa: U=4 -0.09 to -0.13 ms per 1-token window and -0.14 to -0.21 per 2-token window, U=8 about half that.
+
+Two A/Bs of `LOOPY_Q4O_ATTN_U=1` against `=4` (C X C X C, MTP mean of 4 prompts per process):
+
+| Run | C | X | C | X | C | off C / X | 2-token window C / X ms | tg128 C / X |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| fx_attn4 | 67.23 | 68.05 | 67.16 | 68.11 | 67.16 | 53.24 / 54.50 | 24.54 / 24.06 | 55.4 / 56.1 |
+| fx_attn4b | 67.74 | 68.12 | 67.18 | 68.10 | 67.11 | 53.30 / 54.41 | 24.56 / 24.05 | 55.5 / 56.1 |
+
+MTP +1.3% (all four prompts, short_qa 74.3 to 75.4, story_gen 59.7 to 60.7), off mode +2.1%, tg128 +1.1%. The second run also covered prefill (pp128 / 512 / 2048: 486.8 / 557.9 / 543.5 against 487.1 / 557.3 / 543.9, unchanged since prefill uses the tiled kernel) and batch (b=8 122.2 to 125.8, b=16 115.8 to 119.8 tok/s, step hashes identical). The window gains 0.5 ms, three times the sweep's estimate: the sweep times windows right after a 36-token prefill, while decode_bench averages windows over 128 generated tokens on all four prompts. Made the default.

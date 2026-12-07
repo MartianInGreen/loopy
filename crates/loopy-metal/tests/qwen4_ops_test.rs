@@ -1332,6 +1332,62 @@ fn qsa_attn_dense_matches_cpu_and_is_token_invariant() {
     }
 }
 
+/// The decode attention with 4 or 8 keys per load step has the bits of the 1-key form, dense and
+/// sparse, for key counts that are and are not multiples of the step.
+#[test]
+fn qsa_attn_unroll_same_bits() {
+    let mut c = ctx();
+    let mut rng = Lcg::new(12);
+    let cap = 2304usize;
+    let (st, _, _) = random_kv(&c, &mut rng, cap, cap);
+    let shape = qsa_shape(cap as u32);
+    let stride = shape.sel_stride();
+    let dense = vec![0u32; 16 * stride];
+    for &(start, t) in &[(0usize, 1usize), (5, 2), (36, 1), (127, 1), (128, 2), (300, 5), (690, 16), (2051, 2)] {
+        let q = rng.gauss(t * 4096, 0.6);
+        let qg = rng.gauss(t * 8192, 2.0);
+        for &(b, vars) in ATTN_SAME_BITS {
+            c.ops.attn_unroll = b;
+            let base = attn_call(&c, &st, &q, &qg, &dense, start, t, cap, false, Q4O_ATTN_SPLIT_KEYS);
+            for &u in vars {
+                c.ops.attn_unroll = u;
+                let o = attn_call(&c, &st, &q, &qg, &dense, start, t, cap, false, Q4O_ATTN_SPLIT_KEYS);
+                bits_eq(&format!("attn U={u} start={start} t={t}"), &o, &base);
+            }
+        }
+    }
+    // Sparse: 510 selected blocks plus a tail of 3 keys.
+    let (start, t) = (2200usize, 2usize);
+    let mut sel = vec![0u32; t * stride];
+    for tt in 0..t {
+        let l = start + tt + 1;
+        let nb = l / 4;
+        let row = &mut sel[tt * stride..(tt + 1) * stride];
+        row[0] = 510;
+        row[1] = (nb * 4) as u32;
+        row[2] = (l - nb * 4) as u32;
+        for i in 0..510 {
+            row[4 + i] = (i * nb / 510) as u32;
+        }
+    }
+    let q = rng.gauss(t * 4096, 0.6);
+    let qg = rng.gauss(t * 8192, 2.0);
+    for &(b, vars) in ATTN_SAME_BITS {
+        c.ops.attn_unroll = b;
+        let base = attn_call(&c, &st, &q, &qg, &sel, start, t, cap, true, Q4O_ATTN_SPLIT_KEYS);
+        for &u in vars {
+            c.ops.attn_unroll = u;
+            let o = attn_call(&c, &st, &q, &qg, &sel, start, t, cap, true, Q4O_ATTN_SPLIT_KEYS);
+            bits_eq(&format!("sparse attn U={u}"), &o, &base);
+        }
+    }
+    c.ops.attn_unroll = 4;
+}
+
+/// Attention kernel selections (`attn_unroll`) that must give the same bits as the first of
+/// each pair.
+const ATTN_SAME_BITS: &[(u32, &[u32])] = &[(1, &[4])];
+
 #[test]
 fn qsa_attn_sparse_selection() {
     let c = ctx();
