@@ -1135,3 +1135,25 @@ Job `sl1`, decode_bench mtp1 with the gate on, C X1 X2 C X1 X2 C with X1 = `LOOP
 (The first control's short_qa 77.52 is one fast process; the other two agree with job `gate2`.) Halving the shortlist saves about 0.12 ms of draft and costs short_qa 2% of acceptance (1.91 to 1.87 tokens per step) and story_gen 1.5%. Both sizes lose on the mean. 32768 stays. Tokens the same in all runs.
 
 That is five levers in a row after the gate that lost or stayed in noise (pair form, gate refinements, skipping the draft after a gated step, suffix extension, smaller shortlist), which is this track's stop rule.
+
+### 2026-12-07 22:40 UTC: SPEC track STATUS
+
+Branch `qwen4-d3-spec` on `a8481f0`, box dir `~/loopy-sp`. One accepted change: the confidence gate on the MTP verify (`a3fa75f`), default `p:0.3`. Everything else tried in this track lost or stayed in noise and is logged above.
+
+MTP k=1 decode, decode_bench medians, short_qa / code_refactor / long_context / story_gen (job `gate2`, adjacent controls in one lock):
+
+| | short_qa | code_refactor | long_context | story_gen | mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| before (median of 3 controls) | 74.64 | 66.66 | 68.40 | 59.83 | 67.38 |
+| after (2 runs) | 74.83 / 74.78 | 66.79 / 67.02 | 68.57 / 68.74 | 62.62 / 62.56 | 68.20 / 68.28 |
+| final head (job `spfinal`) | 74.76 | 66.62 | 68.80 | 62.59 | 68.19 |
+
+`--spec auto` on the final head: 74.64 / 66.58 / 68.69 / 62.54 (68.11). Accept length per verified step 1.91 / 1.74 / 1.92 / 1.69; gated steps are no longer counted as rejected drafts. The 1-token window (18.2 to 18.6 ms GPU), the 2-token window (24.5 to 24.7 ms) and the draft (1.25 to 1.31 ms wall) did not change; the gain is all in policy.
+
+Everything else on the final head (job `spfinal`, same box, compared with the merge measurements above): plain decode (off) 54.79 / 53.79 / 51.24 / 54.78, mean 53.65 against 53.64 to 53.73 for this session's pre-gate controls; tg128 55.2 / 55.7 / 55.6 (55.5 at the merge); pp128 / pp512 / pp2048 486 / 557 / 551 (486 / 557 / 541). Against a build of the base `a8481f0` in one lock (`dir_ab.sh sp_base_ab`, base tree in `~/loopy-sp/target/base`, medians): tg128 55.6 against 55.6; batch_step_bench batch 8 122.5 against 122.7 tok/s and batch 16 117.1 against 116.7, token hashes identical (`1add4d0679699fa2`, `f2d6b953809d6484`). The single batch run in `spfinal` (117.0 at batch 8) was one slow process.
+
+Gates on the final head (job `spfinal`): kernel suites pass (19 quant, 15 ops). `qwen4_spec_parity.sh` body for off, mtp1 and auto: all three give the same 128 tokens on all 4 prompts, f64 first divergence 92 / none / none / 107 (code_refactor and long_context agree 128/128). `qwen4_batch_parity.sh` body: batch 8 8/8 and batch 16 16/16 slots match single-stream. No weights changed; f32 activations and accumulation throughout; the gate only picks the window length, and a 1-row window is the plain decode step.
+
+Rejected: gated k=2 and k=3 (log replay never beats k=1), full-vocabulary draft head (0.5% to 2.6% more acceptance for 1.45 ms), the MoE pair form for 2-token windows (-0.1% to -0.2%, kernel removed), gate refinements (within 0.1% in replay), skipping the draft after a gated step (a skip would drop a good draft 3 times in 4), suffix extension past the MTP draft (under 1% on the mean at best), and a 16384- or 24576-row shortlist (-0.9%).
+
+Where it stops. A verified step is 25.5 ms wall: draft 1.42, part A 0.45, part B 23.5 GPU ms. A gated one is 19.9 ms. In this track's scope: the policy has no variant left in the log worth more than 0.1%; the draft's shortlist head is 0.3 to 0.4 ms (1.5% of a step) and cutting it costs more acceptance than it saves; the rest of the draft is one MTP layer of trunk kernels. The second token of a window costs 5.4 to 5.9 ms, of which hc is 2.3 ms (kernel track, not touched here) and the MoE 3.0 ms. The MoE part is mostly the extra distinct experts the second token reads; the part a shared read could save is at most 0.5 ms (2% of a step), and the barrier-bound chain did not let the pair form reach it. So what is left in this track is under 2% of the step per lever. The bigger levers are outside it: hc at 2 rows, and per-dispatch latency in the MoE kernels at 1 and 2 rows (78 to 104 GB/s against 200).
