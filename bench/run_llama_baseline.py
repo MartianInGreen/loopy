@@ -59,6 +59,11 @@ def main() -> int:
         default=[128, 256],
         help="Generation token lengths to capture for end-to-end prompts",
     )
+    parser.add_argument(
+        "--builtin-mtp",
+        action="store_true",
+        help="Run draft-mtp from the model's own nextn layers (Qwen4) instead of an --assistant GGUF",
+    )
     parser.add_argument("--skip-bench", action="store_true")
     parser.add_argument("--skip-mtp", action="store_true")
     parser.add_argument("--skip-ngram", action="store_true")
@@ -166,7 +171,7 @@ def main() -> int:
     modes_to_run = ["none"]
     if not args.skip_ngram:
         modes_to_run.append("ngram-simple")
-    if not args.skip_mtp and args.assistant.exists():
+    if not args.skip_mtp and (args.builtin_mtp or args.assistant.exists()):
         modes_to_run.append("draft-mtp")
 
     modes_out: dict[str, Any] = {}
@@ -183,7 +188,7 @@ def main() -> int:
         mode_runs: dict[str, list[dict[str, Any]]] = {}
         with LlamaServerSession(
             model_path=args.model,
-            assistant_path=args.assistant if mode == "draft-mtp" else None,
+            assistant_path=args.assistant if (mode == "draft-mtp" and not args.builtin_mtp) else None,
             spec_mode=mode,
             draft_len=args.draft_len,
             ctx_size=args.ctx_size,
@@ -248,7 +253,7 @@ def main() -> int:
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "llama_version": llama_ver,
         "model": str(args.model),
-        "assistant_model": str(args.assistant) if args.assistant.exists() else None,
+        "assistant_model": "builtin" if args.builtin_mtp else (str(args.assistant) if args.assistant.exists() else None),
         "draft_len": args.draft_len,
         "ctx_size": args.ctx_size,
         "synthetic": synthetic,
