@@ -132,6 +132,9 @@ struct Scratch {
     res_hc: BufferView,
     hc_li: BufferView,
     inv: BufferView,
+    /// Normed `res_hc` and `SiLU(hc_li[..n_lr])` of the decode HC path, `[16][hc_dim]` / `[16][n_lr]`.
+    hc_xn: BufferView,
+    hc_lo: BufferView,
     cur: BufferView,
     qkvz: BufferView,
     ba: BufferView,
@@ -231,6 +234,8 @@ impl Scratch {
             res_hc: f(c * hcd, "q4_res_hc")?,
             hc_li: f(c * li_stride, "q4_hc_li")?,
             inv: f(c * hc, "q4_inv")?,
+            hc_xn: f(w * hcd, "q4_hc_xn")?,
+            hc_lo: f(w * cfg.hc_low_rank, "q4_hc_lo")?,
             cur: f(c * d, "q4_cur")?,
             qkvz: f(c * qkvz_w, "q4_qkvz")?,
             ba: f(c * ba_w, "q4_ba")?,
@@ -441,6 +446,10 @@ pub struct MetalQwen4Engine {
     moe_token_max: usize,
     /// hc_up_collapse reads the inverse RMS hc_down wrote (`LOOPY_QWEN4_HC_INV=0` recomputes it).
     hc_inv_buf: bool,
+    /// Windows of 2..=16 tokens run HC as hc_norm + hc_down_xn + hc_up_xn with this many rows per
+    /// half (0: always the fused hc_down/hc_up_collapse pair, which one token keeps using). Both
+    /// give the same bits. `LOOPY_QWEN4_HC_XN`.
+    hc_xn_rows: u32,
 }
 
 impl MetalQwen4Engine {
@@ -539,6 +548,7 @@ impl MetalQwen4Engine {
             exact_prefill_max: env_usize("LOOPY_QWEN4_EXACT_PREFILL", 0),
             moe_token_max: env_usize("LOOPY_QWEN4_MOE_TOKEN_MAX", 3),
             hc_inv_buf: std::env::var("LOOPY_QWEN4_HC_INV").map_or(true, |v| v.trim() != "0"),
+            hc_xn_rows: env_usize("LOOPY_QWEN4_HC_XN", 1) as u32,
         })
     }
 
@@ -690,6 +700,18 @@ impl MetalQwen4Engine {
         let cur = rows(&s.cur, t0, n, d);
         let nt = n as u32;
         match self.op_mode(mode, "hc") {
+            Mode::Seq if self.hc_xn_rows > 0 && (2..=QWEN4_METAL_MAX_WINDOW).contains(&n) => {
+                // Scratch rows 0..n (the window may start past row 16 when a prefill runs its head).
+                let xn = rows(&s.hc_xn, 0, n, hcd);
+                let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
+                let inv = rows(&s.inv, t0, n, 4);
+                self.q.hc_norm(cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
+                self.step(cmd, 1, stage)?;
+                self.q.hc_down_xn(cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows)?;
+                self.step(cmd, 1, stage)?;
+                self.q.hc_up_xn(cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
+                self.step(cmd, 1, stage)?;
+            }
             Mode::Seq => {
                 // hc_down hands its inverse RMS to hc_up_collapse (same bits as recomputing it).
                 let inv = self.hc_inv_buf.then(|| rows(&s.inv, t0, n, 4));
@@ -1509,6 +1531,16 @@ impl MetalQwen4Engine {
             };
             for lw in self.weights.layers.iter().take(cfg.n_trunk_layers) {
                 for hc in [&lw.hc_attn, &lw.hc_ffn] {
+                    if class == "hcx" {
+                        let xn = rows(&s.hc_xn, 0, n, hcd);
+                        let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
+                        self.q.hc_norm(&cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
+                        bar(&cmd, 1, &mut nd);
+                        self.q.hc_down_xn(&cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows.max(1))?;
+                        bar(&cmd, 1, &mut nd);
+                        self.q.hc_up_xn(&cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
                     if class == "hc_down" || class == "hc" {
                         self.q.hc_down_inv(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, Some(&inv))?;
                         bar(&cmd, 1, &mut nd);

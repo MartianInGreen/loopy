@@ -305,3 +305,30 @@ Per-class time for one token across all 40 layers, in ms (2-token window in brac
 | LM head | 1.99 (2.15) | 1.99 (2.15) |
 
 An empty kernel costs 2.3 to 2.7 us per dispatch with the barrier and 0.9 us without it. The decode step has about 457 dispatches, so barriers and kernel tails cost about 3.3 ms of the 18.5. Every decode kernel moves 250K to 320K weights per microsecond whatever the quant type, so the kernels are bound by instruction issue more than by bytes: about 3.24 G weights per token gives 10.8 ms of kernel time at that rate, close to the 11.3 ms the bytes alone need at 200 GB/s. The 2-token window costs 1.43x mostly in HC (+3.1 ms) and MoE (+3.1 ms), which scale with the token count, while the dense projections only add 12%.
+
+### 2026-12-07 06:12 UTC: HC knock-outs and hc_up from hc_li (rejected)
+
+Timing-only knock-outs of `hc_down`: skipping the inverse RMS saves 0.23 ms per token (2.13 to 1.90 ms), skipping the GEMV leaves 0.78 ms. So the HC GEMVs themselves are the cost, and the fused on-the-fly RMSNorm of the input costs little at 1 token but scales with the token count.
+
+`LOOPY_Q4_HCUP_DIRECT=1` fed `hc_up_collapse` the SiLU of `hc_li` through a new activation source instead of staging it in threadgroup memory. Same bits, slower: hc_up 1.96 ms against 1.44 at 1 token, 4.18 against 3.36 at 2, and MTP decode fell 1 to 2% (short_qa 63.80, code_refactor 65.22). Removed.
+
+### 2026-12-07 06:24 UTC: byte-vector conversion and xor signs in the dequant (rejected)
+
+`LOOPY_Q4_FASTDQ=1` converted the 4 grid bytes with one `uchar4` conversion and applied signs by xor of the float sign bits. Same bits, but MoE gate/up went from 2.6 to 3.6 ms per token and decode from 53 to 49.7 tok/s on code_refactor. The compiler already does well with the shift-and-mask form. Removed.
+
+### 2026-12-07 06:44 UTC: decode HC through a normalized copy for verify windows (accepted)
+
+`hc_down` computes RMSNorm on the fly for every weight block it reads, once per token, and `hc_up_collapse` does it again. For windows of 2 to 16 tokens the engine now runs HC as three kernels: `q4q_hc_norm` writes the normalized `res_hc` rows and the inverse RMS once, `q4q_hc_down_xn` runs the GEMV over that copy and also writes `SiLU(hc_li[..n_lr])`, and `q4q_hc_up_xn` runs the up GEMV and the collapse. The arithmetic of each value is the one `hc_down` + `hc_up_collapse` use, so the outputs are bitwise equal; `hc_down_and_up_collapse` in `qwen4_quant_test.rs` checks that for 1, 2, 3, 4, 8 and 16 tokens and 1, 2 and 4 rows per half. One token keeps the fused pair, because the extra dispatch makes the three-kernel form slower there (HC 3.9 to 4.0 ms against 3.65). `LOOPY_QWEN4_HC_XN=0` turns it off, the default is 1 row per half.
+
+Class bench, HC per token: 6.03 ms against 6.74 for a 2-token window, 9.63 against 11.27 for 4 tokens.
+
+Control, candidate, control (5 timed runs each, tok/s medians):
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 53.80 / 53.76 / 53.57 | 64.19 / 66.86 / 64.18 |
+| code_refactor | 52.87 / 52.83 / 52.85 | 65.54 / 68.00 / 65.29 |
+| long_context | 50.59 / 50.43 / 50.34 | 60.14 / 62.58 / 60.31 |
+| story_gen | 53.40 / 53.45 / 53.59 | 50.76 / 53.03 / 50.72 |
+
+MTP decode gains 3.8% to 4.5% on every prompt, off mode is within 0.3%. The 2-token window goes from 27.3 to 25.8 ms (1.43x to 1.36x a 1-token forward), the 3-token window from 38.4 to 35.6 ms. All three runs emit the baseline tokens.

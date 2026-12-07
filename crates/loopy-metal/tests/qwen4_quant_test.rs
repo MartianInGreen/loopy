@@ -438,6 +438,26 @@ fn hc_down_and_up_collapse() {
                 assert_bits_eq(&li_n[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_inv {ty:?} T{n_tok} t{t}"));
                 assert_bits_eq(&cur_n[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_inv {ty:?} T{n_tok} t{t}"));
             }
+            // The hoisted-norm path (hc_norm -> hc_down_xn -> hc_up_xn) gives the same bits too,
+            // for every rows-per-half choice.
+            for rph in [1u32, 2, 4] {
+                let (hc_li, cur, inv) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16));
+                let (xn, lo) = (c.zeros(n_tok * hc_dim * 4), c.zeros(n_tok * 256 * 4));
+                c.run(|cmd| {
+                    c.k.hc_norm(cmd, &resv, &nwv, &xn, &inv, &shape, n_tok as u32).unwrap();
+                    cmd.memory_barrier_buffers();
+                    let wd = Q4Weight { view: wdv.clone(), ty };
+                    c.k.hc_down_xn(cmd, &xn, &wd, &hc_li, &lo, n_out as u32, &shape, n_tok as u32, rph).unwrap();
+                    cmd.memory_barrier_buffers();
+                    let wu = Q4Weight { view: wuv.clone(), ty };
+                    c.k.hc_up_xn(cmd, &xn, &lo, &wu, &cur, d as u32, &shape, n_tok as u32).unwrap();
+                });
+                let (li_x, cur_x) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
+                for t in 0..n_tok {
+                    assert_bits_eq(&li_x[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_xn {ty:?} T{n_tok} r{rph} t{t}"));
+                    assert_bits_eq(&cur_x[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_xn {ty:?} T{n_tok} r{rph} t{t}"));
+                }
+            }
         }
         for t in [0usize, 4, 15] {
             let (li1, cur1) = run(1, &res[t * hc_dim..(t + 1) * hc_dim]);

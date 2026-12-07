@@ -1056,7 +1056,7 @@ struct Q4qHcParams {
     float eps;
     float scale;         // 1 / n_streams
     uint inv_buf;        // 1: hc_down also writes inv_rms [T][4], hc_up_collapse reads it
-    uint _pad1;
+    uint r;              // rows per half of q4q_hc_down_xn (1, 2 or 4)
     uint _pad2;
 };
 
@@ -1245,6 +1245,167 @@ kernel void q4q_hc_up_collapse(
     else q4q_hc_up_body<Q, Q4Q_NT>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCU_CALL)
 #undef Q4Q_HCU_CALL
+}
+
+// ----------------------------------------------------------------------------
+// Decode HC with the grouped RMSNorm hoisted out of the GEMVs (bitwise equal to q4q_hc_down +
+// q4q_hc_up_collapse with inv_buf): q4q_hc_norm writes xn = (res * inv) * nw and inv once per
+// token, q4q_hc_down_xn reads xn as a plain activation and also writes lo = SiLU(hc_li[0..n_lr]),
+// q4q_hc_up_xn reads lo and xn. No threadgroup staging, no barriers, no per-threadgroup RMS.
+// ----------------------------------------------------------------------------
+
+// Grid (n_streams, 8, T) of 32 threads: stream s, chunk c of d / 8 elements, token t.
+kernel void q4q_hc_norm(
+    device const float* res [[buffer(0)]],
+    device const float* nw [[buffer(1)]],
+    device float* xn [[buffer(2)]],
+    device float* inv_out [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint s = tgp.x, c = tgp.y, t = tgp.z;
+    device const float* x = res + t * p.res_tok_stride + s * p.d;
+    // Same function and arguments as q4q_hc_inv_group (simdgroup s, stream s).
+    float inv = q4q_inv_rms(x, p.d, lane, p.eps);
+    if (c == 0u && lane == 0u) inv_out[t * 4u + s] = inv;
+    uint chunk = p.d >> 3;
+    device float* o = xn + t * p.res_tok_stride + s * p.d;
+    device const float* w = nw + s * p.d;
+    for (uint i = c * chunk + lane * 4u; i < (c + 1u) * chunk; i += 128u) {
+        float4 v = *(device const float4*)(x + i);
+        float4 wv = *(device const float4*)(w + i);
+        float4 y = v * inv; // Q4qXsNorm: (x * inv) * w
+        *(device float4*)(o + i) = y * wv;
+    }
+}
+
+template <uint QT, uint NT, uint R>
+inline void q4q_hc_down_xn_body(
+    device const uchar* w, device const float* xn, device float* hc_li, device float* lo,
+    constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
+    threadgroup const uint* grid, threadgroup float* part)
+{
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint ks = p.ks;
+    uint kidx = hid % ks;
+    uint rg = hid / ks;
+    uint rows_per_tg = R * (8u / ks);
+    uint row0 = tg * rows_per_tg + rg * R;
+    device const uchar* rp[R];
+    for (uint r = 0u; r < R; ++r) rp[r] = w + min(row0 + r, p.n_out - 1u) * p.row_bytes;
+    uint nblk = (p.n_streams * p.d) >> 8;
+    for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
+        uint nt = min(NT, p.n_tok - t0);
+        Q4qXs<NT> xs;
+        xs.base = xn;
+        for (uint t = 0u; t < NT; ++t) xs.off[t] = min(t0 + t, p.n_tok - 1u) * p.res_tok_stride;
+        float acc[R * NT];
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, R>(rp, kidx, ks, nblk, xs, nt, sub, grid, acc);
+        q4q_reduce<R, NT>(acc, ks, hid, sub, part);
+        if (kidx == 0u && sub == 0u) {
+            for (uint r = 0u; r < R; ++r) {
+                uint row = row0 + r;
+                if (row >= p.n_out) continue;
+                for (uint t = 0u; t < NT; ++t) {
+                    if (t >= nt) continue;
+                    float v = p.scale * acc[r * NT + t];
+                    hc_li[(t0 + t) * p.hc_li_stride + row] = v;
+                    if (row < p.n_lr) lo[(t0 + t) * p.n_lr + row] = q4q_silu(v);
+                }
+            }
+        }
+    }
+}
+
+kernel void q4q_hc_down_xn(
+    device const uchar* w [[buffer(0)]],
+    device const float* xn [[buffer(1)]],
+    device float* hc_li [[buffer(2)]],
+    device float* lo [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8u * 4u * Q4Q_NT];
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCDX_NT(Q, NTV)                                                                          \
+    if (p.r == 1u) q4q_hc_down_xn_body<Q, NTV, 1u>(w, xn, hc_li, lo, p, tg, sgid, lane, grid, part);  \
+    else if (p.r == 2u) q4q_hc_down_xn_body<Q, NTV, 2u>(w, xn, hc_li, lo, p, tg, sgid, lane, grid, part); \
+    else q4q_hc_down_xn_body<Q, NTV, 4u>(w, xn, hc_li, lo, p, tg, sgid, lane, grid, part);
+#define Q4Q_HCDX_CALL(Q)                                                                             \
+    if (FC_N_TOK == 1u) { Q4Q_HCDX_NT(Q, 1u) }                                                       \
+    else if (FC_N_TOK == 2u) { Q4Q_HCDX_NT(Q, 2u) }                                                  \
+    else if (FC_N_TOK == 4u) { Q4Q_HCDX_NT(Q, 4u) }                                                  \
+    else { Q4Q_HCDX_NT(Q, Q4Q_NT) }
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDX_CALL)
+#undef Q4Q_HCDX_CALL
+#undef Q4Q_HCDX_NT
+}
+
+// Each half owns one output column j (4 rows, one per stream), a threadgroup 8 columns.
+template <uint QT, uint NT>
+inline void q4q_hc_up_xn_body(
+    device const uchar* w, device const float* xn, device const float* lo, device float* cur,
+    constant Q4qHcParams& p, uint tg, uint sgid, uint lane, threadgroup const uint* grid)
+{
+    const uint R = 4u; // r = s
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint j = tg * 8u + hid;
+    device const uchar* rp[R];
+    for (uint s = 0u; s < 4u; ++s) rp[s] = w + (s * p.d + j) * p.row_bytes;
+    uint nblk = p.n_lr >> 8;
+    for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
+        uint nt = min(NT, p.n_tok - t0);
+        Q4qXs<NT> xs;
+        xs.base = lo;
+        for (uint t = 0u; t < NT; ++t) xs.off[t] = min(t0 + t, p.n_tok - 1u) * p.n_lr;
+        float acc[R * NT];
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, R>(rp, 0u, 1u, nblk, xs, nt, sub, grid, acc);
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = q4q_red16(acc[i]);
+        if (sub == 0u) {
+            for (uint t = 0u; t < NT; ++t) {
+                if (t >= nt) continue;
+                device const float* xt = xn + (t0 + t) * p.res_tok_stride;
+                float sum = 0.0f;
+                for (uint s = 0u; s < 4u; ++s) {
+                    float g = acc[s * NT + t];
+                    float prod = xt[s * p.d + j] * q4q_sigmoid(g);
+                    sum = sum + prod;
+                }
+                cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+            }
+        }
+    }
+}
+
+kernel void q4q_hc_up_xn(
+    device const uchar* w [[buffer(0)]],
+    device const float* xn [[buffer(1)]],
+    device const float* lo [[buffer(2)]],
+    device float* cur [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCUX_CALL(Q)                                                                         \
+    if (FC_N_TOK == 1u) q4q_hc_up_xn_body<Q, 1u>(w, xn, lo, cur, p, tg, sgid, lane, grid);         \
+    else if (FC_N_TOK == 2u) q4q_hc_up_xn_body<Q, 2u>(w, xn, lo, cur, p, tg, sgid, lane, grid);    \
+    else if (FC_N_TOK == 4u) q4q_hc_up_xn_body<Q, 4u>(w, xn, lo, cur, p, tg, sgid, lane, grid);    \
+    else q4q_hc_up_xn_body<Q, Q4Q_NT>(w, xn, lo, cur, p, tg, sgid, lane, grid);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCUX_CALL)
+#undef Q4Q_HCUX_CALL
 }
 
 // ============================================================================
