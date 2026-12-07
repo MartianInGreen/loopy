@@ -1,6 +1,7 @@
 pub mod chat_template;
 pub mod error;
 pub mod gguf;
+pub mod iq_grids;
 pub mod pack;
 pub mod quant;
 #[cfg(any(test, feature = "test-utils"))]
@@ -20,8 +21,9 @@ pub use pack::{
 };
 pub use quant::{
     dequantize_row, dequantize_row_bf16, dequantize_row_f16, dequantize_row_f32,
-    dequantize_row_mxfp4, dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_0,
-    dequantize_row_q4_1, dequantize_row_q4_k, dequantize_row_q5_0, dequantize_row_q6_k,
+    dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq3_xxs, dequantize_row_mxfp4,
+    dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_0, dequantize_row_q4_1,
+    dequantize_row_q4_k, dequantize_row_q5_0, dequantize_row_q5_k, dequantize_row_q6_k,
     dequantize_row_q8_0, dequantize_tensor_to_f32, dot_row_f32, e8m0_to_fp32_half,
     get_scale_min_k4, quantize_row, quantize_row_bf16, quantize_row_f16, quantize_row_mxfp4,
     quantize_row_q4_0, quantize_row_q4_1, quantize_row_q4_k, quantize_row_q5_0, quantize_row_q6_k,

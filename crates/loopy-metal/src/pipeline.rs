@@ -24,7 +24,11 @@ pub enum QuantType {
     Q2K = 10,
     Q3K = 11,
     Q4K = 12,
+    Q5K = 13,
     Q6K = 14,
+    IQ2XS = 17,
+    IQ3XXS = 18,
+    IQ2S = 22,
     BF16 = 30,
 }
 
@@ -38,7 +42,11 @@ impl QuantType {
             10 => Ok(Self::Q2K),
             11 => Ok(Self::Q3K),
             12 => Ok(Self::Q4K),
+            13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            17 => Ok(Self::IQ2XS),
+            18 => Ok(Self::IQ3XXS),
+            22 => Ok(Self::IQ2S),
             30 => Ok(Self::BF16),
             other => Err(MetalError::UnsupportedQuantType(other)),
         }
@@ -48,7 +56,14 @@ impl QuantType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q6K => 256,
+            Self::Q2K
+            | Self::Q3K
+            | Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::IQ2XS
+            | Self::IQ3XXS
+            | Self::IQ2S => 256,
         }
     }
 
@@ -61,7 +76,11 @@ impl QuantType {
             Self::Q2K => 84,
             Self::Q3K => 110,
             Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::IQ2XS => 74,
+            Self::IQ3XXS => 98,
+            Self::IQ2S => 82,
         }
     }
 
@@ -90,6 +109,10 @@ pub enum ShaderSuite {
     Prefill,
     Assistant,
     QuantPacked,
+    /// Qwen4 weight kernels (agent QUANT): `shaders/qwen4_quant.metal`, `src/qwen4_quant.rs`.
+    Qwen4Quant,
+    /// Qwen4 non-weight kernels (agent OPS): `shaders/qwen4_ops.metal`, `src/qwen4_ops.rs`.
+    Qwen4Ops,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,10 +176,14 @@ static SRC_LM_HEAD: &str = include_str!("../shaders/lm_head.metal");
 static SRC_PREFILL: &str = include_str!("../shaders/prefill.metal");
 static SRC_ASSISTANT: &str = include_str!("../shaders/assistant.metal");
 static SRC_QUANT_PACKED: &str = include_str!("../shaders/quant_packed.metal");
+static SRC_QWEN4_QUANT: &str = include_str!("../shaders/qwen4_quant.metal");
+static SRC_QWEN4_OPS: &str = include_str!("../shaders/qwen4_ops.metal");
+
+const N_SUITES: usize = 10;
 
 pub struct PipelineCache {
     device: MetalDevice,
-    libs: [OnceLock<Retained<ProtocolObject<dyn MTLLibrary>>>; 8],
+    libs: [OnceLock<Retained<ProtocolObject<dyn MTLLibrary>>>; N_SUITES],
     pipelines: Mutex<HashMap<PipelineKey, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
 
@@ -194,6 +221,8 @@ impl PipelineCache {
             ShaderSuite::Prefill => 5,
             ShaderSuite::Assistant => 6,
             ShaderSuite::QuantPacked => 7,
+            ShaderSuite::Qwen4Quant => 8,
+            ShaderSuite::Qwen4Ops => 9,
         }
     }
 
@@ -207,6 +236,8 @@ impl PipelineCache {
             ShaderSuite::Prefill => "prefill.metal",
             ShaderSuite::Assistant => "assistant.metal",
             ShaderSuite::QuantPacked => "quant_packed.metal",
+            ShaderSuite::Qwen4Quant => "qwen4_quant.metal",
+            ShaderSuite::Qwen4Ops => "qwen4_ops.metal",
         }
     }
 
@@ -220,7 +251,16 @@ impl PipelineCache {
             ShaderSuite::Prefill => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_PREFILL}"),
             ShaderSuite::Assistant => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_ASSISTANT}"),
             ShaderSuite::QuantPacked => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_QUANT_PACKED}"),
+            ShaderSuite::Qwen4Quant => format!("{SRC_COMMON}\n{SRC_QWEN4_QUANT}"),
+            ShaderSuite::Qwen4Ops => format!("{SRC_COMMON}\n{SRC_QWEN4_OPS}"),
         }
+    }
+
+    /// Qwen4 suites compile without fast math: no reassociation or implicit FMA contraction
+    /// and precise transcendentals, so decode, verify and the CPU reference agree closely and
+    /// the 1-token and n-token variants of a kernel produce the same bits.
+    fn suite_is_precise(suite: ShaderSuite) -> bool {
+        matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops)
     }
 
     fn get_or_compile_library(
@@ -234,8 +274,13 @@ impl PipelineCache {
         let src = Self::suite_source(suite);
         let ns_src = NSString::from_str(&src);
         let opts = MTLCompileOptions::new();
-        opts.setMathMode(MTLMathMode::Fast);
-        opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        if Self::suite_is_precise(suite) {
+            opts.setMathMode(MTLMathMode::Safe);
+            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        } else {
+            opts.setMathMode(MTLMathMode::Fast);
+            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        }
         let lib = self
             .device
             .raw()
@@ -248,7 +293,7 @@ impl PipelineCache {
         Ok(self.libs[idx].get().unwrap())
     }
 
-    /// Precompile all 8 MSL shader libraries eagerly (optional warm-up at model load).
+    /// Precompile all MSL shader libraries eagerly (optional warm-up at model load).
     pub fn precompile_all(&self) -> Result<(), MetalError> {
         for suite in [
             ShaderSuite::Quant,
@@ -259,6 +304,8 @@ impl PipelineCache {
             ShaderSuite::Prefill,
             ShaderSuite::Assistant,
             ShaderSuite::QuantPacked,
+            ShaderSuite::Qwen4Quant,
+            ShaderSuite::Qwen4Ops,
         ] {
             self.get_or_compile_library(suite)?;
         }

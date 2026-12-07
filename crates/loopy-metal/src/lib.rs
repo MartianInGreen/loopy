@@ -6,6 +6,10 @@ pub mod device;
 pub mod error;
 pub mod kernels;
 pub mod pipeline;
+/// Qwen4 non-weight kernels (agent OPS). See docs/qwen4_metal_port.md.
+pub mod qwen4_ops;
+/// Qwen4 weight kernels (agent QUANT). See docs/qwen4_metal_port.md.
+pub mod qwen4_quant;
 
 pub use buffer::{align_down, align_up, BufferView, MetalBuffer, MmapWeightBacking};
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, ProfileReport, StageStats};

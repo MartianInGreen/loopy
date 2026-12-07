@@ -2,6 +2,7 @@ use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
+use crate::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
 
 /// Exact GGML tensor data type discriminants matching `enum ggml_type` in `ggml.h`.
 #[allow(non_camel_case_types)]
@@ -199,7 +200,11 @@ impl GgmlType {
                 | Self::Q2_K
                 | Self::Q3_K
                 | Self::Q4_K
+                | Self::Q5_K
                 | Self::Q6_K
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ3_XXS
                 | Self::BF16
                 | Self::MXFP4
         )
@@ -563,6 +568,172 @@ pub fn dequantize_row_mxfp4(src: &[u8], dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Q5_K: 176 bytes / 256 elements = `f16 d`, `f16 dmin`, `u8 scales[12]`, `u8 qh[32]`, `u8 qs[128]`.
+/// Port of ggml `dequantize_row_q5_K`.
+pub fn dequantize_row_q5_k(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::Q5_K, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 176..(b + 1) * 176];
+        dequantize_block_q5_k(blk, &mut dst[b * 256..(b + 1) * 256]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dequantize_block_q5_k(blk: &[u8], out: &mut [f32]) {
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+    let scales = &blk[4..16];
+    let qh = &blk[16..48];
+    let qs = &blk[48..176];
+    for g in 0..4 {
+        let (sc1, m1) = get_scale_min_k4(2 * g, scales);
+        let (sc2, m2) = get_scale_min_k4(2 * g + 1, scales);
+        let d1 = d * (sc1 as f32);
+        let min1 = dmin * (m1 as f32);
+        let d2 = d * (sc2 as f32);
+        let min2 = dmin * (m2 as f32);
+        let u1 = 1u8 << (2 * g);
+        let u2 = 2u8 << (2 * g);
+        let ql = &qs[g * 32..g * 32 + 32];
+        for l in 0..32 {
+            let lo = (ql[l] & 0x0F) + if qh[l] & u1 != 0 { 16 } else { 0 };
+            let hi = (ql[l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 };
+            out[g * 64 + l] = d1 * (lo as f32) - min1;
+            out[g * 64 + 32 + l] = d2 * (hi as f32) - min2;
+        }
+    }
+}
+
+#[inline]
+fn kmask(j: usize) -> u8 {
+    1u8 << j
+}
+
+/// IQ2_XS: 74 bytes / 256 elements = `f16 d`, `u16 qs[32]`, `u8 scales[8]`.
+/// Each `qs` entry is a 9-bit index into `IQ2XS_GRID` plus a 7-bit index into `KSIGNS_IQ2XS`.
+/// Port of ggml `dequantize_row_iq2_xs`.
+pub fn dequantize_row_iq2_xs(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::IQ2_XS, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 74..(b + 1) * 74];
+        dequantize_block_iq2_xs(blk, &mut dst[b * 256..(b + 1) * 256]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dequantize_block_iq2_xs(blk: &[u8], out: &mut [f32]) {
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let scales = &blk[66..74];
+    for ib32 in 0..8 {
+        let db = [
+            d * (0.5f32 + (scales[ib32] & 0x0F) as f32) * 0.25f32,
+            d * (0.5f32 + (scales[ib32] >> 4) as f32) * 0.25f32,
+        ];
+        for l in 0..4 {
+            let o = 2 + 2 * (4 * ib32 + l);
+            let q = u16::from_le_bytes([blk[o], blk[o + 1]]);
+            let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+            let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+            let dl = db[l / 2];
+            for j in 0..8 {
+                let v = dl * grid[j] as f32;
+                out[ib32 * 32 + l * 8 + j] = if signs & kmask(j) != 0 { -v } else { v };
+            }
+        }
+    }
+}
+
+/// IQ2_S: 82 bytes / 256 elements = `f16 d`, `u8 qs[32]`, `u8 signs[32]`, `u8 qh[8]`,
+/// `u8 scales[8]`. Grid index = `qs[l] | (qh bits << 8)` into the 1024-entry `IQ2S_GRID`.
+/// Port of ggml `dequantize_row_iq2_s`.
+pub fn dequantize_row_iq2_s(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::IQ2_S, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 82..(b + 1) * 82];
+        dequantize_block_iq2_s(blk, &mut dst[b * 256..(b + 1) * 256]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dequantize_block_iq2_s(blk: &[u8], out: &mut [f32]) {
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let qs = &blk[2..34];
+    let signs = &blk[34..66];
+    let qh = &blk[66..74];
+    let scales = &blk[74..82];
+    for ib32 in 0..8 {
+        let db = [
+            d * (0.5f32 + (scales[ib32] & 0x0F) as f32) * 0.25f32,
+            d * (0.5f32 + (scales[ib32] >> 4) as f32) * 0.25f32,
+        ];
+        for l in 0..4 {
+            let dl = db[l / 2];
+            let idx = qs[4 * ib32 + l] as usize | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+            let grid = IQ2S_GRID[idx].to_le_bytes();
+            let s = signs[4 * ib32 + l];
+            for j in 0..8 {
+                let v = dl * grid[j] as f32;
+                out[ib32 * 32 + l * 8 + j] = if s & kmask(j) != 0 { -v } else { v };
+            }
+        }
+    }
+}
+
+/// IQ3_XXS: 98 bytes / 256 elements = `f16 d`, `u8 qs[64]` (grid indices),
+/// `u32 scales_and_signs[8]` (4-bit scale in the top nibble, four 7-bit sign indices below).
+/// Port of ggml `dequantize_row_iq3_xxs`.
+pub fn dequantize_row_iq3_xxs(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::IQ3_XXS, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 98..(b + 1) * 98];
+        dequantize_block_iq3_xxs(blk, &mut dst[b * 256..(b + 1) * 256]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dequantize_block_iq3_xxs(blk: &[u8], out: &mut [f32]) {
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let qs = &blk[2..66];
+    let ss = &blk[66..98];
+    for ib32 in 0..8 {
+        let aux = u32::from_le_bytes([
+            ss[4 * ib32],
+            ss[4 * ib32 + 1],
+            ss[4 * ib32 + 2],
+            ss[4 * ib32 + 3],
+        ]);
+        let db = d * (0.5f32 + (aux >> 28) as f32) * 0.5f32;
+        for l in 0..4 {
+            let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+            let g1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+            let g2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+            let o = ib32 * 32 + l * 8;
+            for j in 0..4 {
+                let v1 = db * g1[j] as f32;
+                let v2 = db * g2[j] as f32;
+                out[o + j] = if signs & kmask(j) != 0 { -v1 } else { v1 };
+                out[o + j + 4] = if signs & kmask(j + 4) != 0 { -v2 } else { v2 };
+            }
+        }
+    }
+}
+
+/// Dequantizes one 256-element block of a type in `{Q5_K, IQ2_XS, IQ2_S, IQ3_XXS}`.
+#[inline]
+fn dequantize_block_256(ty: GgmlType, blk: &[u8], out: &mut [f32]) {
+    match ty {
+        GgmlType::Q5_K => dequantize_block_q5_k(blk, out),
+        GgmlType::IQ2_XS => dequantize_block_iq2_xs(blk, out),
+        GgmlType::IQ2_S => dequantize_block_iq2_s(blk, out),
+        GgmlType::IQ3_XXS => dequantize_block_iq3_xxs(blk, out),
+        _ => unreachable!("dequantize_block_256: {ty:?}"),
+    }
+}
+
 pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     match ty {
         GgmlType::F32 => dequantize_row_f32(src, dst),
@@ -575,7 +746,11 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q2_K => dequantize_row_q2_k(src, dst),
         GgmlType::Q3_K => dequantize_row_q3_k(src, dst),
         GgmlType::Q4_K => dequantize_row_q4_k(src, dst),
+        GgmlType::Q5_K => dequantize_row_q5_k(src, dst),
         GgmlType::Q6_K => dequantize_row_q6_k(src, dst),
+        GgmlType::IQ2_XS => dequantize_row_iq2_xs(src, dst),
+        GgmlType::IQ2_S => dequantize_row_iq2_s(src, dst),
+        GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(src, dst),
         GgmlType::MXFP4 => dequantize_row_mxfp4(src, dst),
         _ => Err(GgufError::UnsupportedQuantType(ty)),
     }
@@ -848,6 +1023,20 @@ pub fn dot_row_f32(ty: GgmlType, weight_row: &[u8], x: &[f32]) -> Result<f32> {
                     sum_q += q0 * xv[j] + q1 * xv[j + 16];
                 }
                 acc += d * sum_q;
+            }
+        }
+        GgmlType::Q5_K | GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS => {
+            // Dequantize one block exactly to f32, then dot it with x.
+            let ts = ty.type_size();
+            let mut w = [0.0f32; 256];
+            for b in 0..nb {
+                dequantize_block_256(ty, &weight_row[b * ts..(b + 1) * ts], &mut w);
+                let xv = &x[b * 256..(b + 1) * 256];
+                let mut sum_b = 0.0f32;
+                for j in 0..256 {
+                    sum_b += w[j] * xv[j];
+                }
+                acc += sum_b;
             }
         }
         _ => return Err(GgufError::UnsupportedQuantType(ty)),
