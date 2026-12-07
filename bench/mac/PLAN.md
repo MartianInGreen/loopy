@@ -51,3 +51,25 @@ Three of the four are near-ties. long_context diverges at a 0.95-logit margin, w
 ### 2026-12-07 02:35 UTC: existing loopy-metal tests on the paravirtual GPU
 
 `cargo test -p loopy-metal --release`: 18 passed, 1 failed, 1 ignored (bench). The failure is `test_mmap_nocopy_and_residency_set`: `newResidencySetWithDescriptor` returns an error on the "Apple Paravirtual device". The Gemma engine calls `new_residency_set` with `?` in `gemma4.rs`, `assistant.rs`, `batch.rs` and `kv_cache.rs`, so it would fail to load on this box. Not fixed (Gemma code). The Qwen4 contract makes residency sets optional. Every compute kernel test passed, including simdgroup matrix prefill, flash attention, MoE and LM-head argmax.
+
+### 2026-12-07 02:55 UTC: llama.cpp baseline (forced simdgroup, mmap, wired limit 14336)
+
+`bench/mac/llama_baseline_mac.sh` single-stream ran before any other box job; `bench/mac/llama_batch_mac.sh` batch runs ran after the f64 reference finished. Raw JSON in `bench/results/mac/llama_qwen4_mac_baseline*.json`.
+
+| Case | llama.cpp tok/s |
+| --- | ---: |
+| pp128 (llama-bench, 5 reps) | 301.1 |
+| pp512 | 316.0 |
+| pp2048 | 473.7 |
+| tg128 | 43.58 |
+| tg256 | 43.46 |
+| Prompt suite decode, spec none (short_qa / code_refactor / long_context / story_gen) | 43.63 / 44.32 / 43.35 / 43.38 |
+| Prompt suite decode, built-in draft-mtp n=3 | 46.51 / 51.32 / 48.05 / 35.46 (accept 43.9 / 52.4 / 49.0 / 26.9%) |
+| Prompt suite prefill tok/s, spec none | 69.4 / 323.0 / 442.5 / 167.1 |
+| Batch-8 aggregate decode, 4096 ctx per slot, median of 3 | 79.08 (rounds 85.1, 79.1, 58.8) |
+| Batch-16 aggregate decode, 4096 ctx per slot, median of 3 | 3.62 (swap thrash, 5.2 GB swap used, ~10 min per round) |
+
+Notes:
+- Batch 8 with 8192 per slot (65536 total) swapped and gave 40.35 tok/s median; batch 16 with 8192 per slot timed out at 600 s per request.
+- An earlier batch rerun overlapped the f64 CPU reference job and is not used.
+- 3x targets against this baseline: tg128 >= 131 tok/s, pp512 >= 948 tok/s, batch-8 >= 237 tok/s.
