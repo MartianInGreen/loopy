@@ -51,3 +51,29 @@ Three of the four are near-ties. long_context diverges at a 0.95-logit margin, w
 ### 2026-12-07 02:35 UTC: existing loopy-metal tests on the paravirtual GPU
 
 `cargo test -p loopy-metal --release`: 18 passed, 1 failed, 1 ignored (bench). The failure is `test_mmap_nocopy_and_residency_set`: `newResidencySetWithDescriptor` returns an error on the "Apple Paravirtual device". The Gemma engine calls `new_residency_set` with `?` in `gemma4.rs`, `assistant.rs`, `batch.rs` and `kv_cache.rs`, so it would fail to load on this box. Not fixed (Gemma code). The Qwen4 contract makes residency sets optional. Every compute kernel test passed, including simdgroup matrix prefill, flash attention, MoE and LM-head argmax.
+
+### 2026-12-07 03:35 UTC: Qwen4 OPS kernels (branch qwen4-metal-ops)
+
+`shaders/qwen4_ops.metal` plus `src/qwen4_ops.rs` cover every OPS item in `docs/qwen4_metal_port.md`: RMSNorm/grouped/L2 norm, the HC pieces, PLE fusion and the host PLE gather, GDN (conv, beta/g, L2, recurrence for 1, 2..16 with replay, and prefill), gated RMSNorm, QSA prep (q/k norm, partial RoPE, f16 KV append), split-K decode attention with merge, tiled causal prefill attention, the lightning indexer with top-k select, router top-8, Q4_0 embedding and MTP prep.
+
+`cargo test --release -p loopy-metal --test qwen4_ops_test`: 15 passed, 1 ignored (bench), both with random weights and with `LOOPY_QWEN4_GGUF` pointing at the IQ2_XS model. Each test compares the GPU against a CPU f32 mirror and an f64 reference. The GPU error has to stay within 4x the CPU f32 error. In practice it matches or beats it (GDN about 2-4e-7 relative, attention about 3e-7). The bitwise rules hold. Token t of a T-token call equals the 1-token call for GDN, PLE, QSA prep and attention, dense and sparse. Verify(4), then replay(2), then decode gives the same state as decoding token by token.
+
+Timings, release build, median of repeated runs (`bench_qwen4_ops_real_shapes`):
+
+| Kernel | Shape | Time |
+| --- | --- | ---: |
+| gdn | T=1 | 22.8 us (196 GB/s) |
+| gdn | T=4 | 26.7 us |
+| gdn | T=16 | 61.6 us |
+| gdn | T=512 | 1.63 ms (3.19 us/token) |
+| ple_fusion | T=1 | 14.5 us |
+| qsa_prep | T=1 | 5.7 us |
+| qsa_attn decode | L=128 / 512 / 2048 / 8000 | 50.4 / 55.9 / 78.1 / 269 us |
+| qsa_attn verify | L=2048, T=4 | 186.5 us |
+| prefill attention, tiled | T=512 at 1536..2048 | 10.5 ms (20.5 us/token) |
+| prefill attention, split-K form | same | 14.3 ms |
+| indexer_select | L=8000 | 53.4 us |
+| embed | T=1 | 4.1 us |
+| router_topk | T=1 | 11.4 us |
+
+Verdict: correct and fast enough to start building the engine. Short-context decode attention is the weak spot. A 50 us floor at L=128 means launch and merge overhead dominate, so that is the first thing to tune once the engine runs end to end. Prefill attention uses scalar f32 math. An MMA version could cut the 10.5 ms, but only if it keeps f32 accumulation.
