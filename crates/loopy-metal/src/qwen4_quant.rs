@@ -1,4 +1,1203 @@
-//! Qwen4 weight kernels: GEMV/GEMM over raw GGUF blocks (Q4_K, Q5_K, Q6_K, IQ2_XS, IQ2_S,
+//! Qwen4 weight kernels: GEMV/GEMM over raw GGUF blocks (Q4_0, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ2_S,
 //! IQ3_XXS, BF16, F32), grouped MoE, router and LM head. Owner: agent QUANT.
 //! Contract: `docs/qwen4_metal_port.md`. Shaders: `shaders/qwen4_quant.metal`
 //! (`ShaderSuite::Qwen4Quant`).
+//!
+//! Every wrapper only encodes into the given `CommandBatch`. The caller owns all buffers,
+//! including the small scratch buffers some kernels need (router logits, LM-head partials, MoE
+//! plans, grouped down outputs); the `*_bytes` / `*_words` helpers give their sizes.
+//!
+//! Bitwise rule: for every kernel with a 1-token and an n-token form, token `t` of an n-token
+//! call equals the 1-token call on the same input. The kernels pick their work split from the
+//! matrix shape only, never from `n_tok`.
+
+#![allow(clippy::too_many_arguments)]
+
+use std::sync::Arc;
+
+use crate::buffer::BufferView;
+use crate::command::CommandBatch;
+use crate::error::MetalError;
+use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
+
+/// Token group of the n-token kernels. Weights are read once per group of `Q4Q_NT` tokens.
+pub const Q4Q_NT: u32 = 8;
+/// Max tokens of a decode/verify MoE plan (`moe_plan`, grouped MoE kernels).
+pub const Q4Q_PLAN_MAX_TOK: u32 = 16;
+/// Slots of a decode/verify plan: 256 routed experts + the shared expert.
+pub const Q4Q_PLAN_SLOTS: u32 = 257;
+/// u32 words of a decode/verify MoE plan buffer.
+pub const Q4Q_PLAN_WORDS: usize = 4 + 2 * 257 + 257 * 16;
+/// MoE slots per token in `moe_inter` and the grouped down scratch: 8 routed + 1 shared.
+pub const Q4Q_MOE_SLOTS: u32 = 9;
+/// Rows per threadgroup of the LM-head argmax stage 1.
+pub const Q4Q_LM_ROWS_PER_TG: u32 = 16;
+/// Tile edge of the prefill GEMMs (rows and tokens).
+pub const Q4Q_GEMM_TILE: u32 = 32;
+
+const TPG: [u32; 3] = [128, 1, 1];
+
+// ---------------------------------------------------------------------------
+// Params mirrored in qwen4_quant.metal
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qMatDesc {
+    pub rows: u32,
+    pub cols: u32,
+    pub ty: u32,
+    pub ks: u32,
+    pub row_bytes: u32,
+    pub out_stride: u32,
+    pub tg_begin: u32,
+    pub tg_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qGemvParams {
+    pub m: [Q4qMatDesc; 4],
+    pub n_mats: u32,
+    pub n_tok: u32,
+    pub x_stride: u32,
+    pub epi: u32,
+    pub hc_li_stride: u32,
+    pub inj_off: u32,
+    pub res_tok_stride: u32,
+    pub res_stream_stride: u32,
+    pub n_streams: u32,
+    pub _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qHcParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub d_shift: u32,
+    pub n_streams: u32,
+    pub res_tok_stride: u32,
+    pub hc_li_stride: u32,
+    pub n_out: u32,
+    pub n_lr: u32,
+    pub row_bytes: u32,
+    pub ks: u32,
+    pub out_stride: u32,
+    pub eps: f32,
+    pub scale: f32,
+    pub _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qRouterParams {
+    pub n_tok: u32,
+    pub n_exp: u32,
+    pub top_k: u32,
+    pub logits_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qPlanParams {
+    pub n_tok: u32,
+    pub top_k: u32,
+    pub _pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qMoeParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub ff: u32,
+    pub top_k: u32,
+    pub gu_row_bytes: u32,
+    pub gu_expert_stride: u32,
+    pub sh_gu_row_bytes: u32,
+    pub down_row_bytes: u32,
+    pub down_expert_stride: u32,
+    pub sh_down_row_bytes: u32,
+    pub x_stride: u32,
+    pub res_tok_stride: u32,
+    pub res_stream_stride: u32,
+    pub n_streams: u32,
+    pub hc_li_stride: u32,
+    pub inj_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qMoePfParams {
+    pub m: Q4qMoeParams,
+    pub max_tiles: u32,
+    pub _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qLmParams {
+    pub n_tok: u32,
+    pub n_rows: u32,
+    pub cols: u32,
+    pub row_bytes: u32,
+    pub x_stride: u32,
+    pub n_tg: u32,
+    pub _pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qGemmParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub row_bytes: u32,
+    pub n_tok: u32,
+    pub x_stride: u32,
+    pub out_stride: u32,
+    pub epi: u32,
+    pub hc_li_stride: u32,
+    pub inj_off: u32,
+    pub res_tok_stride: u32,
+    pub res_stream_stride: u32,
+    pub n_streams: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qDeqParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub row_bytes: u32,
+    pub _pad: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Public argument types
+// ---------------------------------------------------------------------------
+
+/// A raw GGUF weight tensor on the GPU (view starts at the tensor's first block).
+#[derive(Clone, Debug)]
+pub struct Q4Weight {
+    pub view: BufferView,
+    pub ty: QuantType,
+}
+
+/// One matrix of `gemv_multi` / `gemm_prefill`: `out[t * out_stride + r] = (W @ x[t])[r]`.
+#[derive(Clone, Debug)]
+pub struct Q4Mat {
+    pub w: BufferView,
+    pub ty: QuantType,
+    pub rows: u32,
+    pub cols: u32,
+    pub out: BufferView,
+    pub out_stride: u32,
+}
+
+/// Hyper-connection geometry: `res_hc [T][n_streams][d]`, `hc_li [T][hc_li_stride]` with
+/// `hc_li[0..n_lr]` the low-rank part and `hc_li[n_lr..n_lr + n_streams]` the inject logits.
+#[derive(Clone, Copy, Debug)]
+pub struct Q4HcShape {
+    pub d: u32,
+    pub n_streams: u32,
+    pub n_lr: u32,
+    pub hc_li_stride: u32,
+    pub eps: f32,
+}
+
+impl Q4HcShape {
+    /// Qwen4-35B-A3B: d 2048, 4 streams, low rank 256, `hc_li` stride 260, eps 1e-6.
+    pub fn qwen4(d: u32, n_streams: u32, n_lr: u32, eps: f32) -> Self {
+        Self { d, n_streams, n_lr, hc_li_stride: n_lr + n_streams, eps }
+    }
+}
+
+/// Output epilogue of `gemv_multi` / `gemm_prefill`.
+#[derive(Clone, Debug)]
+pub enum Q4Epilogue {
+    /// Write `y` to the matrix's `out`.
+    None,
+    /// `res_hc[t][s][r] += 2 * sigmoid(hc_li[t][n_lr + s]) * y[t][r]`, with `res_hc` = the
+    /// matrix's `out` view. Only valid with a single matrix.
+    HcCombine { hc_li: BufferView, shape: Q4HcShape },
+}
+
+/// MoE weights of one layer. Routed tensors are the full 3-D `[cols, rows, n_experts]` views.
+#[derive(Clone, Debug)]
+pub struct Q4MoeWeights {
+    pub gate_exps: BufferView,
+    pub up_exps: BufferView,
+    pub down_exps: BufferView,
+    /// Type of `gate_exps` and `up_exps` (always equal in this model).
+    pub gu_ty: QuantType,
+    pub down_ty: QuantType,
+    pub sh_gate: BufferView,
+    pub sh_up: BufferView,
+    pub sh_down: BufferView,
+    /// Type of the three shared-expert matrices.
+    pub sh_ty: QuantType,
+    /// `ffn_gate_inp_shexp` (F32 `[d]`).
+    pub sh_inp: BufferView,
+    pub d: u32,
+    /// Expert FFN width; the shared expert must have the same width.
+    pub ff: u32,
+    pub n_experts: u32,
+    pub top_k: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn ggml_id(ty: QuantType) -> u32 {
+    ty as u32
+}
+
+fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
+    match ty {
+        QuantType::F32
+        | QuantType::BF16
+        | QuantType::Q4_0
+        | QuantType::Q4K
+        | QuantType::Q5K
+        | QuantType::Q6K
+        | QuantType::IQ2XS
+        | QuantType::IQ2S
+        | QuantType::IQ3XXS => Ok(()),
+        other => Err(MetalError::InvalidParams(format!("{op}: unsupported weight type {other:?}"))),
+    }
+}
+
+/// Bytes of threadgroup memory for the IQ grid of `ty` (16 when the type has none).
+pub fn grid_bytes(ty: QuantType) -> usize {
+    match ty {
+        QuantType::IQ2XS => 4096,
+        QuantType::IQ2S => 8192,
+        QuantType::IQ3XXS => 1024,
+        _ => 16,
+    }
+}
+
+fn row_bytes(ty: QuantType, cols: u32) -> u32 {
+    ty.row_bytes(cols as usize) as u32
+}
+
+fn invalid(msg: String) -> MetalError {
+    MetalError::InvalidParams(msg)
+}
+
+fn check_cols(op: &str, cols: u32) -> Result<(), MetalError> {
+    if cols == 0 || cols % 256 != 0 {
+        return Err(invalid(format!("{op}: cols={cols} must be a positive multiple of 256")));
+    }
+    Ok(())
+}
+
+fn check_x(op: &str, x: &BufferView, x_stride: u32) -> Result<(), MetalError> {
+    if x.offset % 16 != 0 || x_stride % 4 != 0 {
+        return Err(invalid(format!(
+            "{op}: activation view offset {} must be 16-byte aligned and stride {x_stride} a multiple of 4",
+            x.offset
+        )));
+    }
+    Ok(())
+}
+
+fn check_w(op: &str, w: &BufferView, ty: QuantType) -> Result<(), MetalError> {
+    let align = match ty {
+        QuantType::F32 | QuantType::Q4K | QuantType::Q5K => 4,
+        QuantType::BF16 => 8,
+        _ => 2,
+    };
+    if w.offset % align != 0 {
+        return Err(invalid(format!("{op}: weight view offset {} not {align}-byte aligned", w.offset)));
+    }
+    Ok(())
+}
+
+/// Number of halves (of 8 per threadgroup) that split the blocks of the same rows, picked from
+/// the matrix shape only: grow until the grid has at least 256 threadgroups.
+pub fn gemv_ks(rows: u32, cols: u32) -> u32 {
+    ks_for(rows, cols, 2)
+}
+
+/// `gemv_ks` for kernels whose halves own `rows_per_half` rows.
+fn ks_for(rows: u32, cols: u32, rows_per_half: u32) -> u32 {
+    let nblk = cols / 256;
+    let mut ks = 1u32;
+    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < 256 {
+        ks *= 2;
+    }
+    ks
+}
+
+/// Rows per half of `hc_down`.
+const HC_DOWN_R: u32 = 4;
+/// Output columns per threadgroup of `hc_up_collapse` (one per half).
+const HC_UP_COLS_PER_TG: u32 = 8;
+
+fn n_tok_key(n_tok: u32) -> u32 {
+    if n_tok == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------
+
+pub struct Qwen4QuantKernels {
+    pub cache: Arc<PipelineCache>,
+}
+
+impl Qwen4QuantKernels {
+    pub fn new(cache: Arc<PipelineCache>) -> Self {
+        Self { cache }
+    }
+
+    fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
+        PipelineKey {
+            suite: ShaderSuite::Qwen4Quant,
+            fn_name,
+            quant_type: qt,
+            quant_type_2: qt2,
+            n_tok: n_tok_key,
+            ..Default::default()
+        }
+    }
+
+    fn bind(
+        &self,
+        cmd: &CommandBatch<'_>,
+        fn_name: &'static str,
+        qt: QuantType,
+        qt2: QuantType,
+        n_tok_key: u32,
+    ) -> Result<(), MetalError> {
+        let pso = self.cache.get_pipeline(self.key(fn_name, qt, qt2, n_tok_key))?;
+        cmd.set_pipeline(&pso);
+        Ok(())
+    }
+
+    /// Compile every pipeline variant this model needs (optional warm-up).
+    pub fn warm_up(&self) -> Result<(), MetalError> {
+        use QuantType::*;
+        for nk in [1, 2] {
+            for (a, b) in [(Q6K, Q6K), (Q6K, BF16), (Q4K, Q4K), (Q5K, Q5K), (F32, F32), (BF16, BF16)] {
+                self.cache.get_pipeline(self.key("q4q_gemv_multi", a, b, nk))?;
+            }
+            for t in [Q5K, Q6K, Q4K] {
+                self.cache.get_pipeline(self.key("q4q_hc_down", t, t, nk))?;
+                self.cache.get_pipeline(self.key("q4q_hc_up_collapse", t, t, nk))?;
+            }
+            self.cache.get_pipeline(self.key("q4q_lm_head_argmax_s1", Q6K, Q6K, nk))?;
+        }
+        for (gu, dn, sh) in [(IQ2XS, IQ2S, Q6K), (IQ2S, IQ3XXS, Q6K), (Q4K, Q4K, Q4K)] {
+            self.cache.get_pipeline(self.key("q4q_moe_gate_up", gu, sh, 1))?;
+            self.cache.get_pipeline(self.key("q4q_moe_gate_up_grouped", gu, sh, 2))?;
+            self.cache.get_pipeline(self.key("q4q_moe_down_combine", dn, sh, 1))?;
+            self.cache.get_pipeline(self.key("q4q_moe_down_grouped", dn, sh, 2))?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // gemv_multi
+    // -----------------------------------------------------------------------
+
+    /// Up to 4 matrices sharing the input `x[t]` (`t < n_tok`, row `t` at `t * x_stride`) in one
+    /// dispatch. The matrices may use at most 2 distinct types. With `Q4Epilogue::HcCombine`
+    /// there must be exactly one matrix, whose `out` is `res_hc`.
+    pub fn gemv_multi(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        epi: &Q4Epilogue,
+    ) -> Result<(), MetalError> {
+        if mats.is_empty() || mats.len() > 4 {
+            return Err(invalid(format!("gemv_multi: {} matrices (1..=4)", mats.len())));
+        }
+        if n_tok == 0 {
+            return Err(invalid("gemv_multi: n_tok == 0".into()));
+        }
+        check_x("gemv_multi", x, x_stride)?;
+        let qt = mats[0].ty;
+        let mut qt2 = qt;
+        for m in mats {
+            check_ty("gemv_multi", m.ty)?;
+            check_cols("gemv_multi", m.cols)?;
+            check_w("gemv_multi", &m.w, m.ty)?;
+            if m.ty != qt {
+                if qt2 != qt && m.ty != qt2 {
+                    return Err(invalid("gemv_multi: more than 2 weight types".into()));
+                }
+                qt2 = m.ty;
+            }
+            if m.cols > x_stride && n_tok > 1 {
+                return Err(invalid(format!("gemv_multi: x_stride {x_stride} < cols {}", m.cols)));
+            }
+        }
+        let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
+        let mut tg = 0u32;
+        for (i, m) in mats.iter().enumerate() {
+            let ks = gemv_ks(m.rows, m.cols);
+            let rows_per_tg = 2 * (8 / ks);
+            let count = m.rows.div_ceil(rows_per_tg);
+            p.m[i] = Q4qMatDesc {
+                rows: m.rows,
+                cols: m.cols,
+                ty: ggml_id(m.ty),
+                ks,
+                row_bytes: row_bytes(m.ty, m.cols),
+                out_stride: m.out_stride,
+                tg_begin: tg,
+                tg_count: count,
+            };
+            tg += count;
+        }
+        let mut hc_li_view = None;
+        if let Q4Epilogue::HcCombine { hc_li, shape } = epi {
+            if mats.len() != 1 {
+                return Err(invalid("gemv_multi: HcCombine needs exactly one matrix".into()));
+            }
+            p.epi = 1;
+            p.hc_li_stride = shape.hc_li_stride;
+            p.inj_off = shape.n_lr;
+            p.res_tok_stride = shape.n_streams * shape.d;
+            p.res_stream_stride = shape.d;
+            p.n_streams = shape.n_streams;
+            hc_li_view = Some(hc_li);
+        }
+        self.bind(cmd, "q4q_gemv_multi", qt, qt2, n_tok_key(n_tok))?;
+        for i in 0..4 {
+            let m = mats.get(i).unwrap_or(&mats[0]);
+            cmd.set_view(i, &m.w);
+            cmd.set_view(5 + i, &m.out);
+        }
+        cmd.set_view(4, x);
+        cmd.set_view(9, hc_li_view.unwrap_or(x));
+        cmd.set_bytes(10, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(qt).max(grid_bytes(qt2)));
+        cmd.dispatch_threadgroups([tg, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Single-matrix GEMV convenience: `out[t][r] = W @ x[t]`.
+    pub fn gemv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: Q4Mat,
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        self.gemv_multi(cmd, std::slice::from_ref(&mat), x, x_stride, n_tok, &Q4Epilogue::None)
+    }
+
+    // -----------------------------------------------------------------------
+    // Hyper-connections
+    // -----------------------------------------------------------------------
+
+    fn hc_params(shape: &Q4HcShape, n_tok: u32) -> Result<Q4qHcParams, MetalError> {
+        if shape.n_streams != 4 {
+            return Err(invalid(format!("hc: n_streams={} (kernels need 4)", shape.n_streams)));
+        }
+        if !shape.d.is_power_of_two() || shape.d % 256 != 0 {
+            return Err(invalid(format!("hc: d={} must be a power of two >= 256", shape.d)));
+        }
+        if shape.n_lr == 0 || shape.n_lr > 256 || shape.n_lr % 256 != 0 {
+            return Err(invalid(format!("hc: n_lr={} must be 256", shape.n_lr)));
+        }
+        Ok(Q4qHcParams {
+            n_tok,
+            d: shape.d,
+            d_shift: shape.d.trailing_zeros(),
+            n_streams: shape.n_streams,
+            res_tok_stride: shape.n_streams * shape.d,
+            hc_li_stride: shape.hc_li_stride,
+            n_lr: shape.n_lr,
+            eps: shape.eps,
+            scale: 1.0 / shape.n_streams as f32,
+            ..Default::default()
+        })
+    }
+
+    /// `hc_li[t][r] = (1/hc) * (W_down @ GroupedRMSNorm(res_hc[t]))[r]` for `r < n_out`.
+    pub fn hc_down(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        w_down: &Q4Weight,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_down", w_down.ty)?;
+        check_w("hc_down", &w_down.view, w_down.ty)?;
+        check_x("hc_down", res_hc, 4)?;
+        if n_tok == 0 {
+            return Err(invalid("hc_down: n_tok == 0".into()));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        let cols = shape.n_streams * shape.d;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, cols);
+        p.ks = ks_for(n_out, cols, HC_DOWN_R);
+        let rows_per_tg = HC_DOWN_R * (8 / p.ks);
+        self.bind(cmd, "q4q_hc_down", w_down.ty, w_down.ty, n_tok_key(n_tok))?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, hc_li);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([n_out.div_ceil(rows_per_tg), 1, 1], TPG);
+        Ok(())
+    }
+
+    /// `cur[t][j] = (1/hc) * sum_s xn[t][s][j] * sigmoid((W_up @ SiLU(hc_li[t][0..n_lr]))[s*d + j])`.
+    pub fn hc_up_collapse(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        hc_li: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_up_collapse", w_up.ty)?;
+        check_w("hc_up_collapse", &w_up.view, w_up.ty)?;
+        check_x("hc_up_collapse", res_hc, 4)?;
+        if n_tok == 0 {
+            return Err(invalid("hc_up_collapse: n_tok == 0".into()));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.out_stride = cur_stride;
+        p.ks = 1;
+        if shape.d % HC_UP_COLS_PER_TG != 0 {
+            return Err(invalid("hc_up_collapse: d must be a multiple of 8".into()));
+        }
+        self.bind(cmd, "q4q_hc_up_collapse", w_up.ty, w_up.ty, n_tok_key(n_tok))?;
+        cmd.set_view(0, &w_up.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, hc_li);
+        cmd.set_view(4, cur);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
+        cmd.dispatch_threadgroups([shape.d / HC_UP_COLS_PER_TG, 1, 1], TPG);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Router and MoE
+    // -----------------------------------------------------------------------
+
+    /// Router: `logits = W @ cur` (F32 `[d -> n_exp]`, written to `logits_scratch [T][n_exp]`),
+    /// softmax, top-k by probability (ties to the lower id), `w = p / max(sum, 2^-14)`.
+    /// 2 dispatches. `n_exp` must be 256.
+    pub fn router_topk(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_router: &BufferView,
+        cur: &BufferView,
+        cur_stride: u32,
+        d: u32,
+        n_exp: u32,
+        top_k: u32,
+        logits_scratch: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_exp != 256 || top_k == 0 || top_k > 16 {
+            return Err(invalid(format!("router_topk: n_exp={n_exp} top_k={top_k}")));
+        }
+        self.gemv(
+            cmd,
+            Q4Mat {
+                w: w_router.clone(),
+                ty: QuantType::F32,
+                rows: n_exp,
+                cols: d,
+                out: logits_scratch.clone(),
+                out_stride: n_exp,
+            },
+            cur,
+            cur_stride,
+            n_tok,
+        )?;
+        cmd.memory_barrier_buffers();
+        let p = Q4qRouterParams { n_tok, n_exp, top_k, logits_stride: n_exp };
+        self.bind(cmd, "q4q_router_select", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, logits_scratch);
+        cmd.set_view(1, topk_ids);
+        cmd.set_view(2, topk_w);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Per-expert token lists for `n_tok <= 16` (`plan` holds `Q4Q_PLAN_WORDS` u32).
+    pub fn moe_plan(
+        &self,
+        cmd: &CommandBatch<'_>,
+        topk_ids: &BufferView,
+        plan: &BufferView,
+        top_k: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || n_tok > Q4Q_PLAN_MAX_TOK || top_k > 8 {
+            return Err(invalid(format!("moe_plan: n_tok={n_tok} top_k={top_k}")));
+        }
+        let p = Q4qPlanParams { n_tok, top_k, _pad: [0; 2] };
+        self.bind(cmd, "q4q_moe_plan", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, topk_ids);
+        cmd.set_view(1, plan);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([1, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    fn moe_params(w: &Q4MoeWeights, cur_stride: u32, n_tok: u32) -> Result<Q4qMoeParams, MetalError> {
+        check_ty("moe", w.gu_ty)?;
+        check_ty("moe", w.down_ty)?;
+        check_ty("moe", w.sh_ty)?;
+        check_cols("moe d", w.d)?;
+        check_cols("moe ff", w.ff)?;
+        if w.top_k != 8 || w.n_experts > 256 {
+            return Err(invalid(format!("moe: top_k={} n_experts={}", w.top_k, w.n_experts)));
+        }
+        if w.d % 128 != 0 || w.ff % 32 != 0 {
+            return Err(invalid("moe: d % 128 and ff % 32 must be 0".into()));
+        }
+        let gu_rb = row_bytes(w.gu_ty, w.d);
+        let dn_rb = row_bytes(w.down_ty, w.ff);
+        Ok(Q4qMoeParams {
+            n_tok,
+            d: w.d,
+            ff: w.ff,
+            top_k: w.top_k,
+            gu_row_bytes: gu_rb,
+            gu_expert_stride: gu_rb * w.ff,
+            sh_gu_row_bytes: row_bytes(w.sh_ty, w.d),
+            down_row_bytes: dn_rb,
+            down_expert_stride: dn_rb * w.d,
+            sh_down_row_bytes: row_bytes(w.sh_ty, w.ff),
+            x_stride: cur_stride,
+            ..Default::default()
+        })
+    }
+
+    fn set_hc(p: &mut Q4qMoeParams, shape: &Q4HcShape) {
+        p.res_tok_stride = shape.n_streams * shape.d;
+        p.res_stream_stride = shape.d;
+        p.n_streams = shape.n_streams;
+        p.hc_li_stride = shape.hc_li_stride;
+        p.inj_off = shape.n_lr;
+    }
+
+    fn bind_gate_up_common(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+    ) {
+        cmd.set_view(0, &w.gate_exps);
+        cmd.set_view(1, &w.up_exps);
+        cmd.set_view(2, &w.sh_gate);
+        cmd.set_view(3, &w.sh_up);
+        cmd.set_view(4, &w.sh_inp);
+        cmd.set_view(5, cur);
+        cmd.set_view(7, moe_inter);
+        cmd.set_view(8, sh_gate);
+    }
+
+    /// Per-token gate/up: `moe_inter[t][k] = SiLU(Wg[e] @ cur[t]) * (Wu[e] @ cur[t])` for the 8
+    /// routed slots (`e = topk_ids[t][k]`) and the shared expert in slot 8; writes `sh_gate[t]`.
+    pub fn moe_gate_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        topk_ids: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_gate_up", cur, cur_stride)?;
+        let p = Self::moe_params(w, cur_stride, n_tok)?;
+        self.bind(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, topk_ids);
+        cmd.set_bytes(9, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
+        Ok(())
+    }
+
+    /// Grouped gate/up over a `moe_plan`: each used expert's weights are read once per window.
+    /// Bitwise equal to `moe_gate_up`.
+    pub fn moe_gate_up_grouped(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        plan: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_gate_up_grouped", cur, cur_stride)?;
+        if n_tok == 0 || n_tok > Q4Q_PLAN_MAX_TOK {
+            return Err(invalid(format!("moe_gate_up_grouped: n_tok={n_tok}")));
+        }
+        let p = Self::moe_params(w, cur_stride, n_tok)?;
+        let max_slots = (w.top_k * n_tok).min(256) + 1;
+        self.bind(cmd, "q4q_moe_gate_up_grouped", w.gu_ty, w.sh_ty, 2)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, plan);
+        cmd.set_bytes(9, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / 16, max_slots, 1], TPG);
+        Ok(())
+    }
+
+    /// Per-token down + combine: `ffn = sum_k w[t][k] * (Wd[e_k] @ inter[t][k])` in rank order,
+    /// `+ sh_gate[t] * (Wd_sh @ inter[t][8])`, then `res_hc[t][s] += 2 sigmoid(inj_s) * ffn`
+    /// with `inj` from `hc_li[t][n_lr..]`.
+    pub fn moe_down_combine(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        moe_inter: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        sh_gate: &BufferView,
+        res_hc: &BufferView,
+        hc_li: &BufferView,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        let mut p = Self::moe_params(w, 0, n_tok)?;
+        Self::set_hc(&mut p, shape);
+        self.bind(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1)?;
+        cmd.set_view(0, &w.down_exps);
+        cmd.set_view(1, &w.sh_down);
+        cmd.set_view(2, moe_inter);
+        cmd.set_view(3, topk_ids);
+        cmd.set_view(4, topk_w);
+        cmd.set_view(5, sh_gate);
+        cmd.set_view(6, res_hc);
+        cmd.set_view(7, hc_li);
+        cmd.set_bytes(8, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.dispatch_threadgroups([w.d / 16, n_tok, 1], TPG);
+        Ok(())
+    }
+
+    /// Grouped down over a `moe_plan`: `ys[t][k][r] = Wd[e] @ inter[t][k]` (`ys [T][9][d]`).
+    /// Follow with `moe_combine`.
+    pub fn moe_down_grouped(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        ys: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || n_tok > Q4Q_PLAN_MAX_TOK {
+            return Err(invalid(format!("moe_down_grouped: n_tok={n_tok}")));
+        }
+        let p = Self::moe_params(w, 0, n_tok)?;
+        let max_slots = (w.top_k * n_tok).min(256) + 1;
+        self.bind(cmd, "q4q_moe_down_grouped", w.down_ty, w.sh_ty, 2)?;
+        cmd.set_view(0, &w.down_exps);
+        cmd.set_view(1, &w.sh_down);
+        cmd.set_view(2, moe_inter);
+        cmd.set_view(3, plan);
+        cmd.set_view(4, ys);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.dispatch_threadgroups([w.d / 16, max_slots, 1], TPG);
+        Ok(())
+    }
+
+    /// Router-weighted combine of `ys [T][9][d]` plus the `HcCombine` epilogue into `res_hc`.
+    pub fn moe_combine(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        ys: &BufferView,
+        topk_w: &BufferView,
+        sh_gate: &BufferView,
+        res_hc: &BufferView,
+        hc_li: &BufferView,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        let mut p = Self::moe_params(w, 0, n_tok)?;
+        Self::set_hc(&mut p, shape);
+        self.bind(cmd, "q4q_moe_combine", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, ys);
+        cmd.set_view(1, topk_w);
+        cmd.set_view(2, sh_gate);
+        cmd.set_view(3, res_hc);
+        cmd.set_view(4, hc_li);
+        cmd.set_bytes(5, &p);
+        cmd.dispatch_threadgroups([w.d / 128, n_tok, 1], TPG);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // LM head
+    // -----------------------------------------------------------------------
+
+    /// Bytes of the stage-1 partials buffer of `lm_head_argmax`.
+    pub fn lm_head_scratch_bytes(n_tok: u32, n_rows: u32) -> usize {
+        n_tok as usize * n_rows.div_ceil(Q4Q_LM_ROWS_PER_TG) as usize * 8
+    }
+
+    /// Greedy argmax over `W_out[0..n_rows] @ cur[t]` (ties to the lower id) into `out_tok[t]`.
+    /// 2 dispatches. `n_rows` below the vocab scans a prefix (draft shortlist hook).
+    /// The stage-1 partials (`scratch`, `lm_head_scratch_bytes`) hold the per-threadgroup best
+    /// `(f32 bits, id)` pairs `[T][n_tg]`.
+    pub fn lm_head_argmax(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_out: &Q4Weight,
+        cols: u32,
+        cur: &BufferView,
+        cur_stride: u32,
+        scratch: &BufferView,
+        out_tok: &BufferView,
+        n_tok: u32,
+        n_rows: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("lm_head_argmax", w_out.ty)?;
+        check_cols("lm_head_argmax", cols)?;
+        check_x("lm_head_argmax", cur, cur_stride)?;
+        if n_tok == 0 || n_rows == 0 {
+            return Err(invalid("lm_head_argmax: empty".into()));
+        }
+        let n_tg = n_rows.div_ceil(Q4Q_LM_ROWS_PER_TG);
+        if scratch.len < Self::lm_head_scratch_bytes(n_tok, n_rows) {
+            return Err(invalid("lm_head_argmax: scratch too small".into()));
+        }
+        let p = Q4qLmParams {
+            n_tok,
+            n_rows,
+            cols,
+            row_bytes: row_bytes(w_out.ty, cols),
+            x_stride: cur_stride,
+            n_tg,
+            _pad: [0; 2],
+        };
+        self.bind(cmd, "q4q_lm_head_argmax_s1", w_out.ty, w_out.ty, n_tok_key(n_tok))?;
+        cmd.set_view(0, &w_out.view);
+        cmd.set_view(1, cur);
+        cmd.set_view(2, scratch);
+        cmd.set_bytes(3, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_out.ty));
+        cmd.dispatch_threadgroups([n_tg, 1, 1], TPG);
+        cmd.memory_barrier_buffers();
+        self.bind(cmd, "q4q_argmax_reduce", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, scratch);
+        cmd.set_view(1, out_tok);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Full logits `logits[t][v] = (W_out @ cur[t])[v]`, for sampling and tests.
+    pub fn lm_head_logits(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_out: &Q4Weight,
+        cols: u32,
+        vocab: u32,
+        cur: &BufferView,
+        cur_stride: u32,
+        logits: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        self.gemv(
+            cmd,
+            Q4Mat {
+                w: w_out.view.clone(),
+                ty: w_out.ty,
+                rows: vocab,
+                cols,
+                out: logits.clone(),
+                out_stride: vocab,
+            },
+            cur,
+            cur_stride,
+            n_tok,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefill
+    // -----------------------------------------------------------------------
+
+    /// `out[t][r] = W @ x[t]` for many tokens with `simdgroup_float8x8` (32x32 tiles). Weights
+    /// are dequantized exactly to f32, activations and accumulation stay f32. Not bitwise equal
+    /// to `gemv_multi` (different reduction order).
+    pub fn gemm_prefill(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: &Q4Mat,
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        epi: &Q4Epilogue,
+    ) -> Result<(), MetalError> {
+        check_ty("gemm_prefill", mat.ty)?;
+        check_w("gemm_prefill", &mat.w, mat.ty)?;
+        check_x("gemm_prefill", x, x_stride)?;
+        if mat.cols == 0 || mat.cols % 32 != 0 || n_tok == 0 {
+            return Err(invalid(format!("gemm_prefill: cols={} n_tok={n_tok}", mat.cols)));
+        }
+        let mut p = Q4qGemmParams {
+            rows: mat.rows,
+            cols: mat.cols,
+            row_bytes: row_bytes(mat.ty, mat.cols),
+            n_tok,
+            x_stride,
+            out_stride: mat.out_stride,
+            ..Default::default()
+        };
+        let mut hc = None;
+        if let Q4Epilogue::HcCombine { hc_li, shape } = epi {
+            p.epi = 1;
+            p.hc_li_stride = shape.hc_li_stride;
+            p.inj_off = shape.n_lr;
+            p.res_tok_stride = shape.n_streams * shape.d;
+            p.res_stream_stride = shape.d;
+            p.n_streams = shape.n_streams;
+            hc = Some(hc_li);
+        }
+        self.bind(cmd, "q4q_gemm_prefill", mat.ty, mat.ty, 1)?;
+        cmd.set_view(0, &mat.w);
+        cmd.set_view(1, x);
+        cmd.set_view(2, &mat.out);
+        cmd.set_view(3, hc.unwrap_or(x));
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(mat.ty));
+        cmd.dispatch_threadgroups(
+            [mat.rows.div_ceil(Q4Q_GEMM_TILE), n_tok.div_ceil(Q4Q_GEMM_TILE), 1],
+            TPG,
+        );
+        Ok(())
+    }
+
+    /// Prefill helper: `inv[t][s] = 1 / sqrt(mean(res_hc[t][s]^2) + eps)` (`inv [T][4]` f32), the
+    /// same arithmetic the decode HC kernels use. Feed it to `hc_down_prefill` and
+    /// `hc_up_collapse_prefill`.
+    pub fn hc_rms(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        inv: &BufferView,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("hc_rms", res_hc, 4)?;
+        let p = Self::hc_params(shape, n_tok)?;
+        self.bind(cmd, "q4q_hc_rms", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, res_hc);
+        cmd.set_view(1, inv);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Prefill `hc_down` as a simdgroup GEMM (same result as `hc_down` up to f32 rounding).
+    pub fn hc_down_prefill(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        inv: &BufferView,
+        w_down: &Q4Weight,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_down_prefill", w_down.ty)?;
+        check_w("hc_down_prefill", &w_down.view, w_down.ty)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
+        self.bind(cmd, "q4q_hc_down_prefill", w_down.ty, w_down.ty, 1)?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, inv);
+        cmd.set_view(4, hc_li);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([n_out.div_ceil(Q4Q_GEMM_TILE), n_tok.div_ceil(Q4Q_GEMM_TILE), 1], TPG);
+        Ok(())
+    }
+
+    /// Prefill `hc_up_collapse` as a simdgroup GEMM (same result up to f32 rounding).
+    pub fn hc_up_collapse_prefill(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        inv: &BufferView,
+        hc_li: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_up_collapse_prefill", w_up.ty)?;
+        check_w("hc_up_collapse_prefill", &w_up.view, w_up.ty)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.out_stride = cur_stride;
+        if shape.d % 8 != 0 {
+            return Err(invalid("hc_up_collapse_prefill: d % 8 != 0".into()));
+        }
+        self.bind(cmd, "q4q_hc_up_collapse_prefill", w_up.ty, w_up.ty, 1)?;
+        cmd.set_view(0, &w_up.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, inv);
+        cmd.set_view(4, hc_li);
+        cmd.set_view(5, cur);
+        cmd.set_bytes(6, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
+        cmd.dispatch_threadgroups([shape.d / 8, n_tok.div_ceil(Q4Q_GEMM_TILE), 1], TPG);
+        Ok(())
+    }
+
+    /// Upper bound of the prefill MoE tile count for `n_tok` tokens.
+    pub fn moe_prefill_max_tiles(n_tok: u32, top_k: u32) -> u32 {
+        (n_tok * top_k).div_ceil(Q4Q_GEMM_TILE) + 256 + n_tok.div_ceil(Q4Q_GEMM_TILE)
+    }
+
+    /// u32 words of a prefill MoE plan buffer.
+    pub fn moe_prefill_plan_words(n_tok: u32, top_k: u32) -> usize {
+        4 + 514 + 2 + n_tok as usize * 9 + 2 * Self::moe_prefill_max_tiles(n_tok, top_k) as usize
+    }
+
+    /// CSR plan for the prefill MoE GEMMs (1 dispatch, 1 threadgroup).
+    pub fn moe_prefill_plan(
+        &self,
+        cmd: &CommandBatch<'_>,
+        topk_ids: &BufferView,
+        plan: &BufferView,
+        top_k: u32,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || top_k > 8 {
+            return Err(invalid(format!("moe_prefill_plan: n_tok={n_tok} top_k={top_k}")));
+        }
+        if plan.len < Self::moe_prefill_plan_words(n_tok, top_k) * 4 {
+            return Err(invalid("moe_prefill_plan: plan buffer too small".into()));
+        }
+        let p = Q4qPlanParams { n_tok, top_k, _pad: [0; 2] };
+        self.bind(cmd, "q4q_moe_plan_prefill", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, topk_ids);
+        cmd.set_view(1, plan);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([1, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Prefill gate/up GEMM over the plan: writes `moe_inter [T][9][ff]` and `sh_gate [T]`.
+    pub fn moe_prefill_gate_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        plan: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_prefill_gate_up", cur, cur_stride)?;
+        let max_tiles = Self::moe_prefill_max_tiles(n_tok, w.top_k);
+        let p = Q4qMoePfParams { m: Self::moe_params(w, cur_stride, n_tok)?, max_tiles, _pad: [0; 3] };
+        self.bind(cmd, "q4q_moe_prefill_gate_up", w.gu_ty, w.sh_ty, 1)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, plan);
+        cmd.set_bytes(9, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / Q4Q_GEMM_TILE, max_tiles, 1], TPG);
+        Ok(())
+    }
+
+    /// Prefill down GEMM over the plan: `ys [T][9][d]`. Follow with `moe_combine`.
+    pub fn moe_prefill_down(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        ys: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        let max_tiles = Self::moe_prefill_max_tiles(n_tok, w.top_k);
+        let p = Q4qMoePfParams { m: Self::moe_params(w, 0, n_tok)?, max_tiles, _pad: [0; 3] };
+        self.bind(cmd, "q4q_moe_prefill_down", w.down_ty, w.sh_ty, 1)?;
+        cmd.set_view(0, &w.down_exps);
+        cmd.set_view(1, &w.sh_down);
+        cmd.set_view(2, moe_inter);
+        cmd.set_view(3, plan);
+        cmd.set_view(4, ys);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.dispatch_threadgroups([w.d / Q4Q_GEMM_TILE, max_tiles, 1], TPG);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Test helper
+    // -----------------------------------------------------------------------
+
+    /// `out[r][c]` = exact dequant of the weight rows (the prefill GEMM's dequant path).
+    pub fn dequant_rows(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4Weight,
+        rows: u32,
+        cols: u32,
+        out: &BufferView,
+    ) -> Result<(), MetalError> {
+        check_ty("dequant_rows", w.ty)?;
+        let p = Q4qDeqParams { rows, cols, row_bytes: row_bytes(w.ty, cols), _pad: 0 };
+        self.bind(cmd, "q4q_dequant_rows", w.ty, w.ty, 1)?;
+        cmd.set_view(0, &w.view);
+        cmd.set_view(1, out);
+        cmd.set_bytes(2, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w.ty));
+        cmd.dispatch_threadgroups([rows, 1, 1], TPG);
+        Ok(())
+    }
+}
