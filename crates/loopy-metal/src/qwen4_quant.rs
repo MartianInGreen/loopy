@@ -319,13 +319,23 @@ fn check_w(op: &str, w: &BufferView, ty: QuantType) -> Result<(), MetalError> {
 /// Number of halves (of 8 per threadgroup) that split the blocks of the same rows, picked from
 /// the matrix shape only: grow until the grid has at least 256 threadgroups.
 pub fn gemv_ks(rows: u32, cols: u32) -> u32 {
+    ks_for(rows, cols, 2)
+}
+
+/// `gemv_ks` for kernels whose halves own `rows_per_half` rows.
+fn ks_for(rows: u32, cols: u32, rows_per_half: u32) -> u32 {
     let nblk = cols / 256;
     let mut ks = 1u32;
-    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(2 * (8 / ks)) < 256 {
+    while ks < 8 && ks * 2 <= nblk && rows.div_ceil(rows_per_half * (8 / ks)) < 256 {
         ks *= 2;
     }
     ks
 }
+
+/// Rows per half of `hc_down`.
+const HC_DOWN_R: u32 = 4;
+/// Output columns per threadgroup of `hc_up_collapse` (one per half).
+const HC_UP_COLS_PER_TG: u32 = 8;
 
 fn n_tok_key(n_tok: u32) -> u32 {
     if n_tok == 1 {
@@ -540,8 +550,8 @@ impl Qwen4QuantKernels {
         let cols = shape.n_streams * shape.d;
         p.n_out = n_out;
         p.row_bytes = row_bytes(w_down.ty, cols);
-        p.ks = gemv_ks(n_out, cols);
-        let rows_per_tg = 2 * (8 / p.ks);
+        p.ks = ks_for(n_out, cols, HC_DOWN_R);
+        let rows_per_tg = HC_DOWN_R * (8 / p.ks);
         self.bind(cmd, "q4q_hc_down", w_down.ty, w_down.ty, n_tok_key(n_tok))?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, res_hc);
@@ -576,8 +586,8 @@ impl Qwen4QuantKernels {
         p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
         p.out_stride = cur_stride;
         p.ks = 1;
-        if shape.d % 16 != 0 {
-            return Err(invalid("hc_up_collapse: d must be a multiple of 16".into()));
+        if shape.d % HC_UP_COLS_PER_TG != 0 {
+            return Err(invalid("hc_up_collapse: d must be a multiple of 8".into()));
         }
         self.bind(cmd, "q4q_hc_up_collapse", w_up.ty, w_up.ty, n_tok_key(n_tok))?;
         cmd.set_view(0, &w_up.view);
@@ -587,7 +597,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(4, cur);
         cmd.set_bytes(5, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
-        cmd.dispatch_threadgroups([shape.d / 16, 1, 1], TPG);
+        cmd.dispatch_threadgroups([shape.d / HC_UP_COLS_PER_TG, 1, 1], TPG);
         Ok(())
     }
 

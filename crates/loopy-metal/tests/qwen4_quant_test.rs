@@ -966,9 +966,15 @@ fn real_tensors_gemv() {
 
 fn bench_time(c: &Ctx, iters: usize, f: &dyn Fn(&CommandBatch<'_>)) -> f64 {
     // Serial encoder: dispatches run back to back, so the GPU time / iters is the kernel time.
-    let warm = CommandBatch::begin(&c.dev, None, Some("q4q_bench_warm")).unwrap();
-    f(&warm);
-    warm.commit_and_wait().unwrap();
+    // Warm up long enough for the GPU clocks to ramp.
+    let warm_start = std::time::Instant::now();
+    while warm_start.elapsed().as_millis() < 150 {
+        let warm = CommandBatch::begin(&c.dev, None, Some("q4q_bench_warm")).unwrap();
+        for _ in 0..iters {
+            f(&warm);
+        }
+        warm.commit_and_wait().unwrap();
+    }
     let mut best = f64::MAX;
     for _ in 0..3 {
         let cmd = CommandBatch::begin(&c.dev, None, Some("q4q_bench")).unwrap();

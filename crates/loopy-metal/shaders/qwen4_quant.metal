@@ -826,6 +826,39 @@ inline void q4q_core(
                 q4q_decode<QT>(rp[r] + b * bb, sub, grid, w);
                 acc[r] += q4q_partial<QT>(w, x0, x1, x2, x3);
             }
+        } else if (R == 2u) {
+            // Two rows: keep both decoded and load each token's x once per block.
+            Q4qW w0, w1;
+            q4q_decode<QT>(rp[0] + b * bb, sub, grid, w0);
+            q4q_decode<QT>(rp[1] + b * bb, sub, grid, w1);
+            for (uint t = 0u; t < NT; ++t) {
+                if (t < nt) {
+                    float4 x0 = q4q_xld(xs, t, kb + off[0]);
+                    float4 x1 = q4q_xld(xs, t, kb + off[1]);
+                    float4 x2 = q4q_xld(xs, t, kb + off[2]);
+                    float4 x3 = q4q_xld(xs, t, kb + off[3]);
+                    acc[t] += q4q_partial<QT>(w0, x0, x1, x2, x3);
+                    acc[NT + t] += q4q_partial<QT>(w1, x0, x1, x2, x3);
+                }
+            }
+        } else if (R == 4u) {
+            Q4qW w0, w1, w2, w3;
+            q4q_decode<QT>(rp[0] + b * bb, sub, grid, w0);
+            q4q_decode<QT>(rp[1] + b * bb, sub, grid, w1);
+            q4q_decode<QT>(rp[2] + b * bb, sub, grid, w2);
+            q4q_decode<QT>(rp[3] + b * bb, sub, grid, w3);
+            for (uint t = 0u; t < NT; ++t) {
+                if (t < nt) {
+                    float4 x0 = q4q_xld(xs, t, kb + off[0]);
+                    float4 x1 = q4q_xld(xs, t, kb + off[1]);
+                    float4 x2 = q4q_xld(xs, t, kb + off[2]);
+                    float4 x3 = q4q_xld(xs, t, kb + off[3]);
+                    acc[t] += q4q_partial<QT>(w0, x0, x1, x2, x3);
+                    acc[NT + t] += q4q_partial<QT>(w1, x0, x1, x2, x3);
+                    acc[2u * NT + t] += q4q_partial<QT>(w2, x0, x1, x2, x3);
+                    acc[3u * NT + t] += q4q_partial<QT>(w3, x0, x1, x2, x3);
+                }
+            }
         } else {
             for (uint r = 0u; r < R; ++r) {
                 Q4qW w;
@@ -1054,7 +1087,7 @@ inline void q4q_hc_down_body(
     constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
     threadgroup const uint* grid, threadgroup float* part, threadgroup float* inv)
 {
-    const uint R = 2u;
+    const uint R = 4u;
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint ks = p.ks;
@@ -1105,7 +1138,7 @@ kernel void q4q_hc_down(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float part[8u * 2u * Q4Q_NT];
+    threadgroup float part[8u * 4u * Q4Q_NT];
     threadgroup float inv[Q4Q_NT * 4u];
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
 #define Q4Q_HCD_CALL(Q)                                                                      \
@@ -1115,7 +1148,7 @@ kernel void q4q_hc_down(
 #undef Q4Q_HCD_CALL
 }
 
-// Each half owns 2 output columns j (8 rows: 4 streams x 2), a threadgroup 16 columns.
+// Each half owns one output column j (4 rows, one per stream), a threadgroup 8 columns.
 template <uint QT, uint NT>
 inline void q4q_hc_up_body(
     device const uchar* w, device const float* res, device const float* nw,
@@ -1123,8 +1156,8 @@ inline void q4q_hc_up_body(
     constant Q4qHcParams& p, uint tg, uint tid, uint sgid, uint lane,
     threadgroup const uint* grid, threadgroup float* inv, threadgroup float* lo)
 {
-    const uint JH = 2u;
-    const uint R = 8u; // r = jj * 4 + s
+    const uint JH = 1u;
+    const uint R = 4u * JH; // r = jj * 4 + s
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint j0 = tg * (8u * JH) + hid * JH;
