@@ -423,20 +423,30 @@ fn hc_down_and_up_collapse() {
         let (li16, cur16) = run(t_max, &res);
         // The inverse-RMS handoff (hc_down_inv -> hc_up_collapse_inv) gives the same bits, for
         // every token-group size.
+        // The experimental kernel variants (LOOPY_Q4_EXP bits) give the same bits.
+        let variants: Vec<(String, Qwen4QuantKernels)> = [0u32, 7]
+            .iter()
+            .map(|&exp| {
+                let mut k = c.k.clone();
+                k.exp = exp;
+                (format!("exp{exp}"), k)
+            })
+            .collect();
         for n_tok in [1usize, 2, 3, 4, 8, 16] {
             let resv = c.f32s(&res[..n_tok * hc_dim]);
+            for (vn, kv) in &variants {
             let (hc_li, cur, inv) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16));
             c.run(|cmd| {
                 let wd = Q4Weight { view: wdv.clone(), ty };
-                c.k.hc_down_inv(cmd, &resv, &nwv, &wd, &hc_li, n_out as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
+                kv.hc_down_inv(cmd, &resv, &nwv, &wd, &hc_li, n_out as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
                 cmd.memory_barrier_buffers();
                 let wu = Q4Weight { view: wuv.clone(), ty };
-                c.k.hc_up_collapse_inv(cmd, &resv, &nwv, &hc_li, &wu, &cur, d as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
+                kv.hc_up_collapse_inv(cmd, &resv, &nwv, &hc_li, &wu, &cur, d as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
             });
             let (li_n, cur_n) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
             for t in 0..n_tok {
-                assert_bits_eq(&li_n[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_inv {ty:?} T{n_tok} t{t}"));
-                assert_bits_eq(&cur_n[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_inv {ty:?} T{n_tok} t{t}"));
+                assert_bits_eq(&li_n[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_inv {vn} {ty:?} T{n_tok} t{t}"));
+                assert_bits_eq(&cur_n[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_inv {vn} {ty:?} T{n_tok} t{t}"));
             }
             // The hoisted-norm path (hc_norm -> hc_down_xn -> hc_up_xn) gives the same bits too,
             // for every rows-per-half choice.
@@ -444,19 +454,20 @@ fn hc_down_and_up_collapse() {
                 let (hc_li, cur, inv) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16));
                 let (xn, lo) = (c.zeros(n_tok * hc_dim * 4), c.zeros(n_tok * 256 * 4));
                 c.run(|cmd| {
-                    c.k.hc_norm(cmd, &resv, &nwv, &xn, &inv, &shape, n_tok as u32).unwrap();
+                    kv.hc_norm(cmd, &resv, &nwv, &xn, &inv, &shape, n_tok as u32).unwrap();
                     cmd.memory_barrier_buffers();
                     let wd = Q4Weight { view: wdv.clone(), ty };
-                    c.k.hc_down_xn(cmd, &xn, &wd, &hc_li, &lo, n_out as u32, &shape, n_tok as u32, rph).unwrap();
+                    kv.hc_down_xn(cmd, &xn, &wd, &hc_li, &lo, n_out as u32, &shape, n_tok as u32, rph).unwrap();
                     cmd.memory_barrier_buffers();
                     let wu = Q4Weight { view: wuv.clone(), ty };
-                    c.k.hc_up_xn(cmd, &xn, &lo, &wu, &cur, d as u32, &shape, n_tok as u32).unwrap();
+                    kv.hc_up_xn(cmd, &xn, &lo, &wu, &cur, d as u32, &shape, n_tok as u32).unwrap();
                 });
                 let (li_x, cur_x) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
                 for t in 0..n_tok {
-                    assert_bits_eq(&li_x[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_xn {ty:?} T{n_tok} r{rph} t{t}"));
-                    assert_bits_eq(&cur_x[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_xn {ty:?} T{n_tok} r{rph} t{t}"));
+                    assert_bits_eq(&li_x[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_xn {vn} {ty:?} T{n_tok} r{rph} t{t}"));
+                    assert_bits_eq(&cur_x[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_xn {vn} {ty:?} T{n_tok} r{rph} t{t}"));
                 }
+            }
             }
         }
         for t in [0usize, 4, 15] {
@@ -696,6 +707,10 @@ struct MoeOut {
 }
 
 fn run_moe(c: &Ctx, w: &Q4MoeWeights, cur: &[f32], ids: &[u32], tw: &[f32], res0: &[f32], hc_li: &[f32], n_tok: usize, grouped: bool) -> MoeOut {
+    run_moe_k(c, &c.k, w, cur, ids, tw, res0, hc_li, n_tok, grouped)
+}
+
+fn run_moe_k(c: &Ctx, k: &Qwen4QuantKernels, w: &Q4MoeWeights, cur: &[f32], ids: &[u32], tw: &[f32], res0: &[f32], hc_li: &[f32], n_tok: usize, grouped: bool) -> MoeOut {
     let (d, ff) = (w.d as usize, w.ff as usize);
     let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
     let curv = c.f32s(cur);
@@ -709,17 +724,17 @@ fn run_moe(c: &Ctx, w: &Q4MoeWeights, cur: &[f32], ids: &[u32], tw: &[f32], res0
     let ys = c.zeros(n_tok * 9 * d * 4);
     c.run(|cmd| {
         if grouped {
-            c.k.moe_plan(cmd, &idv, &plan, 8, n_tok as u32).unwrap();
+            k.moe_plan(cmd, &idv, &plan, 8, n_tok as u32).unwrap();
             cmd.memory_barrier_buffers();
-            c.k.moe_gate_up_grouped(cmd, w, &curv, d as u32, &plan, &inter, &shg, n_tok as u32).unwrap();
+            k.moe_gate_up_grouped(cmd, w, &curv, d as u32, &plan, &inter, &shg, n_tok as u32).unwrap();
             cmd.memory_barrier_buffers();
-            c.k.moe_down_grouped(cmd, w, &inter, &plan, &ys, n_tok as u32).unwrap();
+            k.moe_down_grouped(cmd, w, &inter, &plan, &ys, n_tok as u32).unwrap();
             cmd.memory_barrier_buffers();
-            c.k.moe_combine(cmd, w, &ys, &twv, &shg, &resv, &hv, &shape, n_tok as u32).unwrap();
+            k.moe_combine(cmd, w, &ys, &twv, &shg, &resv, &hv, &shape, n_tok as u32).unwrap();
         } else {
-            c.k.moe_gate_up(cmd, w, &curv, d as u32, &idv, &inter, &shg, n_tok as u32).unwrap();
+            k.moe_gate_up(cmd, w, &curv, d as u32, &idv, &inter, &shg, n_tok as u32).unwrap();
             cmd.memory_barrier_buffers();
-            c.k.moe_down_combine(cmd, w, &inter, &idv, &twv, &shg, &resv, &hv, &shape, n_tok as u32).unwrap();
+            k.moe_down_combine(cmd, w, &inter, &idv, &twv, &shg, &resv, &hv, &shape, n_tok as u32).unwrap();
         }
     });
     MoeOut {
@@ -793,6 +808,16 @@ fn check_moe(case: &MoeCase, seed: u64) {
     let t = 6usize;
     let one = run_moe(&c, &w, &cur[t * d..(t + 1) * d], &ids[t * 8..t * 8 + 8], &tw[t * 8..t * 8 + 8], &res0[t * 4 * d..(t + 1) * 4 * d], &hc_li[t * 260..(t + 1) * 260], 1, false);
     assert_bits_eq(&one.res, &per_tok.res[t * 4 * d..(t + 1) * 4 * d], &format!("{name} T1 vs T16"));
+    // The experimental kernel variants (LOOPY_Q4_EXP bits) of the per-token form: same bits.
+    for exp in [7u32] {
+        let mut k = c.k.clone();
+        k.exp = exp;
+        let v = run_moe_k(&c, &k, &w, &cur, &ids, &tw, &res0, &hc_li, t_max, false);
+        let vn = format!("{name} exp{exp}");
+        assert_bits_eq(&v.inter, &per_tok.inter, &format!("{vn} inter"));
+        assert_bits_eq(&v.sh_gate, &per_tok.sh_gate, &format!("{vn} sh_gate"));
+        assert_bits_eq(&v.res, &per_tok.res, &format!("{vn} res"));
+    }
 }
 
 #[test]

@@ -700,3 +700,53 @@ None of the 3x targets is met. Why it stops here, with the evidence in THEORY.md
 - Batch decode is compute bound in per-lane f32 GEMV kernels at about 0.7 TFLOPS. MMA tiles would break bit parity with single-stream.
 
 README.md has a new section for this box with these numbers, the accuracy table and the fairness notes. `bench/mac/llama_force_simdgroup.patch` is the llama.cpp patch, and `instabox_mac.sh setup` now applies it.
+
+### 2026-12-07 11:40 UTC: kernel track, microbenchmarks and baseline (branch qwen4-d2-kernels)
+
+This track owns the weight-reading decode and verify kernels in `qwen4_quant.metal` (MoE gate/up and down, `gemv_multi`, hc_down/hc_up, LM head) and leaves engine encoding alone. It runs in `~/loopy-k2` on the box through `dec_run.sh`, which gained a `qt:<test>` step for one `qwen4_quant_test`.
+
+Measurement additions:
+- `class_bench` now prints the weight bytes one token reads per class, GB/s against those bytes (with and without barriers) and weights times tokens per microsecond. At n=2 the GB/s column divides one token's bytes by the window time, so it reads as the per-token cost of a verify window. The per-token MoE kernels read both tokens' experts, so their real traffic at n=2 is close to double.
+- `hcx_norm`, `hcx_dn` and `hcx_up` time the three kernels of the hoisted-norm HC path separately.
+- `LOOPY_Q4_EXP=<bits>` sets function constants 3, 1 and 6 on every pipeline of the quant suite (`Q4Q_EXP`, `Q4Q_EXP2`, `Q4Q_EXP3` in the shader). Experimental variants hide behind these bits, so control and candidate run from one binary in alternating steps. `hc_down_and_up_collapse` and the MoE tests check the variants (all bits set) bit for bit against the default kernels.
+
+Baseline on HEAD 0f537e2, quiet box, ms per token for all 40 layers with barriers (median of 4 interleaved controls, GB/s against one token's bytes):
+
+| Class | MB/token | n=1 ms | n=1 GB/s | n=2 ms | n=2 GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hc_down (80 sites) | 117.1 | 2.13 to 2.71 (bimodal) | 43 to 55 | 3.40 | 34.5 |
+| hc_up_collapse | 115.3 | 1.71 | 67 | 3.39 | 34.0 |
+| hcx_dn | 117.1 | 1.92 | 61 | 2.89 | 40.5 |
+| hcx_up | 115.3 | 1.80 | 64 | 3.17 | 36.3 |
+| proj (QKV, ba, indexer) | 782.6 | 3.90 | 200.7 | 4.37 | 179 |
+| out | 275.3 | 1.83 | 150.6 | 2.39 | 115 |
+| router (F32 GEMV + top-k) | 83.9 | 1.08 | 78 | 1.28 | 66 |
+| moe_gu | 268.0 | 2.61 | 103 | 4.51 | 59.4 |
+| moe_dn | 147.1 | 1.88 | 78 | 3.00 | 49.0 |
+| lm | 417.2 | 2.01 | 207 | 2.14 | 195 |
+
+Without barriers hc_down is 1.24 to 1.32 ms (89 to 95 GB/s), moe_gu 2.24 (119), moe_dn 1.43 (103). Only proj and lm are at the bandwidth target (170 GB/s or more). The small kernels lose most of their time to per-dispatch cost: hc_down at n=1 spends 27 to 34 us per dispatch on 1.46 MB.
+
+### 2026-12-07 11:30 UTC: wide threadgroups for hc_down, MoE gate/up and MoE down (rejected)
+
+New kernels `q4q_hc_down_w`, `q4q_moe_gate_up_w` and `q4q_moe_down_combine_w` run 128 * W threads per threadgroup with the same rows per threadgroup. Extra halves take a slice of each half's blocks (or experts) and hand their lane partials through threadgroup memory in block order, so every output keeps its bits (tests passed). The per-lane chain gets W times shorter. Controls in the same job, n=1 / n=2 ms with barriers:
+
+| Kernel | Control | W=2 or (4, 36) | W=4 or (8, 24) | (4, 12) |
+| --- | --- | --- | --- | --- |
+| hc_down | 2.70 to 2.75 / 3.40 | 3.51 / slower | 4.81 / slower | |
+| moe_gu | 2.52 to 2.60 / 4.47 | 2.80 / 4.69 | 2.88 / 4.92 | |
+| moe_dn (row pairs, halves) | 1.875 to 1.88 / 2.96 | 1.94 / 3.22 | 1.945 / 3.15 | 1.965 / 3.06 |
+
+All slower. A shorter dependent chain per lane does not help, and the threadgroup traffic and extra barrier cost more than it saves. The kernels are bound by issue and dispatch cost, not by per-lane latency. Removed.
+
+### 2026-12-07 11:30 UTC: unrolled inverse RMS in hc_down (rejected)
+
+Eight independent float4 loads per lane in `q4q_inv_rms` before the FMAs (same order of the sum of squares): hc_down n=1 2.58 ms against 2.12 for the control. Removed.
+
+### 2026-12-07 11:35 UTC: prefetching 1-token core for Q4_K/Q5_K HC and a parallel hc_up epilogue (rejected)
+
+`Q4Q_EXP` bit 0: hc_down issues the next block's raw weight loads before decoding the current one, and hc_up_collapse lets lanes 0 to 3 of each half load the residual and norm weight early and form the 4 stream products in parallel (lane 0 adds them in stream order, same bits). Interleaved with 3 controls, n=1 ms: hc_down 2.33 / 2.20 against 2.56 / 2.33 / 2.49, hc_up 1.84 / 1.54 against 1.74 / 1.46 / 1.45, hcx_dn 2.01 / 1.74 against 1.89 / 1.62 / 1.64, hcx_up 1.83 / 1.50 against 1.83 / 1.65 / 1.73. Mixed and inside the run-to-run spread. Removed.
+
+### 2026-12-07 11:35 UTC: SWAR sign of IQ grid bytes (rejected)
+
+`Q4Q_EXP3` first version: negate the grid bytes in the integer domain ((v xor 0xFF) + 1 per negated byte, the bytes are 1 to 127) and convert as signed chars, in place of 4 float selects per 4 weights. moe_gu n=1 2.64 / 2.82 ms against 2.56 / 2.42 / 2.59, n=2 4.82 / 4.96 against about 4.5. Slower. Removed.

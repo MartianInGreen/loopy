@@ -29,6 +29,12 @@
 #define Q4Q_HCD_R 4u
 // Token group of the n-token kernels (function constant n_tok != 1).
 #define Q4Q_NT 8u
+// Function constants 3, 1 and 6 (FC_IS_SWA, FC_K_EQ_V, FC_SEPARATE_GU slots, set on every
+// pipeline of this suite from the bits of LOOPY_Q4_EXP): experimental, bitwise-equal kernel
+// variants for A/B runs.
+#define Q4Q_EXP FC_IS_SWA
+#define Q4Q_EXP2 FC_K_EQ_V
+#define Q4Q_EXP3 FC_SEPARATE_GU
 // Max tokens in a GPU MoE decode/verify plan.
 #define Q4Q_PLAN_MAX_TOK 16u
 #define Q4Q_PLAN_SLOTS 257u
