@@ -794,6 +794,23 @@ fn execute_qwen4_bench(
                     continue;
                 }
                 rt.engine.reset()?;
+                if bench_warm_pass() {
+                    // Decode the same greedy tokens once untimed, so their PLE rows are resident
+                    // like those of the warmed prefill and prompt cases.
+                    let mut cfg = rt.generate_config(
+                        n_gen,
+                        SamplingParams::greedy(),
+                        spec_mode,
+                        draft_len,
+                        false,
+                    );
+                    cfg.stop_token_ids.clear();
+                    cfg.eos_token_id = None;
+                    let _ = rt
+                        .engine
+                        .generate_with_callback(&[seed_tok], &cfg, |_| true)?;
+                    rt.engine.reset()?;
+                }
                 if spec_mode == SpecMode::Off {
                     let mut cur_tok = seed_tok;
                     let mut total_gpu_ms = 0.0f64;
