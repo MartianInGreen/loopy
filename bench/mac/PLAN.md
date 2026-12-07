@@ -635,3 +635,15 @@ Class bench, GPU ms over 40 layers, control (2 rows) twice against each candidat
 | 1 | 13.43 / 13.35 | 25.35 / 25.31 | 10.74 / 10.70 | 20.30 / 20.34 |
 
 `batch_step_bench` with 4 rows (`r4ab`, A B A B A): batch 8 66.0 to 72.9 ms, batch 16 127.0 to 139.1 ms, hashes unchanged. Both rejected. 4 rows with 8-token groups holds 32 accumulators and 4 decoded weight sets per lane, which spills. 1 row halves the x reuse. 2 stays.
+
+### 2026-12-07 09:50 UTC: STATUS of the batch climb
+
+Gates rerun on the committed tree (`fin1`, aa8b91a plus the log): both kernel suites pass (19/19, 15/15). off, mtp1 and auto match on all 4 prompts with f64 agreement 92 / 128 / 128 / 107. Batch 8 and 16 slots match single-stream (8/8, 16/16). CLI with defaults: batch 8 aggregate decode 112.0 tok/s, end-to-end 61.3, prefill 7.6 s; batch 16 116.1, 80.5, 7.9 s.
+
+The 237 tok/s batch 8 target is not met: 120 tok/s on the step bench, 112 in the CLI. End-to-end beats llama.cpp's 37.7 by a wide margin only with identical-prompt sharing (61.3 at batch 8, 80.5 at batch 16). With distinct prompts it is 37.9 and 40.7, level with llama.cpp, because batch prefill takes two thirds of the run.
+
+Levers left, best first:
+1. Batch prefill memory. Chunks of 2048 OOM because the weights fill 11.8 of the 14 GiB wired limit. Sizing the attention scratch by the longest admitted prompt instead of the engine's full KV cap, or freeing a finished slot's caches early, could fit 2048 chunks at batch 8 (single-stream gained about 11% on long_context going to 2048).
+2. Prefill several slots in one window (short prompts together), so the 36- and 47-token prompts stop running at 200 to 250 tok/s.
+3. 16-token groups for 16-row windows in the MoE and lm head, so batch 16 decodes its weights once per step instead of twice. Needs the register budget that broke the 4-row GEMV, so try it on the grouped MoE first.
+4. Stage x in threadgroup memory for the 8-token GEMV group: the per-lane x loads, not the dequantization, are what the rows-per-half results point at.
