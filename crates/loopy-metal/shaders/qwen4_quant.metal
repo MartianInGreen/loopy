@@ -29,6 +29,12 @@
 #define Q4Q_HCD_R 4u
 // Token group of the n-token kernels (function constant n_tok != 1).
 #define Q4Q_NT 8u
+// Function constants 3, 1 and 6 (FC_IS_SWA, FC_K_EQ_V, FC_SEPARATE_GU slots, set on every
+// pipeline of this suite from the bits of LOOPY_Q4_EXP): experimental, bitwise-equal kernel
+// variants for A/B runs.
+#define Q4Q_EXP FC_IS_SWA
+#define Q4Q_EXP2 FC_K_EQ_V
+#define Q4Q_EXP3 FC_SEPARATE_GU
 // Max tokens in a GPU MoE decode/verify plan.
 #define Q4Q_PLAN_MAX_TOK 16u
 #define Q4Q_PLAN_SLOTS 257u
@@ -622,6 +628,65 @@ inline void q4q_offsets(uint sub, thread uint* off) {
     }
 }
 
+// Raw bytes lane `sub` needs from one Q4_K / Q5_K block, read with 32- and 64-bit loads (blocks
+// are 144 and 176 bytes, so every block of a 16-byte aligned tensor is 16-byte aligned).
+struct Q4qRawK {
+    uint dd;
+    uint s0, s1, s2;
+    uint2 a;
+    uint2 h;
+};
+
+template <uint QT>
+inline void q4q_rawk_load(device const uchar* blk, uint sub, thread Q4qRawK& r) {
+    uint c = sub >> 2, lg = sub & 3u;
+    r.dd = *(device const uint*)blk;
+    device const uint* sw = (device const uint*)(blk + 4u);
+    r.s0 = sw[0];
+    r.s1 = sw[1];
+    r.s2 = sw[2];
+    r.a = *(device const uint2*)(blk + (QT == Q4T_Q4K ? 16u : 48u) + c * 32u + lg * 8u);
+    r.h = QT == Q4T_Q5K ? *(device const uint2*)(blk + 16u + lg * 8u) : uint2(0u);
+}
+
+// Q4_K / Q5_K values of lane `sub` from its raw bytes. The 6-bit scales and mins come from the
+// three scale words without a branch on the sub-block (get_scale_min_k4 for j = 2c and 2c + 1).
+template <uint QT>
+inline void q4q_rawk_decode(thread const Q4qRawK& r, uint sub, thread Q4qW& w) {
+    uint c = sub >> 2;
+    half2 dd = as_type<half2>(r.dd);
+    float d = float(dd.x);
+    float dmin = float(dd.y);
+    // Scale bytes q[j] are in s0, q[j + 4] in s1, q[j + 8] in s2.
+    uint sh = 16u * (c & 1u);
+    bool lo = c < 2u;
+    uint a0 = (lo ? r.s0 : r.s1) >> sh;
+    uint b0 = (lo ? r.s1 : r.s2) >> sh;
+    uint lo4 = r.s0 >> sh;
+    uint hi4 = r.s1 >> sh;
+    uint sc0 = lo ? (a0 & 63u) : ((b0 & 0x0Fu) | (((lo4 >> 6) & 3u) << 4));
+    uint sc1 = lo ? ((a0 >> 8) & 63u) : (((b0 >> 8) & 0x0Fu) | (((lo4 >> 14) & 3u) << 4));
+    uint m0 = lo ? (b0 & 63u) : (((b0 >> 4) & 0x0Fu) | (((hi4 >> 6) & 3u) << 4));
+    uint m1 = lo ? ((b0 >> 8) & 63u) : (((b0 >> 12) & 0x0Fu) | (((hi4 >> 14) & 3u) << 4));
+    uint lo0 = r.a.x & 0x0F0F0F0Fu, lo1 = r.a.y & 0x0F0F0F0Fu;
+    uint hi0 = (r.a.x >> 4) & 0x0F0F0F0Fu, hi1 = (r.a.y >> 4) & 0x0F0F0F0Fu;
+    if (QT == Q4T_Q5K) {
+        uint hs = 2u * c;
+        lo0 |= ((r.h.x >> hs) & 0x01010101u) << 4;
+        lo1 |= ((r.h.y >> hs) & 0x01010101u) << 4;
+        hi0 |= ((r.h.x >> (hs + 1u)) & 0x01010101u) << 4;
+        hi1 |= ((r.h.y >> (hs + 1u)) & 0x01010101u) << 4;
+    }
+    w.q[0] = q4q_bytes4(lo0);
+    w.q[1] = q4q_bytes4(lo1);
+    w.q[2] = q4q_bytes4(hi0);
+    w.q[3] = q4q_bytes4(hi1);
+    float d1 = d * float(sc0), d2 = d * float(sc1);
+    float mn1 = dmin * float(m0), mn2 = dmin * float(m1);
+    w.s[0] = d1; w.s[1] = d1; w.s[2] = d2; w.s[3] = d2;
+    w.m[0] = mn1; w.m[1] = mn1; w.m[2] = mn2; w.m[3] = mn2;
+}
+
 template <uint QT, typename GP>
 inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& w) {
     if (QT == Q4T_Q6K) {
@@ -646,34 +711,9 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         w.q[2] = q4q_bytes4(v2) - 32.0f;
         w.q[3] = q4q_bytes4(v3) - 32.0f;
     } else if (QT == Q4T_Q4K || QT == Q4T_Q5K) {
-        uint c = sub >> 2, lg = sub & 3u;
-        float d = q4q_f16(blk);
-        float dmin = q4q_f16(blk + 2u);
-        uint sc0, m0, sc1, m1;
-        q4q_scale_min_k4(2u * c, blk + 4u, sc0, m0);
-        q4q_scale_min_k4(2u * c + 1u, blk + 4u, sc1, m1);
-        uint qoff = (QT == Q4T_Q4K ? 16u : 48u) + c * 32u + lg * 8u;
-        uint a0 = *(device const uint*)(blk + qoff);
-        uint a1 = *(device const uint*)(blk + qoff + 4u);
-        uint lo0 = a0 & 0x0F0F0F0Fu, lo1 = a1 & 0x0F0F0F0Fu;
-        uint hi0 = (a0 >> 4) & 0x0F0F0F0Fu, hi1 = (a1 >> 4) & 0x0F0F0F0Fu;
-        if (QT == Q4T_Q5K) {
-            uint h0 = *(device const uint*)(blk + 16u + lg * 8u);
-            uint h1 = *(device const uint*)(blk + 16u + lg * 8u + 4u);
-            uint sh = 2u * c;
-            lo0 |= ((h0 >> sh) & 0x01010101u) << 4;
-            lo1 |= ((h1 >> sh) & 0x01010101u) << 4;
-            hi0 |= ((h0 >> (sh + 1u)) & 0x01010101u) << 4;
-            hi1 |= ((h1 >> (sh + 1u)) & 0x01010101u) << 4;
-        }
-        w.q[0] = q4q_bytes4(lo0);
-        w.q[1] = q4q_bytes4(lo1);
-        w.q[2] = q4q_bytes4(hi0);
-        w.q[3] = q4q_bytes4(hi1);
-        float d1 = d * float(sc0), d2 = d * float(sc1);
-        float mn1 = dmin * float(m0), mn2 = dmin * float(m1);
-        w.s[0] = d1; w.s[1] = d1; w.s[2] = d2; w.s[3] = d2;
-        w.m[0] = mn1; w.m[1] = mn1; w.m[2] = mn2; w.m[3] = mn2;
+        Q4qRawK r;
+        q4q_rawk_load<QT>(blk, sub, r);
+        q4q_rawk_decode<QT>(r, sub, w);
     } else if (QT == Q4T_IQ2XS) {
         uint ib = sub >> 1, hh = sub & 1u;
         float d = q4q_f16(blk);
@@ -815,8 +855,8 @@ struct Q4qXsTg {
 };
 
 inline float4 q4q_xld(thread const Q4qXsTg& xs, uint t, uint k) {
-    threadgroup const float* p = xs.base + t * xs.stride + k;
-    return float4(p[0], p[1], p[2], p[3]);
+    // One 16-byte load: base is 16-byte aligned, stride and k are multiples of 4 floats.
+    return *(threadgroup const float4*)(xs.base + t * xs.stride + k);
 }
 
 // ============================================================================
@@ -1270,7 +1310,8 @@ kernel void q4q_hc_up_collapse(
     uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup float inv[Q4Q_NT * 4u];
-    threadgroup float lo[Q4Q_NT * 256u];
+    threadgroup float4 lo4[Q4Q_NT * 64u];
+    threadgroup float* lo = (threadgroup float*)lo4;
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
 #define Q4Q_HCU_CALL(Q)                                                                                   \
     if (FC_N_TOK == 1u) q4q_hc_up_body<Q, 1u>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo); \

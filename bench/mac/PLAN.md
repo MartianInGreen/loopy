@@ -700,3 +700,153 @@ None of the 3x targets is met. Why it stops here, with the evidence in THEORY.md
 - Batch decode is compute bound in per-lane f32 GEMV kernels at about 0.7 TFLOPS. MMA tiles would break bit parity with single-stream.
 
 README.md has a new section for this box with these numbers, the accuracy table and the fairness notes. `bench/mac/llama_force_simdgroup.patch` is the llama.cpp patch, and `instabox_mac.sh setup` now applies it.
+
+### 2026-12-07 11:40 UTC: kernel track, microbenchmarks and baseline (branch qwen4-d2-kernels)
+
+This track owns the weight-reading decode and verify kernels in `qwen4_quant.metal` (MoE gate/up and down, `gemv_multi`, hc_down/hc_up, LM head) and leaves engine encoding alone. It runs in `~/loopy-k2` on the box through `dec_run.sh`, which gained a `qt:<test>` step for one `qwen4_quant_test`.
+
+Measurement additions:
+- `class_bench` now prints the weight bytes one token reads per class, GB/s against those bytes (with and without barriers) and weights times tokens per microsecond. At n=2 the GB/s column divides one token's bytes by the window time, so it reads as the per-token cost of a verify window. The per-token MoE kernels read both tokens' experts, so their real traffic at n=2 is close to double.
+- `hcx_norm`, `hcx_dn` and `hcx_up` time the three kernels of the hoisted-norm HC path separately.
+- `LOOPY_Q4_EXP=<bits>` sets function constants 3, 1 and 6 on every pipeline of the quant suite (`Q4Q_EXP`, `Q4Q_EXP2`, `Q4Q_EXP3` in the shader). Experimental variants hide behind these bits, so control and candidate run from one binary in alternating steps. `hc_down_and_up_collapse` and the MoE tests check the variants (all bits set) bit for bit against the default kernels.
+
+Baseline on HEAD 0f537e2, quiet box, ms per token for all 40 layers with barriers (median of 4 interleaved controls, GB/s against one token's bytes):
+
+| Class | MB/token | n=1 ms | n=1 GB/s | n=2 ms | n=2 GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hc_down (80 sites) | 117.1 | 2.13 to 2.71 (bimodal) | 43 to 55 | 3.40 | 34.5 |
+| hc_up_collapse | 115.3 | 1.71 | 67 | 3.39 | 34.0 |
+| hcx_dn | 117.1 | 1.92 | 61 | 2.89 | 40.5 |
+| hcx_up | 115.3 | 1.80 | 64 | 3.17 | 36.3 |
+| proj (QKV, ba, indexer) | 782.6 | 3.90 | 200.7 | 4.37 | 179 |
+| out | 275.3 | 1.83 | 150.6 | 2.39 | 115 |
+| router (F32 GEMV + top-k) | 83.9 | 1.08 | 78 | 1.28 | 66 |
+| moe_gu | 268.0 | 2.61 | 103 | 4.51 | 59.4 |
+| moe_dn | 147.1 | 1.88 | 78 | 3.00 | 49.0 |
+| lm | 417.2 | 2.01 | 207 | 2.14 | 195 |
+
+Without barriers hc_down is 1.24 to 1.32 ms (89 to 95 GB/s), moe_gu 2.24 (119), moe_dn 1.43 (103). Only proj and lm are at the bandwidth target (170 GB/s or more). The small kernels lose most of their time to per-dispatch cost: hc_down at n=1 spends 27 to 34 us per dispatch on 1.46 MB.
+
+### 2026-12-07 11:30 UTC: wide threadgroups for hc_down, MoE gate/up and MoE down (rejected)
+
+New kernels `q4q_hc_down_w`, `q4q_moe_gate_up_w` and `q4q_moe_down_combine_w` run 128 * W threads per threadgroup with the same rows per threadgroup. Extra halves take a slice of each half's blocks (or experts) and hand their lane partials through threadgroup memory in block order, so every output keeps its bits (tests passed). The per-lane chain gets W times shorter. Controls in the same job, n=1 / n=2 ms with barriers:
+
+| Kernel | Control | W=2 or (4, 36) | W=4 or (8, 24) | (4, 12) |
+| --- | --- | --- | --- | --- |
+| hc_down | 2.70 to 2.75 / 3.40 | 3.51 / slower | 4.81 / slower | |
+| moe_gu | 2.52 to 2.60 / 4.47 | 2.80 / 4.69 | 2.88 / 4.92 | |
+| moe_dn (row pairs, halves) | 1.875 to 1.88 / 2.96 | 1.94 / 3.22 | 1.945 / 3.15 | 1.965 / 3.06 |
+
+All slower. A shorter dependent chain per lane does not help, and the threadgroup traffic and extra barrier cost more than it saves. The kernels are bound by issue and dispatch cost, not by per-lane latency. Removed.
+
+### 2026-12-07 11:30 UTC: unrolled inverse RMS in hc_down (rejected)
+
+Eight independent float4 loads per lane in `q4q_inv_rms` before the FMAs (same order of the sum of squares): hc_down n=1 2.58 ms against 2.12 for the control. Removed.
+
+### 2026-12-07 11:35 UTC: prefetching 1-token core for Q4_K/Q5_K HC and a parallel hc_up epilogue (rejected)
+
+`Q4Q_EXP` bit 0: hc_down issues the next block's raw weight loads before decoding the current one, and hc_up_collapse lets lanes 0 to 3 of each half load the residual and norm weight early and form the 4 stream products in parallel (lane 0 adds them in stream order, same bits). Interleaved with 3 controls, n=1 ms: hc_down 2.33 / 2.20 against 2.56 / 2.33 / 2.49, hc_up 1.84 / 1.54 against 1.74 / 1.46 / 1.45, hcx_dn 2.01 / 1.74 against 1.89 / 1.62 / 1.64, hcx_up 1.83 / 1.50 against 1.83 / 1.65 / 1.73. Mixed and inside the run-to-run spread. Removed.
+
+### 2026-12-07 11:35 UTC: SWAR sign of IQ grid bytes (rejected)
+
+`Q4Q_EXP3` first version: negate the grid bytes in the integer domain ((v xor 0xFF) + 1 per negated byte, the bytes are 1 to 127) and convert as signed chars, in place of 4 float selects per 4 weights. moe_gu n=1 2.64 / 2.82 ms against 2.56 / 2.42 / 2.59, n=2 4.82 / 4.96 against about 4.5. Slower. Removed.
+
+### 2026-12-07 12:00 UTC: Q4_K/Q5_K decode from word loads, threadgroup activations as float4 (accepted)
+
+The Q4_K/Q5_K branch of `q4q_decode` (HC weights and every other K-quant GEMV) read d and dmin as two f16 loads, the 6-bit scales through `get_scale_min_k4` with byte loads and a branch on the sub-block, and the quants as 32-bit words. Q4_K and Q5_K blocks are 144 and 176 bytes, so every block is 16-byte aligned. The new decode loads d and dmin as one word, the 12 scale bytes as three words, and quants and high bits as 64-bit pairs, then picks the scales without a branch. The threadgroup activations of hc_up_collapse are read as one float4 instead of four floats. Same values, same order (tests bit for bit).
+
+Class bench, 3 candidate runs interleaved with 4 controls, ms with barriers:
+
+| Class | n=1 control | n=1 candidate | n=2 control | n=2 candidate |
+| --- | --- | --- | --- | --- |
+| hc_down | 2.70 / 2.71 / 2.13 / 2.13 | 2.13 / 2.68 / 2.19 | 3.38 / 3.41 / 3.41 / 3.39 | 3.03 / 3.00 / 3.04 |
+| hc_up | 1.67 / 1.59 / 1.75 / 1.75 | 1.70 / 1.67 / 1.69 | 3.40 / 3.31 / 3.39 / 3.41 | 2.96 / 3.00 / 2.99 |
+| hcx_dn | 1.92 / 1.87 / 1.93 / 1.93 | 1.79 / 1.71 / 1.72 | 2.86 / 2.86 / 2.91 / 2.93 | 2.84 / 2.81 / 2.74 |
+| hcx_up | 1.79 / 1.81 / 1.79 / 1.81 | 1.76 / 1.81 / 1.89 | 3.17 / 3.20 / 3.18 / 3.16 | 2.45 / 2.50 / 2.51 |
+| proj, out | unchanged | | unchanged | |
+
+hc_down at n=1 flips between about 2.13 and 2.70 ms in both arms. Without barriers hc_down n=1 drops from 1.24 to 1.32 ms to 1.08 to 1.15 (108 GB/s). The 2-token HC kernels gain 11 to 12% (hc_down, hc_up) and 21% (hcx_up).
+
+decode_bench, C / X / C in one job (5 timed runs each, medians, tok/s):
+
+| Prompt | off C1 | off X | off C2 | MTP C1 | MTP X | MTP C2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| short_qa | 54.90 | 54.84 | 55.12 | 69.11 | 70.29 | 69.18 |
+| code_refactor | 56.32 | 54.01 | 54.14 | 63.75 | 64.77 | 63.89 |
+| long_context | 51.31 | 51.28 | 51.46 | 64.69 | 65.58 | 64.90 |
+| story_gen | 54.72 | 54.65 | 54.99 | 54.70 | 55.64 | 54.82 |
+
+MTP beats both controls on all 4 prompts, by 1.1 to 1.6%. Plain decode is within 0.6% of the controls (code_refactor's first control has a 54.4 to 56.8 spread). A later job with the change as default repeated it: MTP 70.19 / 64.74 / 65.47 / 55.54 and 70.16 / 64.49 / 65.44 / 55.47, off 54.99 / 54.10 / 51.42 / 54.72. Accepted: the verify window is where HC costs the most, and plain decode does not regress.
+
+### 2026-12-07 12:25 UTC: IQ grids as f16 with the signs xored into the f16 sign bits (rejected)
+
+`Q4Q_EXP3`: a second copy of the three IQ grids with each byte stored as an f16 (64-bit entries), so a grid word becomes 4 floats without byte extraction, and the signs go into the f16 sign bits with one xor per 2 values. Same values (tests bit for bit).
+
+All three types first, 3 runs interleaved with 4 controls: moe_gu n=1 2.60 / 2.60 / 2.59 against 2.61 / 2.60 / 2.61 / 2.61, n=2 4.35 / 4.37 / 4.35 against 4.45 to 4.52. moe_dn got slower: n=1 2.08 to 2.10 against 1.85 to 1.89, n=2 3.20 to 3.21 against 3.00 to 3.02. Without barriers both kernels gained 0 to 7%.
+
+IQ2_XS only (gate/up), 2 runs against 3 controls: moe_gu n=1 2.46 / 2.61 against 2.51 / 2.50 / 2.61, n=2 4.34 / 4.43 against 4.37 / 4.36 / 4.48. decode_bench C / X / C: off 54.99 / 54.46 / 54.81 (short_qa), 54.10 / 53.59 / 53.82, 51.42 / 50.96 / 51.22, 54.72 / 54.28 / 54.48; MTP 70.19 / 70.00 / 70.16, 64.74 / 64.45 / 64.49, 65.47 / 65.41 / 65.44, 55.54 / 55.44 / 55.47. The candidate is below both controls on every prompt and mode. My guess is that the table, twice the size, misses the constant cache more often than the dropped conversions save. Removed.
+
+### 2026-12-07 12:55 UTC: one row per half in the per-token MoE kernels, retested with constant-memory grids (rejected)
+
+The 06:36 test of fewer rows per half ran while every MoE threadgroup still copied its IQ grid into threadgroup memory, so twice the threadgroups also meant twice the grid copies. With the grids in constant memory that cost is gone, so I retested 1 row per half (`Q4Q_EXP` bit 0, twice the threadgroups) for gate/up and down. Same bits (tests pass).
+
+Class bench, 3 runs interleaved with 3 controls (a fourth control at the end ran 20 to 100% slow on everything and is left out): moe_gu n=1 2.59 / 2.66 / 2.40 against 2.53 / 2.61 / 2.58, n=2 4.47 / 4.53 / 4.32 against 4.52 / 4.53 / 4.45. moe_dn n=1 2.04 / 2.04 / 1.86 against 1.88 / 1.93 / 1.86, n=2 3.16 / 3.16 / 3.02 against 3.01 / 3.01 / 2.96.
+
+decode_bench C / X / C, tok/s: off 55.01 / 54.49 / 55.06, 54.09 / 53.70 / 54.12, 51.34 / 51.08 / 51.41, 55.17 / 54.37 / 54.82; MTP 70.15 / 70.04 / 70.11, 64.85 / 64.35 / 64.63, 65.49 / 65.34 / 65.56, 55.54 / 55.28 / 55.52. Below both controls in every cell. The 06:36 conclusion holds: less work per thread costs more than the shorter tail saves. Removed.
+
+### 2026-12-07 13:10 UTC: shared expert once per 2-token window in the per-token gate/up (inside noise, not kept)
+
+The per-token gate/up kernel reads the shared expert once per token. Under `Q4Q_EXP2`, a pipeline built for 2-token windows lets threadgroup (tile, shared, 0) run the shared expert's rows for both tokens with the 2-token group of `q4q_core` (one decode, two activation sets, same per-token arithmetic) and threadgroup (tile, shared, 1) skip its GEMV. No extra dispatch, unlike the grouped path rejected at 07:22. A new check in the MoE tests compares a 2-token call of every experiment variant against the per-token kernels bit for bit, and it passes.
+
+Class bench, moe_gu n=2, 3 runs against 4 controls: with barriers 4.57 / 5.15 / 4.97 ms against 4.53 / 4.59 / 4.57 / 4.52; without barriers 4.02 / 4.01 / 4.02 against 4.17 / 4.18 / 4.18 / 4.17. decode_bench MTP k=1, C / X / C / X / C: short_qa 70.13 / 70.12 / 70.13 / 70.21 / 70.06, code_refactor 64.77 / 64.72 / 64.67 / 64.78 / 64.64, long_context 65.45 / 65.41 / 65.45 / 65.41 / 65.38, story_gen 55.39 / 55.48 / 55.51 / 55.49 / 55.37. Every difference is under 0.15%, inside the noise. The shared expert is 1 of 9 slots, and the threadgroups that now do twice the work probably set the kernel's tail (the barrier timing got worse while the no-barrier timing improved). Not kept. The 2-token bit-for-bit check stays in the tests.
+
+### 2026-12-07 13:15 UTC: gates on the kernel-track head (577e619 plus the 2-token MoE test)
+
+- Kernel suites with `LOOPY_QWEN4_GGUF` set: `qwen4_quant_test` 19/19, `qwen4_ops_test` 15/15 (1 bench ignored), including the token invariance tests and `hc_down_and_up_collapse` for 1 to 16 tokens.
+- `qwen4_spec_parity.sh k2_spec "off mtp1 auto"`: one token sequence per prompt across off, mtp1 and auto, and every sequence equals the `loopy:off` tokens of the stored comparison (`comparison_qwen4_mac.json`). First divergence from the f64 reference: short_qa 92, code_refactor none, long_context none, story_gen 107, as before. The teacher-forced run scores exactly these tokens, so it stays at 509/512.
+- `qwen4_batch_parity.sh k2_batch k2_spec 8,16`: 8/8 and 16/16 slots match single-stream. Aggregate decode 112.6 tok/s at batch 8 (111.8 in the 11:00 STATUS) and 114.4 at batch 16 (110.1).
+
+### STATUS 2026-12-07 13:15 UTC: kernel track (branch qwen4-d2-kernels)
+
+Stopped by the three-in-a-row rule: f16 IQ grids (slower), one row per half in the MoE kernels (slower), shared expert once per 2-token window (inside noise). One lever landed: Q4_K/Q5_K blocks decoded from word loads.
+
+Decode, before (HEAD 0f537e2, 2 controls) and after (577e619, 4 controls as default), tok/s medians:
+
+| Prompt | off before | off after | MTP k=1 before | MTP k=1 after |
+| --- | ---: | ---: | ---: | ---: |
+| short_qa | 54.90 / 55.12 | 54.81 to 55.06 | 69.11 / 69.18 | 70.11 to 70.19 |
+| code_refactor | 54.14 (56.32 noisy) | 53.82 to 54.12 | 63.75 / 63.89 | 64.49 to 64.85 |
+| long_context | 51.31 / 51.46 | 51.22 to 51.42 | 64.69 / 64.90 | 65.44 to 65.56 |
+| story_gen | 54.72 / 54.99 | 54.48 to 55.17 | 54.70 / 54.82 | 55.47 to 55.54 |
+
+MTP mean of 4 prompts 63.1 to 64.0 tok/s (+1.3%); plain decode unchanged.
+
+Kernel classes, ms per token over 40 layers with barriers, before / after (GB/s against one token's bytes):
+
+| Class | n=1 | n=2 window |
+| --- | --- | --- |
+| hc_down | 2.13 to 2.71 / 2.13 to 2.68 | 3.40 (34) / 3.03 (39) |
+| hc_up_collapse | 1.71 (67) / 1.69 (68) | 3.39 (34) / 2.99 (39) |
+| hcx_dn | 1.92 (61) / 1.74 (67) | 2.89 (41) / 2.80 (42) |
+| hcx_up | 1.80 (64) / 1.81 (64) | 3.17 (36) / 2.49 (46) |
+| proj | 3.90 (201) / 3.89 (201) | 4.37 (179) / 4.37 (179) |
+| out | 1.83 (151) / 1.82 (151) | 2.39 (115) / 2.40 (115) |
+| router | 1.08 (78) / same | 1.28 (66) / same |
+| moe_gu | 2.61 (103) / 2.51 to 2.61 (103 to 107) | 4.51 (59) / 4.45 to 4.52 (59 to 60) |
+| moe_dn | 1.88 (78) / 1.85 to 1.88 (78 to 79) | 3.01 (49) / 3.00 (49) |
+| lm | 2.01 (207) / same | 2.14 (195) / same |
+
+The 170 GB/s target holds only for proj and lm, as before. HC, MoE, router and out stay at 40 to 150 GB/s.
+
+The 131 tok/s goal is out of reach. The best MTP run is short_qa at 70.1 tok/s: 1.87 tokens per step at 26.7 ms per step. 131 tok/s at that acceptance needs 14.3 ms per step. A 2-token window reads about 2.6 GB of weights (2.255 GB plus the second token's routed experts), which is 13 ms at 200 GB/s before the draft, so the goal needs every kernel at full bandwidth and no dispatch cost at all.
+
+Why the remaining kernels stop where they are, from this track's experiments and the 06:00 to 07:30 entries:
+- Per-dispatch cost, not bytes. HC moves 1.46 MB per dispatch and takes 21 to 34 us with the barrier against 13 to 15 us without. A barrier waits for the slowest threadgroup, so the critical path of one threadgroup and the dispatch tail set the time. Everything that changes threadgroup shape loses: more threadgroups (1 or 2 rows per half, here and at 06:36), fewer (4 rows per half), wider threadgroups with shorter per-lane chains, two blocks per loop step.
+- hc_down has 260 rows over K = 8192, so a dispatch is only 65 threadgroups, and each re-reads the full 32 KB activation (64 KB with the norm weights in the fused form). Activation traffic is about 5 times the weight bytes. Fewer re-reads needs more rows per threadgroup (fewer threadgroups, slower) or a split-K pass with its own dispatch, which is engine work.
+- IQ dequant is near its instruction floor for this layout. Byte-vector conversion (06:24), SWAR signs and f16 grids all lost. Constant-memory grids (07:04) were the last win there.
+- 2-token windows: the per-token MoE kernels read both tokens' experts (about twice the bytes), and deduplication through the grouped path costs more dispatches than it saves (07:22). Doing only the shared expert once is inside noise.
+
+Levers left, none of them inside this track's rules:
+1. Engine encoding: fewer dispatches and barriers per layer (fold hc_norm into the previous kernel, skip barriers between independent kernels such as router and shared gate). The empty-dispatch cost is 2.5 us and a token has about 450 dispatches.
+2. A split-K hc_down that keeps the lane and half summation order (partials per half written out, summed in order by the consumer). It needs an extra pass or a fused consumer, so it touches engine dispatch.
+3. A cheaper MTP draft or higher acceptance moves tok/s more than any kernel here: at 1.87 tokens per step, +0.1 accepted tokens is worth +5%.

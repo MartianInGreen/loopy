@@ -245,8 +245,66 @@ fn prefill_length_timing() {
     }
 }
 
+/// Weight bytes and weight count one token reads in a `class_bench` class over the trunk layers
+/// (the 8 routed experts of a token plus the shared expert for MoE; the full head for lm).
+fn class_bytes(w: &Qwen4Weights, class: &str) -> (f64, f64) {
+    use loopy_engine::qwen4_weights::{Qwen4AttnWeights, Qwen4Tensor};
+    let n_trunk = w.config().n_trunk_layers;
+    let t = |x: &Qwen4Tensor| (x.view.len as f64, (x.ne[0] * x.ne[1]) as f64);
+    let mut b = 0.0;
+    let mut n = 0.0;
+    let mut add = |(bb, nn): (f64, f64)| {
+        b += bb;
+        n += nn;
+    };
+    for lw in w.layers.iter().take(n_trunk) {
+        for hc in [&lw.hc_attn, &lw.hc_ffn] {
+            if matches!(class, "hc" | "hcx" | "hc_down" | "hcx_dn") {
+                add(t(&hc.down));
+            }
+            if matches!(class, "hc" | "hcx" | "hc_up" | "hcx_up") {
+                add(t(&hc.up));
+            }
+        }
+        match (&lw.attn, class) {
+            (Qwen4AttnWeights::Gdn(g), "proj") => {
+                add(t(&g.qkvz));
+                add(t(&g.ba));
+            }
+            (Qwen4AttnWeights::Qsa(q), "proj") => {
+                add(t(&q.q));
+                add(t(&q.k));
+                add(t(&q.v));
+                if let Some(ix) = &q.indexer {
+                    add(t(&ix.k_proj));
+                }
+            }
+            (Qwen4AttnWeights::Gdn(g), "out") => add(t(&g.ssm_out)),
+            (Qwen4AttnWeights::Qsa(q), "out") => add(t(&q.o)),
+            _ => {}
+        }
+        let m = &lw.moe.moe;
+        let (d, ff, k) = (m.d as f64, m.ff as f64, m.top_k as f64);
+        if class == "router" {
+            add((lw.moe.router.len as f64, d * m.n_experts as f64));
+        }
+        if matches!(class, "moe_gu" | "moe") {
+            add((k * 2.0 * m.gate_exps.len as f64 / m.n_experts as f64 + 2.0 * m.sh_gate.len as f64, (k + 1.0) * 2.0 * d * ff));
+        }
+        if matches!(class, "moe_dn" | "moe") {
+            add((k * m.down_exps.len as f64 / m.n_experts as f64 + m.sh_down.len as f64, (k + 1.0) * d * ff));
+        }
+    }
+    if class == "lm" {
+        add(t(&w.output));
+    }
+    (b, n)
+}
+
 /// Per-class decode kernel time over all 40 trunk layers with real weights
 /// (`MetalQwen4Engine::debug_class_bench`), with and without buffer barriers between dispatches.
+/// Also prints the weight bytes one token reads, GB/s against those bytes, and weights times
+/// tokens per us (the per-token MoE kernels read each token's experts separately).
 #[test]
 fn class_bench() {
     let Some(w) = weights() else { return };
@@ -267,9 +325,15 @@ fn class_bench() {
         for &n in &ns {
             let (b, nd) = e.debug_class_bench(c, n, true, 7).unwrap();
             let (nb, _) = e.debug_class_bench(c, n, false, 7).unwrap();
+            let (bytes, nw) = class_bytes(&w, c);
             println!(
-                "CB {c:8} n={n} dispatches {nd:4}: barriers {b:7.3} ms ({:6.2} us/disp), no barriers {nb:7.3} ms",
-                b * 1000.0 / nd.max(1) as f64
+                "CB {c:8} n={n} dispatches {nd:4}: barriers {b:7.3} ms ({:6.2} us/disp), no barriers {nb:7.3} ms | {:6.1} MB/tok {:6.1} GB/s ({:6.1} nb) {:5.0} Kw*t/us ({:5.0} nb)",
+                b * 1000.0 / nd.max(1) as f64,
+                bytes / 1e6,
+                bytes / (b * 1e6),
+                bytes / (nb * 1e6),
+                nw * n as f64 / (b * 1e6),
+                nw * n as f64 / (nb * 1e6),
             );
         }
     }

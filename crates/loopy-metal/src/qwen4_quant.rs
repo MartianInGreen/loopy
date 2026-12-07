@@ -414,6 +414,7 @@ fn n_tok_key(n_tok: u32) -> u32 {
 // Kernels
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct Qwen4QuantKernels {
     pub cache: Arc<PipelineCache>,
     /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
@@ -427,6 +428,9 @@ pub struct Qwen4QuantKernels {
     /// epilogue, hc_down_xn and hc_up_xn one token per lane (function constant 7). Same bits.
     /// `LOOPY_Q4_PAR_EPI` (0 = never).
     pub par_epi_min: u32,
+    /// Bits of experimental, bitwise-equal kernel variants for A/B runs, set as function constants
+    /// 3 (bit 0), 1 (bit 1) and 6 (bit 2) on every pipeline of the suite. `LOOPY_Q4_EXP=<bits>`.
+    pub exp: u32,
 }
 
 impl Qwen4QuantKernels {
@@ -434,7 +438,8 @@ impl Qwen4QuantKernels {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
         let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
         let par_epi_min = std::env::var("LOOPY_Q4_PAR_EPI").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8);
-        Self { cache, grid_const, grouped_fit, par_epi_min }
+        let exp = std::env::var("LOOPY_Q4_EXP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        Self { cache, grid_const, grouped_fit, par_epi_min, exp }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -444,6 +449,9 @@ impl Qwen4QuantKernels {
             quant_type: qt,
             quant_type_2: qt2,
             n_tok: n_tok_key,
+            is_swa: self.exp & 1 != 0,
+            k_eq_v: self.exp & 2 != 0,
+            separate_gu: self.exp & 4 != 0,
             ..Default::default()
         }
     }

@@ -1701,15 +1701,22 @@ impl MetalQwen4Engine {
             };
             for lw in self.weights.layers.iter().take(cfg.n_trunk_layers) {
                 for hc in [&lw.hc_attn, &lw.hc_ffn] {
-                    if class == "hcx" {
+                    // hcx: the three-kernel HC; hcx_norm / hcx_dn / hcx_up time one of them.
+                    if class.starts_with("hcx") {
                         let xn = rows(&s.hc_xn, 0, n, hcd);
                         let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
-                        self.q.hc_norm(&cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
-                        bar(&cmd, 1, &mut nd);
-                        self.q.hc_down_xn(&cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows_for(n).max(1))?;
-                        bar(&cmd, 1, &mut nd);
-                        self.q.hc_up_xn(&cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
-                        bar(&cmd, 1, &mut nd);
+                        if class == "hcx" || class == "hcx_norm" {
+                            self.q.hc_norm(&cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                        if class == "hcx" || class == "hcx_dn" {
+                            self.q.hc_down_xn(&cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows_for(n).max(1))?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                        if class == "hcx" || class == "hcx_up" {
+                            self.q.hc_up_xn(&cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
                     }
                     if class == "hc_down" || class == "hc" {
                         self.q.hc_down_inv(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, Some(&inv))?;

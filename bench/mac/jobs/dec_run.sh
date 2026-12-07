@@ -2,6 +2,7 @@
 # Runs a list of decode-track steps under one GPU lock acquisition, after building everything
 # without the lock. Usage: dec_run.sh <out-name> <step> [<step> ...], where a step is one of
 #   quant[:ENV=V;...]           loopy-metal qwen4_quant_test + qwen4_ops_test (real tensors)
+#   qt:<test>[:ENV=V;...]       one test of loopy-metal qwen4_quant_test (real tensors)
 #   eng:<test>[:ENV=V;...]      one test of crates/loopy-engine/tests/qwen4_metal_tests.rs
 # Output: bench/results/mac_dec/<out-name>.txt
 source $HOME/.cargo/env
@@ -26,6 +27,9 @@ for step in "$@"; do
   if [[ $kind == quant ]]; then
     env $envs cargo test -p loopy-metal --release --test qwen4_quant_test --test qwen4_ops_test -- --test-threads=1 2>&1 \
       | grep -E "^test |result|panicked|error|BENCH" >> $out
+  elif [[ $kind == qt ]]; then
+    env $envs cargo test -p loopy-metal --release --test qwen4_quant_test -- --test-threads=1 --nocapture --exact $a 2>&1 \
+      | grep -E "^test |result|panicked|error|BENCH|assert" >> $out
   elif [[ $kind == eng ]]; then
     env $envs cargo test --release -p loopy-engine --test qwen4_metal_tests -- --test-threads=1 --nocapture --exact $a 2>&1 \
       | grep -vE "^\s*(Compiling|Finished|Running)|^running|^$" >> $out
