@@ -423,13 +423,18 @@ pub struct Qwen4QuantKernels {
     /// the IQ grid from constant memory (function constant 2). Same bits as the fixed 8-token
     /// group. `LOOPY_Q4_GROUPED_FIT=0` restores the fixed group and the threadgroup grid copy.
     pub grouped_fit: bool,
+    /// Windows of at least this many tokens run the epilogues of the GEMV with the HcCombine
+    /// epilogue, hc_down_xn and hc_up_xn one token per lane (function constant 7). Same bits.
+    /// `LOOPY_Q4_PAR_EPI` (0 = never).
+    pub par_epi_min: u32,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
         let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
-        Self { cache, grid_const, grouped_fit }
+        let par_epi_min = std::env::var("LOOPY_Q4_PAR_EPI").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8);
+        Self { cache, grid_const, grouped_fit, par_epi_min }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -468,6 +473,30 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         let mut key = self.key(fn_name, qt, qt2, n_tok_key);
         key.fp16_acc = fc2;
+        let pso = self.cache.get_pipeline(key)?;
+        cmd.set_pipeline(&pso);
+        Ok(())
+    }
+
+    /// Whether an `n_tok`-token call runs the per-lane epilogue.
+    fn par_epi(&self, n_tok: u32) -> bool {
+        self.par_epi_min > 0 && n_tok >= self.par_epi_min
+    }
+
+    /// `bind` with function constants 2 and 7 set.
+    fn bind_fc27(
+        &self,
+        cmd: &CommandBatch<'_>,
+        fn_name: &'static str,
+        qt: QuantType,
+        qt2: QuantType,
+        n_tok_key: u32,
+        fc2: bool,
+        fc7: bool,
+    ) -> Result<(), MetalError> {
+        let mut key = self.key(fn_name, qt, qt2, n_tok_key);
+        key.fp16_acc = fc2;
+        key.use_softcap = fc7;
         let pso = self.cache.get_pipeline(key)?;
         cmd.set_pipeline(&pso);
         Ok(())
@@ -582,7 +611,9 @@ impl Qwen4QuantKernels {
             p.n_streams = shape.n_streams;
             hc_li_view = Some(hc_li);
         }
-        self.bind(cmd, "q4q_gemv_multi", qt, qt2, n_tok_key(n_tok))?;
+        // The per-lane epilogue pays off for the HcCombine epilogue only (plain stores are cheap).
+        let pe = self.par_epi(n_tok) && matches!(epi, Q4Epilogue::HcCombine { .. });
+        self.bind_fc27(cmd, "q4q_gemv_multi", qt, qt2, n_tok_key(n_tok), false, pe)?;
         for i in 0..4 {
             let m = mats.get(i).unwrap_or(&mats[0]);
             cmd.set_view(i, &m.w);
@@ -813,7 +844,7 @@ impl Qwen4QuantKernels {
         p.ks = ks_for(n_out, cols, HC_DOWN_R);
         p.r = rows_per_half;
         let rows_per_tg = rows_per_half * (8 / p.ks);
-        self.bind(cmd, "q4q_hc_down_xn", w_down.ty, w_down.ty, n_tok_key(n_tok))?;
+        self.bind_fc27(cmd, "q4q_hc_down_xn", w_down.ty, w_down.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, xn);
         cmd.set_view(2, hc_li);
@@ -847,7 +878,7 @@ impl Qwen4QuantKernels {
         p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
         p.out_stride = cur_stride;
         p.ks = 1;
-        self.bind(cmd, "q4q_hc_up_xn", w_up.ty, w_up.ty, n_tok_key(n_tok))?;
+        self.bind_fc27(cmd, "q4q_hc_up_xn", w_up.ty, w_up.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
         cmd.set_view(0, &w_up.view);
         cmd.set_view(1, xn);
         cmd.set_view(2, lo);

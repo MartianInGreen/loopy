@@ -555,6 +555,20 @@ inline float q4q_red32(float v) {
     return q4q_red16(v);
 }
 
+// Function constant 7 (FC_USE_SOFTCAP slot) on the token-group kernels: the epilogue after the
+// reduction runs one token per lane (lane `sub` takes token `sub`) instead of every token on lane
+// 0. q4q_red16 is a butterfly, so all 16 lanes of a half hold the same bits and every output is
+// computed by the same expression either way.
+#define Q4Q_PAR_EPI FC_USE_SOFTCAP
+
+// a[t] for a runtime t < NT without indexing the register array dynamically.
+template <uint NT>
+inline float q4q_pick(thread const float* a, uint t) {
+    float v = a[0];
+    for (uint i = 1u; i < NT; ++i) v = t == i ? a[i] : v;
+    return v;
+}
+
 inline void q4q_scale_min_k4(uint j, device const uchar* q, thread uint& d, thread uint& m) {
     if (j < 4u) {
         d = q[j] & 63u;
@@ -888,7 +902,7 @@ inline void q4q_core(
 // On return, lane 0 of the first half of each row group (kidx == 0) holds the final sums.
 // part needs 8 * R * NT floats. All threads of the threadgroup must call this.
 template <uint R, uint NT>
-inline void q4q_reduce(thread float* acc, uint ks, uint hid, uint sub, threadgroup float* part) {
+inline void q4q_reduce(thread float* acc, uint ks, uint hid, uint sub, threadgroup float* part, bool all_lanes = false) {
     for (uint i = 0u; i < R * NT; ++i) {
         acc[i] = q4q_red16(acc[i]);
     }
@@ -900,7 +914,7 @@ inline void q4q_reduce(thread float* acc, uint ks, uint hid, uint sub, threadgro
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint kidx = hid % ks;
-    if (kidx == 0u && sub == 0u) {
+    if (kidx == 0u && (all_lanes || sub == 0u)) {
         for (uint i = 0u; i < R * NT; ++i) {
             float v = part[hid * (R * NT) + i];
             for (uint k = 1u; k < ks; ++k) v += part[(hid + k) * (R * NT) + i];
@@ -981,8 +995,23 @@ inline void q4q_gemv_body(
         float acc[R * NT];
         for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
         q4q_core<QT, NT, R>(rp, kidx, ks, nblk, xs, nt, sub, grid, acc);
-        q4q_reduce<R, NT>(acc, ks, hid, sub, part);
-        if (kidx == 0u && sub == 0u) {
+        q4q_reduce<R, NT>(acc, ks, hid, sub, part, Q4Q_PAR_EPI);
+        if (Q4Q_PAR_EPI) {
+            uint t = sub;
+            if (kidx == 0u && t < nt) {
+                for (uint r = 0u; r < R; ++r) {
+                    uint row = row0 + r;
+                    if (row >= m.rows) continue;
+                    float y = q4q_pick<NT>(acc + r * NT, t);
+                    if (p.epi == 0u) {
+                        o[(t0 + t) * m.out_stride + row] = y;
+                    } else {
+                        q4q_hc_combine_store(o, hc_li, t0 + t, row, y, p.hc_li_stride, p.inj_off,
+                                             p.res_tok_stride, p.res_stream_stride, p.n_streams);
+                    }
+                }
+            }
+        } else if (kidx == 0u && sub == 0u) {
             for (uint r = 0u; r < R; ++r) {
                 uint row = row0 + r;
                 if (row >= m.rows) continue;
@@ -1309,8 +1338,19 @@ inline void q4q_hc_down_xn_body(
         float acc[R * NT];
         for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
         q4q_core<QT, NT, R>(rp, kidx, ks, nblk, xs, nt, sub, grid, acc);
-        q4q_reduce<R, NT>(acc, ks, hid, sub, part);
-        if (kidx == 0u && sub == 0u) {
+        q4q_reduce<R, NT>(acc, ks, hid, sub, part, Q4Q_PAR_EPI);
+        if (Q4Q_PAR_EPI) {
+            uint t = sub;
+            if (kidx == 0u && t < nt) {
+                for (uint r = 0u; r < R; ++r) {
+                    uint row = row0 + r;
+                    if (row >= p.n_out) continue;
+                    float v = p.scale * q4q_pick<NT>(acc + r * NT, t);
+                    hc_li[(t0 + t) * p.hc_li_stride + row] = v;
+                    if (row < p.n_lr) lo[(t0 + t) * p.n_lr + row] = q4q_silu(v);
+                }
+            }
+        } else if (kidx == 0u && sub == 0u) {
             for (uint r = 0u; r < R; ++r) {
                 uint row = row0 + r;
                 if (row >= p.n_out) continue;
@@ -1375,7 +1415,19 @@ inline void q4q_hc_up_xn_body(
         for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
         q4q_core<QT, NT, R>(rp, 0u, 1u, nblk, xs, nt, sub, grid, acc);
         for (uint i = 0u; i < R * NT; ++i) acc[i] = q4q_red16(acc[i]);
-        if (sub == 0u) {
+        if (Q4Q_PAR_EPI) {
+            uint t = sub;
+            if (t < nt) {
+                device const float* xt = xn + (t0 + t) * p.res_tok_stride;
+                float sum = 0.0f;
+                for (uint s = 0u; s < 4u; ++s) {
+                    float g = q4q_pick<NT>(acc + s * NT, t);
+                    float prod = xt[s * p.d + j] * q4q_sigmoid(g);
+                    sum = sum + prod;
+                }
+                cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+            }
+        } else if (sub == 0u) {
             for (uint t = 0u; t < NT; ++t) {
                 if (t >= nt) continue;
                 device const float* xt = xn + (t0 + t) * p.res_tok_stride;
