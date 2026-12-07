@@ -450,6 +450,9 @@ pub struct MetalQwen4Engine {
     /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
     /// (`LOOPY_QWEN4_MOE_GV`); `LOOPY_QWEN4_MOE_V1=1` runs the original 32-pair tiles instead.
     moe_gv_max: u32,
+    /// Token group cap of the GEMV class (`LOOPY_QWEN4_MOE_GV_NT`, default the smallest that holds
+    /// `moe_gv_max`; every value gives the same bits).
+    moe_gv_nt: u32,
     moe_v1: bool,
 }
 
@@ -550,6 +553,10 @@ impl MetalQwen4Engine {
             moe_token_max: env_usize("LOOPY_QWEN4_MOE_TOKEN_MAX", 3),
             hc_inv_buf: std::env::var("LOOPY_QWEN4_HC_INV").map_or(true, |v| v.trim() != "0"),
             moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
+            moe_gv_nt: env_usize(
+                "LOOPY_QWEN4_MOE_GV_NT",
+                Qwen4QuantKernels::moe2_gv_nt(env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32) as usize,
+            ) as u32,
             moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
         })
     }
@@ -1064,9 +1071,9 @@ impl MetalQwen4Engine {
                     // write disjoint rows and run without a barrier between them.
                     self.q.moe2_plan(cmd, m, &ids, &s.pf_plan2, nt, self.moe_gv_max)?;
                     self.step(cmd, 1, "moe_plan")?;
-                    self.q.moe2_gate_up(cmd, m, &cur, d as u32, &s.pf_plan2, &inter, &sh_gate, nt)?;
+                    self.q.moe2_gate_up(cmd, m, &cur, d as u32, &s.pf_plan2, &inter, &sh_gate, nt, self.moe_gv_nt)?;
                     self.step(cmd, 4, "moe_gate_up")?;
-                    self.q.moe2_down(cmd, m, &inter, &s.pf_plan2, &ys, nt)?;
+                    self.q.moe2_down(cmd, m, &inter, &s.pf_plan2, &ys, nt, self.moe_gv_nt)?;
                     self.step(cmd, 4, "moe_down")?;
                 }
                 self.q.moe_combine(cmd, m, &ys, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;

@@ -1402,6 +1402,12 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// Largest token group the GEMV class of a `moe2_plan` with limit `gv_max` needs (the `gv_nt`
+    /// of `moe2_gate_up` and `moe2_down`). A bigger `gv_nt` gives the same bits, only slower.
+    pub fn moe2_gv_nt(gv_max: u32) -> u32 {
+        n_tok_key(gv_max.max(1))
+    }
+
     /// Byte offset in the plan of the indirect arguments of v2 kernel `i` (0..3 gate_up, 4..7 down).
     fn moe2_args(plan: &BufferView, i: usize) -> usize {
         plan.offset + (4 + 514 + 4 * i) * 4
@@ -1419,12 +1425,13 @@ impl Qwen4QuantKernels {
         moe_inter: &BufferView,
         sh_gate: &BufferView,
         n_tok: u32,
+        gv_nt: u32,
     ) -> Result<(), MetalError> {
         check_x("moe2_gate_up", cur, cur_stride)?;
         let p = Q4qMoe2Params { m: Self::moe_params(w, cur_stride, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
         for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
             if tn == 0 {
-                self.bind(cmd, "q4q_moe2_gate_up_gemv", w.gu_ty, w.sh_ty, 1)?;
+                self.bind(cmd, "q4q_moe2_gate_up_gemv", w.gu_ty, w.sh_ty, n_tok_key(gv_nt))?;
             } else {
                 self.bind(cmd, "q4q_moe2_gate_up", w.gu_ty, w.sh_ty, tn)?;
                 cmd.set_threadgroup_memory(1, 4 * (2 * 32 * 32 + tn as usize * 32));
@@ -1448,11 +1455,12 @@ impl Qwen4QuantKernels {
         plan: &BufferView,
         ys: &BufferView,
         n_tok: u32,
+        gv_nt: u32,
     ) -> Result<(), MetalError> {
         let p = Q4qMoe2Params { m: Self::moe_params(w, 0, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
         for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
             if tn == 0 {
-                self.bind(cmd, "q4q_moe2_down_gemv", w.down_ty, w.sh_ty, 1)?;
+                self.bind(cmd, "q4q_moe2_down_gemv", w.down_ty, w.sh_ty, n_tok_key(gv_nt))?;
             } else {
                 self.bind(cmd, "q4q_moe2_down", w.down_ty, w.sh_ty, tn)?;
                 cmd.set_threadgroup_memory(1, 4 * (32 * 32 + tn as usize * 32).max(32 * tn as usize));

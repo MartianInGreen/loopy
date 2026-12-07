@@ -326,3 +326,37 @@ Engine A/B (`tile_ab`, A forces tile 0, both sides with the split hc_down off, t
 
 Every B run beats its neighbouring A runs. Accepted.
 
+### 2026-12-07 07:17 UTC: hc_down split by stream for windows up to 1024 rows
+
+hc_down has 260 output rows, so the prefill GEMM has only 9 row tiles and leaves most of the GPU idle on short windows. `q4q_hc_down_split` gives each of the 4 streams its own threadgroups (4x the grid) and writes per-stream partial sums; `q4q_hc_down_reduce` adds them in a fixed order and scales. The sum order differs from the one-accumulator kernel, so the bits change at the f32 rounding level (checked against the f64 reference and the decode form in `hc_prefill_matches_decode`). Kernel time per call: T = 40 344 to 186 us, T = 128 398 to 289 us, T = 512 899 to 831 us, T = 2048 2974 to 3053 us, so the engine uses it up to 1024 rows (`LOOPY_QWEN4_HC_SPLIT`, 0 turns it off).
+
+Engine A/B (`hcsplit_ab`, A = `LOOPY_QWEN4_HC_SPLIT=0`, B = 1024, tok/s):
+
+| Case | A median (6) | B median (5) | B/A |
+| --- | ---: | ---: | ---: |
+| pp40 | 273.5 | 302.5 | 1.106 |
+| pp128 | 465.8 | 481.8 | 1.034 |
+| pp512 | 540.1 | 542.8 | 1.005 |
+| pp2048 | 535.9 | 535.8 | 1.000 (2048-row chunks keep the old kernel) |
+
+pp512 is small but every B run (541.7 to 542.9) beats every A run (539.7 to 541.0).
+
+Gates (`tilehc_gates`, run with `LOOPY_QWEN4_MOE_GV_NT=8 LOOPY_QWEN4_MOE_T64=0` so the engine matched the commit under test): kernel suites pass, off/mtp1/auto agree on every prompt, batch 8 and 16 match single-stream. Against f64: short_qa back to all 128, long_context all 128, story_gen 107, but code_refactor now diverges at 50, the reference's tightest step (margin 0.075). Teacher-forced on code_refactor: 125/128, with misses at steps 50, 86 and 94 (gaps 0.075, 0.107, 0.031). Summed over the two prompts that moved, that is 128 + 125 = 253 against 255 for MoE v2 and for the baseline. Agreement dropped, so the split is rejected, even though every miss is a near-tie. It is replaced by the narrow-tile kernel below, which keeps the bits.
+
+GEMV class check (`gv_ab`, same binary, A = `LOOPY_QWEN4_MOE_GV=0`, B = 4): pp40 274.7 to 302.2 (1.100), pp128 454.1 to 482.7 (1.063), pp512 528.8 to 541.9 (1.025), pp2048 533.4 to 535.7 (1.004). So about half of the MoE v2 gain at short prompts comes from the GEMV class, the part that moved the short_qa near-tie.
+
+CPU syncs and the PLE gather are not worth a lever here. A warm pp40 run reports 149.5 ms wall and 148.2 ms of GPU time (from `eff_gb_s`), so the CPU-side gather, encoding and the one sync per chunk cost about 1.3 ms, under 1%.
+
+### 2026-12-07 07:32 UTC: token group of the MoE GEMV class sized to the expert
+
+The GEMV class ran every expert with the 8-token group of the decode core, so a 1-pair expert still kept 32 accumulators per thread and reduced all of them. `q4q_moe2_gate_up_gemv` and `q4q_moe2_down_gemv` now pick the group per expert (1, 2, 4 or 8, capped by the function constant the host derives from `gv_max`). Every group size gives the same per-token bits; `moe2_prefill_matches_v1` checks caps 1, 2, 4 and 8 bitwise against each other. Kernel time at T = 128 (uniform routing, IQ2_XS gate_up): 3515 to 3178 us.
+
+Engine A/B (`gvnt_ab`, A = `LOOPY_QWEN4_MOE_GV_NT=8`, both with 64-pair tiles off, tok/s):
+
+| Case | A median (6) | B median (5) | B/A |
+| --- | ---: | ---: | ---: |
+| pp40 | 312.4 | 315.0 | 1.008 |
+| pp128 | 491.4 | 494.3 | 1.006 |
+| pp512 | 536.1 | 548.4 | 1.023 (A noisy: 472 to 547) |
+
+Small, but every B run beats both neighbouring A runs on pp40 and pp128, with spreads under 1 tok/s. Same bits, so no parity change. Accepted.

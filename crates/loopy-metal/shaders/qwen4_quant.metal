@@ -2846,6 +2846,15 @@ kernel void q4q_moe2_down(
     }
 }
 
+// Token group of a GEMV-class expert with n pairs: the smallest of 1, 2, 4, 8 that holds n,
+// capped by FC_N_TOK (the host passes the group that holds the class limit). Every NT gives the
+// same per-token bits, so this only trims accumulators and reductions for 1- and 2-pair experts.
+#define Q4Q_M2_NT_SWITCH(n, CALL)                                                                \
+    if (FC_N_TOK >= 8u && (n) > 4u) { CALL(8u) }                                              \
+    else if (FC_N_TOK >= 4u && (n) > 2u) { CALL(4u) }                                         \
+    else if (FC_N_TOK >= 2u && (n) > 1u) { CALL(2u) }                                         \
+    else { CALL(1u) }
+
 // GEMV class of gate+up. Indirect grid (ff / 16, experts of the class).
 kernel void q4q_moe2_gate_up_gemv(
     device const uchar* wg [[buffer(0)]],
@@ -2873,12 +2882,45 @@ kernel void q4q_moe2_gate_up_gemv(
     device const uint* ents = plan + Q4Q_P2_PAIRS + plan[Q4Q_P2_OFF + e];
     bool shared = e >= 256u;
     if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
-    q4q_gate_up_dispatch<Q4Q_NT>(shared, wg, wu, shg, shu, shared ? 0u : e, p, cur, ents, n, inter, tile, sgid, lane, grid);
+#define Q4Q_M2GU_NT(NT) q4q_gate_up_dispatch<NT>(shared, wg, wu, shg, shu, shared ? 0u : e, p, cur, ents, n, inter, tile, sgid, lane, grid);
+    Q4Q_M2_NT_SWITCH(n, Q4Q_M2GU_NT)
+#undef Q4Q_M2GU_NT
     if (shared && tile == 0u) {
         for (uint i = 0u; i < n; ++i) {
             uint t = ents[i] / 9u;
             float g = q4q_sh_gate_dot(sh_inp, cur + t * p.x_stride, p.d, tid, sgid, lane, tmp);
             if (tid == 0u) sh_gate[t] = g;
+        }
+    }
+}
+
+template <uint NT>
+inline void q4q_moe2_down_gemv_body(
+    device const uchar* wd, device const uchar* shd, device const float* inter, uint e, bool shared,
+    device const uint* pe, uint n_ent, device float* ys, constant Q4qMoeParams& p, uint row0,
+    uint sub, threadgroup const uint* grid)
+{
+    for (uint e0 = 0u; e0 < n_ent; e0 += NT) {
+        uint nt = min(NT, n_ent - e0);
+        uint ents[NT];
+        for (uint i = 0u; i < NT; ++i) ents[i] = pe[min(e0 + i, n_ent - 1u)];
+        float acc[2u * NT];
+        if (!shared) {
+            device const uchar* w = wd + e * p.down_expert_stride;
+#define Q4Q_M2DG_R(Q) q4q_down_rows<Q, NT>(w, p.down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_M2DG_R)
+#undef Q4Q_M2DG_R
+        } else {
+#define Q4Q_M2DG_S(Q) q4q_down_rows<Q, NT>(shd, p.sh_down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_M2DG_S)
+#undef Q4Q_M2DG_S
+        }
+        if (sub == 0u) {
+            for (uint i = 0u; i < NT; ++i) {
+                if (i >= nt) continue;
+                ys[ents[i] * p.d + row0] = acc[i];
+                ys[ents[i] * p.d + row0 + 1u] = acc[NT + i];
+            }
         }
     }
 }
@@ -2907,29 +2949,9 @@ kernel void q4q_moe2_down_gemv(
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint row0 = tgp.x * 16u + hid * 2u;
-    for (uint e0 = 0u; e0 < n_ent; e0 += Q4Q_NT) {
-        uint nt = min(Q4Q_NT, n_ent - e0);
-        uint ents[Q4Q_NT];
-        for (uint i = 0u; i < Q4Q_NT; ++i) ents[i] = pe[min(e0 + i, n_ent - 1u)];
-        float acc[2u * Q4Q_NT];
-        if (!shared) {
-            device const uchar* w = wd + e * p.down_expert_stride;
-#define Q4Q_M2DG_R(Q) q4q_down_rows<Q, Q4Q_NT>(w, p.down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
-            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_M2DG_R)
-#undef Q4Q_M2DG_R
-        } else {
-#define Q4Q_M2DG_S(Q) q4q_down_rows<Q, Q4Q_NT>(shd, p.sh_down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
-            Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_M2DG_S)
-#undef Q4Q_M2DG_S
-        }
-        if (sub == 0u) {
-            for (uint i = 0u; i < Q4Q_NT; ++i) {
-                if (i >= nt) continue;
-                ys[ents[i] * p.d + row0] = acc[i];
-                ys[ents[i] * p.d + row0 + 1u] = acc[Q4Q_NT + i];
-            }
-        }
-    }
+#define Q4Q_M2DN_NT(NT) q4q_moe2_down_gemv_body<NT>(wd, shd, inter, e, shared, pe, n_ent, ys, p, row0, sub, grid);
+    Q4Q_M2_NT_SWITCH(n_ent, Q4Q_M2DN_NT)
+#undef Q4Q_M2DN_NT
 }
 
 // ============================================================================
