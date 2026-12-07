@@ -1069,3 +1069,16 @@ What the table says: the weight stages (gdn_proj, qsa_proj, MoE gate/up and down
 After a rejected draft the next draft command buffer starts with a replay of the GDN states and PLE conv for the kept rows (one dispatch per layer, about 70 in all) in a barrier segment of its own. Nothing in the MTP passes reads what the replay writes, so with `LOOPY_QWEN4_SIDE=N` the engine queues the replay layers and encodes N of them in each of the MTP chain's segments before its barrier, flushing the rest at the end of the command buffer.
 
 `env_ab_fx.sh fx_side "LOOPY_QWEN4_SIDE=0" "LOOPY_QWEN4_SIDE=2" db,tg`, MTP mean of 4 prompts per process: control 67.26, 67.17, 67.22, candidate 67.20, 67.23. story_gen, which rejects the most drafts, 59.77 against 59.73. Draft 1.31 against 1.29 ms, tg128 55.4 both. Noise. The replay segment was already cheap next to the draft's own 17 barriers. Code removed.
+
+### 2026-12-07 19:45 UTC: router top-k inside the MoE gate/up kernel (accepted)
+
+On the per-token MoE path (n up to 3) the router select kernel (softmax over 256 logits, top 8, renormalised weights) ran as its own dispatch and barrier between the router GEMV and `moe_gate_up`. The new entry point `q4q_moe_gate_up_route` takes the logits instead of the ids: each routed threadgroup runs the selection for its token in its first simdgroup (`q4q_route_simd`, the same arithmetic as `q4q_router_select`: group maxima, exp, sums in the same order, lowest id wins ties), keeps its own expert, and threadgroup (0, 0, t) writes the ids and weights for `moe_down`. 40 dispatches and 40 barriers fewer per window. The selection is computed 9 x ff/16 times per token instead of once, all from 1 KB of logits in cache. The dequant loops are untouched. `moe_gate_up_route_matches_select` checks ids, weights, gate/up output and the shared gate bitwise against select plus gate/up for n = 1, 2, 3, 16 at several start rows, with ties and an all-equal row.
+
+Two A/Bs of `LOOPY_QWEN4_ROUTE_GU=0` against `=1` (C X C X C, MTP mean of 4 prompts per process):
+
+| Run | C | X | C | X | C | off, C / X median | tg128 C / X |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| fx_route | 67.94 | 67.49 | 67.15 | 67.38 | 67.15 | 53.30 / 53.78 | 55.5 / 56.0 |
+| fx_route2 | 67.24 | 67.39 | 67.14 | 67.45 | 67.24 | 53.36 / 53.82 | |
+
+The first control's 67.94 comes from one short_qa run at 77.04 (the known short_qa outlier; its other runs are 74.2 to 74.3). Per-prompt MTP medians favour the candidate on all four prompts in both runs (+0.2 to +0.5%), off mode +0.9%, tg128 +0.9%. Small and consistent. Made the default.

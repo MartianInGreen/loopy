@@ -518,6 +518,9 @@ pub struct MetalQwen4Engine {
     no_barrier: bool,
     /// Timing experiment: stages whose closing barrier is dropped (`LOOPY_QWEN4_NOBARRIER_AT`).
     nb_stages: Vec<String>,
+    /// The per-token MoE gate/up runs the router top-k in its prologue instead of a separate
+    /// select dispatch (same bits; `LOOPY_QWEN4_ROUTE_GU=0` goes back to the select dispatch).
+    pub route_in_gate_up: bool,
     /// Dispatches and barriers per stage name, counted while `count_stages` is on.
     count_stages: bool,
     stage_counts: std::cell::RefCell<BTreeMap<String, (u64, u64)>>,
@@ -655,6 +658,7 @@ impl MetalQwen4Engine {
             spec_gpu_ms: 0.0,
             no_barrier: env_flag("LOOPY_QWEN4_NOBARRIER"),
             nb_stages: env_list("LOOPY_QWEN4_NOBARRIER_AT"),
+            route_in_gate_up: std::env::var("LOOPY_QWEN4_ROUTE_GU").map_or(true, |v| v.trim() != "0"),
             count_stages: false,
             stage_counts: std::cell::RefCell::new(BTreeMap::new()),
             draft_ctx,
@@ -1225,7 +1229,9 @@ impl MetalQwen4Engine {
                     self.step(cmd, 1, "router")?;
                 }
                 let per_token = n <= self.moe_token_max.max(1) || n > QWEN4_METAL_MAX_WINDOW;
-                if !self.skip("router") && !self.skip("topk") {
+                // The per-token gate/up can pick its experts from the logits itself (same bits).
+                let fused = per_token && self.route_in_gate_up && !self.skip("router") && !self.skip("topk");
+                if !fused && !self.skip("router") && !self.skip("topk") {
                     self.q.router_select(cmd, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
                     self.step(cmd, 1, "topk")?;
                 }
@@ -1233,7 +1239,10 @@ impl MetalQwen4Engine {
                     return Ok(());
                 }
                 if per_token {
-                    if !self.skip("moe_gate_up") {
+                    if fused && !self.skip("moe_gate_up") {
+                        self.q.moe_gate_up_route(cmd, m, &cur, d as u32, &logits, &ids, &tw, &inter, &sh_gate, nt)?;
+                        self.step(cmd, 1, "moe_gate_up")?;
+                    } else if !self.skip("moe_gate_up") {
                         self.q.moe_gate_up(cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
                         self.step(cmd, 1, "moe_gate_up")?;
                     }

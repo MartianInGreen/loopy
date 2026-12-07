@@ -1776,6 +1776,110 @@ kernel void q4q_moe_gate_up(
     }
 }
 
+// Router softmax and top-8 of 256 logits in one simdgroup, with the arithmetic of
+// q4q_router_select: lane l holds logits l + 32 i, so group i's max and sum are the simdgroup
+// reductions that kernel's simdgroup i computes, and the 8 group sums are added in group order.
+// The ranks come from 8 rounds of "largest probability, lowest id among equals", which is the
+// order q4q_router_select's rank count defines. Every lane returns the expert of rank `want`;
+// lane r < 8 also returns the id and weight of rank r.
+inline uint q4q_route_simd(device const float* lg, uint want, uint lane, thread uint& my_id, thread float& my_w)
+{
+    float pr[8];
+    float gm[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        pr[i] = lg[i * 32u + lane];
+        gm[i] = simd_max(pr[i]);
+    }
+    float mx = gm[0];
+    for (uint i = 1u; i < 8u; ++i) mx = max(mx, gm[i]);
+    float gs[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        pr[i] = exp(pr[i] - mx);
+        gs[i] = q4q_red32(pr[i]);
+    }
+    float sum = gs[0];
+    for (uint i = 1u; i < 8u; ++i) sum += gs[i];
+    float inv = 1.0f / sum;
+    for (uint i = 0u; i < 8u; ++i) pr[i] = pr[i] * inv;
+    uint taken = 0u;
+    uint expert = 0u;
+    float st = 0.0f;
+    float my_p = 0.0f;
+    my_id = 0u;
+    for (uint r = 0u; r < 8u; ++r) {
+        float bp = -1.0f;
+        uint bi = 8u;
+        for (uint i = 0u; i < 8u; ++i) {
+            bool ok = (taken & (1u << i)) == 0u && pr[i] > bp;
+            bp = ok ? pr[i] : bp;
+            bi = ok ? i : bi;
+        }
+        float m = simd_max(bp);
+        uint win = simd_min((bp == m && bi < 8u) ? bi * 32u + lane : 0xFFFFFFFFu);
+        if ((win & 31u) == lane) taken |= 1u << (win >> 5);
+        if (r == want) expert = win;
+        if (r == lane) {
+            my_id = win;
+            my_p = m;
+        }
+        st = st + m;
+    }
+    float denom = max(st, 6.103515625e-5f);
+    my_w = my_p / denom;
+    return expert;
+}
+
+// q4q_moe_gate_up with the router selection in its prologue: reads the router logits
+// ([T][256]) instead of topk_ids, and threadgroup (0, 0, t) writes topk_ids[t] and topk_w[t]
+// for the down kernel. Same bits as q4q_router_select followed by q4q_moe_gate_up.
+kernel void q4q_moe_gate_up_route(
+    device const uchar* wg [[buffer(0)]],
+    device const uchar* wu [[buffer(1)]],
+    device const uchar* shg [[buffer(2)]],
+    device const uchar* shu [[buffer(3)]],
+    device const float* sh_inp [[buffer(4)]],
+    device const float* cur [[buffer(5)]],
+    device const float* logits [[buffer(6)]],
+    device float* inter [[buffer(7)]],
+    device float* sh_gate [[buffer(8)]],
+    constant Q4qMoeParams& p [[buffer(9)]],
+    device uint* topk_ids [[buffer(10)]],
+    device float* topk_w [[buffer(11)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tmp[4];
+    uint tile = tgp.x, k = tgp.y, t = tgp.z;
+    bool shared = k >= p.top_k;
+    uint expert = 0u;
+    if (!shared) {
+        uint my_id;
+        float my_w;
+        expert = q4q_route_simd(logits + t * 256u, k, lane, my_id, my_w);
+        if (tile == 0u && k == 0u && sgid == 0u && lane < 8u) {
+            topk_ids[t * 8u + lane] = my_id;
+            topk_w[t * 8u + lane] = my_w;
+        }
+    }
+    uint ents[1];
+    ents[0] = t * 9u + k;
+    if (FC_FP16_ACC) {
+        q4q_gate_up_dispatch<1u>(shared, wg, wu, shg, shu, expert, p, cur, ents, 1u, inter, tile, sgid, lane,
+                                 q4q_cgrid(FC_QUANT_TYPE));
+    } else {
+        if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_gate_up_dispatch<1u>(shared, wg, wu, shg, shu, expert, p, cur, ents, 1u, inter, tile, sgid, lane,
+                                 (threadgroup const uint*)grid);
+    }
+    if (shared && tile == 0u) {
+        float g = q4q_sh_gate_dot(sh_inp, cur + t * p.x_stride, p.d, tid, sgid, lane, tmp);
+        if (tid == 0u) sh_gate[t] = g;
+    }
+}
+
 // Grouped form over a q4q_moe_plan. Grid (ff / 16, max_slots).
 kernel void q4q_moe_gate_up_grouped(
     device const uchar* wg [[buffer(0)]],

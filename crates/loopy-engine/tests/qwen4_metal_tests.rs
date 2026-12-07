@@ -517,6 +517,16 @@ fn barrier_sweep() {
         }
         (skip, nb)
     };
+    // Engine knob `route:<0|1>`; the default is restored before each config.
+    let route0 = e.route_in_gate_up;
+    let set_knobs = |e: &mut MetalQwen4Engine, c: &str| {
+        e.route_in_gate_up = route0;
+        for part in c.split('+') {
+            if let Some(x) = part.strip_prefix("route:") {
+                e.route_in_gate_up = x == "1";
+            }
+        }
+    };
     let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
     let mut cur = pf.next_token_id;
     let print_counts = |what: &str, c: Vec<(String, u64, u64)>| {
@@ -544,6 +554,7 @@ fn barrier_sweep() {
             let mut cur = pf.next_token_id;
             let (skip, nb) = parse(c);
             e.debug_set_timing_knobs(skip, nb);
+            set_knobs(&mut e, c);
             for (slot, n) in [(0usize, 1usize), (1, 2)] {
                 for r in 0..reps + 1 {
                     let out = e.forward_window(&vec![cur; n], SamplingMode::Greedy).unwrap();

@@ -1081,6 +1081,39 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// `router_select` + `moe_gate_up` in one dispatch: the gate/up threadgroups pick their expert
+    /// from the router logits (`[T][256]`, softmax and top-8 with `router_select`'s arithmetic)
+    /// and write `topk_ids` / `topk_w` for `moe_down_combine`. Same bits as the two dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_route(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        logits: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_gate_up_route", cur, cur_stride)?;
+        if w.n_experts != 256 {
+            return Err(invalid(format!("moe_gate_up_route: n_experts={}", w.n_experts)));
+        }
+        let p = Self::moe_params(w, cur_stride, n_tok)?;
+        self.bind_fc2(cmd, "q4q_moe_gate_up_route", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, logits);
+        cmd.set_bytes(9, &p);
+        cmd.set_view(10, topk_ids);
+        cmd.set_view(11, topk_w);
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
+        Ok(())
+    }
+
     /// Grouped gate/up over a `moe_plan`: each used expert's weights are read once per window.
     /// Bitwise equal to `moe_gate_up`.
     pub fn moe_gate_up_grouped(
