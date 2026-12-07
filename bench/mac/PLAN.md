@@ -1036,3 +1036,36 @@ Final 5-round comparison, `bench/results/mac/comparison_qwen4_mac.{md,json}` (th
 Teacher-forced agreement was not rerun: the kernel track's change is bitwise identical and the scheduling track changes only the draft, so verify logits and greedy tokens are unchanged (the stored 509/512 for loopy stands).
 
 Where it stops: plain decode at 125 GB/s of the 200 GB/s ceiling, because the weight kernels are bound by instruction issue and per-dispatch latency (a barrier-free 2-token window still takes 18.5 ms, capping MTP near 96 tok/s); prefill at about 80 to 85% of the measured MMA ceiling; batch decode at about 0.7 TFLOPS in per-lane f32 GEMV, kept so slots match single-stream. 3x is reachable on none of the throughput metrics on this GPU without giving up the exactness rules. The levers left are a split-K hc_down with a decode-matching sum order (prefill and verify), better draft acceptance, and engine-level dispatch fusion.
+
+### 2026-12-07 16:40 UTC: FUSE track (branch qwen4-d3-fuse), dispatch and barrier census
+
+Scope: engine encoding order and barriers outside HC, the small kernels (router top-k, norms, copies, GDN and QSA glue), and the MoE dispatch chain. New tools: the `barrier_sweep` test in `qwen4_metal_tests.rs` (stage counts, then timed configs that skip a stage class, drop barriers after a stage, or flip a knob), `bench/mac/jobs/barrier_sweep.sh` to run it and the ops tests on the box, and `bench/mac/jobs/env_ab_fx.sh` for one-build A/Bs of an env knob (C X C X C under one lock).
+
+Census on short_qa after prefill (one `step()` is one dispatch group followed by one barrier):
+
+| Stage | n=1 dispatches | n=2 dispatches | skip, n=1 ms | skip, n=2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| hc_attn + hc_ffn + hc_head (other track) | 162 | 243 | -4.16 | -5.38 |
+| gdn_proj (30 layers) | 30 | 30 | -3.07 | -3.39 |
+| gdn | 30 | 30 | -1.04 | -0.99 |
+| gdn_out | 30 | 30 | -1.39 | -1.75 |
+| qsa_proj (10 layers) | 10 | 10 | -0.88 | -1.06 |
+| qsa_prep | 10 | 10 | -0.12 | -0.09 |
+| qsa_attn | 10 | 10 | -0.43 | -0.45 |
+| qsa_out | 10 | 10 | -0.44 | -0.60 |
+| router GEMV | 40 | 40 | -0.79 | -0.79 |
+| router top-k | 40 | 40 | -0.38 | -0.23 |
+| moe_gate_up | 40 | 40 | -2.48 | -4.39 |
+| moe_down (with combine) | 40 | 40 | -1.76 | -2.81 |
+| embed, ple, lm_head | 4 | 4 | | |
+| total | 457 (456 barriers) | 538 (537 barriers) | 18.2 ms base | 24.1 ms base |
+
+The draft is 18 dispatches and 17 barriers (1.2 ms). Skipping a stage drops its dispatches and its barrier, so a skip delta is the stage's full cost on the critical path. Dropping single barriers (the dispatch stays): after gdn -0.24 / -0.36 ms, after top-k -0.19 / -0.26, after qsa_prep -0.1. The noisy first sweep had all non-HC barriers dropped at -3.1 / -2.5 ms.
+
+What the table says: the weight stages (gdn_proj, qsa_proj, MoE gate/up and down, router GEMV) are most of the time and belong to the weight kernels. Of the small kernels only the GDN recurrence (at about 230 GB/s on its 4 MB state, so at bandwidth), top-k (10 us) and QSA attention (45 to 55 us per dispatch whatever the key count, 4.7 GB/s at 128 keys) cost anything. The QSA prep, embed and PLE steps are under 0.15 ms each in total.
+
+### 2026-12-07 18:55 UTC: replay dispatches spread over the draft's barrier segments (rejected)
+
+After a rejected draft the next draft command buffer starts with a replay of the GDN states and PLE conv for the kept rows (one dispatch per layer, about 70 in all) in a barrier segment of its own. Nothing in the MTP passes reads what the replay writes, so with `LOOPY_QWEN4_SIDE=N` the engine queues the replay layers and encodes N of them in each of the MTP chain's segments before its barrier, flushing the rest at the end of the command buffer.
+
+`env_ab_fx.sh fx_side "LOOPY_QWEN4_SIDE=0" "LOOPY_QWEN4_SIDE=2" db,tg`, MTP mean of 4 prompts per process: control 67.26, 67.17, 67.22, candidate 67.20, 67.23. story_gen, which rejects the most drafts, 59.77 against 59.73. Draft 1.31 against 1.29 ms, tg128 55.4 both. Noise. The replay segment was already cheap next to the draft's own 17 barriers. Code removed.

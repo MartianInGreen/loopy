@@ -516,6 +516,11 @@ pub struct MetalQwen4Engine {
     /// Timing experiment: no barriers between dependent steps (`LOOPY_QWEN4_NOBARRIER=1`). The
     /// output is garbage; only the time means something.
     no_barrier: bool,
+    /// Timing experiment: stages whose closing barrier is dropped (`LOOPY_QWEN4_NOBARRIER_AT`).
+    nb_stages: Vec<String>,
+    /// Dispatches and barriers per stage name, counted while `count_stages` is on.
+    count_stages: bool,
+    stage_counts: std::cell::RefCell<BTreeMap<String, (u64, u64)>>,
     /// Context rows for the draft head (`LOOPY_QWEN4_DRAFT_CTX`, capacity
     /// `LOOPY_QWEN4_DRAFT_CTX_CAP` rows).
     draft_ctx: Option<DraftCtx>,
@@ -649,6 +654,9 @@ impl MetalQwen4Engine {
             spec_pipe: std::env::var("LOOPY_QWEN4_SPEC_PIPE").map_or(true, |v| v.trim() != "0"),
             spec_gpu_ms: 0.0,
             no_barrier: env_flag("LOOPY_QWEN4_NOBARRIER"),
+            nb_stages: env_list("LOOPY_QWEN4_NOBARRIER_AT"),
+            count_stages: false,
+            stage_counts: std::cell::RefCell::new(BTreeMap::new()),
             draft_ctx,
             mtp_merge: std::env::var("LOOPY_QWEN4_MTP_MERGE").map_or(true, |v| v.trim() != "0"),
         })
@@ -800,12 +808,38 @@ impl MetalQwen4Engine {
     /// Ends one dependent step: a buffer barrier, or a timed stage boundary when profiling.
     fn step(&self, cmd: &mut CommandBatch<'_>, n_disp: u32, stage: &str) -> Result<()> {
         self.dispatches.set(self.dispatches.get() + n_disp);
+        if self.count_stages {
+            let mut m = self.stage_counts.borrow_mut();
+            let e = m.entry(stage.to_string()).or_default();
+            e.0 += n_disp as u64;
+            e.1 += 1;
+        }
         if self.profiling {
             cmd.end_stage(stage)?;
-        } else if !self.no_barrier {
+        } else if !self.no_barrier && !(!self.nb_stages.is_empty() && self.nb_stages.iter().any(|x| x == stage)) {
             cmd.memory_barrier_buffers();
         }
         Ok(())
+    }
+
+    /// Timing experiments: kernel classes to leave out (`LOOPY_QWEN4_SKIP`) and stages whose
+    /// barrier is dropped (`LOOPY_QWEN4_NOBARRIER_AT`). The output is garbage while either is set.
+    pub fn debug_set_timing_knobs(&mut self, skip: Vec<String>, nb_stages: Vec<String>) {
+        self.skip = skip;
+        self.nb_stages = nb_stages;
+    }
+
+    /// Experiment knobs of the kernel suites (A/B inside one process).
+    pub fn debug_kernels_mut(&mut self) -> (&mut Qwen4QuantKernels, &mut Qwen4OpsKernels) {
+        (&mut self.q, &mut self.o)
+    }
+
+    /// Starts (true) or stops counting dispatches and barriers per stage, and returns the counts
+    /// gathered so far (stage, dispatches, barriers).
+    pub fn debug_stage_counts(&mut self, on: bool) -> Vec<(String, u64, u64)> {
+        self.count_stages = on;
+        let m = std::mem::take(&mut *self.stage_counts.borrow_mut());
+        m.into_iter().map(|(k, (d, b))| (k, d, b)).collect()
     }
 
     /// Rows per half of hc_down_xn for an `n`-row window.
@@ -977,7 +1011,7 @@ impl MetalQwen4Engine {
         let (qkvz, ba) = self.gdn_inputs(il, n);
         let out = rows(&s.gdn_out, 0, n, vd);
         let cur = rows(&s.cur, 0, n, d);
-        if !self.skip("proj") {
+        if !self.skip("proj") && !self.skip("gdn_proj") {
             let nd = self.enc_proj(cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, ba_w)], &cur, d, n as u32, mode)?;
             self.step(cmd, nd, "gdn_proj")?;
         }
@@ -1010,7 +1044,7 @@ impl MetalQwen4Engine {
             }
             self.step(cmd, segs.len() as u32, "gdn")?;
         }
-        if !self.skip("out") {
+        if !self.skip("out") && !self.skip("gdn_out") {
             self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, 0, n, mode)?;
             self.step(cmd, 1, "gdn_out")?;
         }
@@ -1058,7 +1092,7 @@ impl MetalQwen4Engine {
                 mats.push(Self::mat(&ix.q_proj, &idx_q, idx_q_w));
             }
         }
-        if !self.skip("proj") {
+        if !self.skip("proj") && !self.skip("qsa_proj") {
             let nd = self.enc_proj(cmd, &mats, &cur, d, n as u32, mode)?;
             self.step(cmd, nd, "qsa_proj")?;
         }
@@ -1068,7 +1102,7 @@ impl MetalQwen4Engine {
             Some(ix) => (&ix.k_norm, &ix.q_norm),
             None => (&qw.k_norm, &qw.q_norm),
         };
-        if !skip_attn {
+        if !skip_attn && !self.skip("qsa_prep") {
             for sg in segs {
                 let c = self.qsa_cache(which, sg.seq)?;
                 self.o.qsa_prep(
@@ -1121,7 +1155,7 @@ impl MetalQwen4Engine {
                 self.step(cmd, n_idx, "indexer")?;
             }
         }
-        if !skip_attn {
+        if !skip_attn && !self.skip("qsa_attn") {
             let mut nd = 0u32;
             for (i, sg) in segs.iter().enumerate() {
                 let shape = &self.seqs[sg.seq].shape;
@@ -1159,7 +1193,7 @@ impl MetalQwen4Engine {
             }
             self.step(cmd, nd, "qsa_attn")?;
         }
-        if !self.skip("out") {
+        if !self.skip("out") && !self.skip("qsa_out") {
             self.enc_out_combine(cmd, &qw.o, &attn_out, ao_w, 0, n, mode)?;
             self.step(cmd, 1, "qsa_out")?;
         }
@@ -1186,18 +1220,27 @@ impl MetalQwen4Engine {
         let m = &mw.moe;
         match self.op_mode(mode, "moe") {
             Mode::Seq => {
-                if !self.skip("router") {
-                    self.q.router_topk(cmd, &mw.router, &cur, d as u32, d as u32, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
-                    self.step(cmd, 2, "router")?;
+                if !self.skip("router") && !self.skip("router_gemv") {
+                    self.q.router_gemv(cmd, &mw.router, &cur, d as u32, d as u32, n_exp as u32, &logits, nt)?;
+                    self.step(cmd, 1, "router")?;
+                }
+                let per_token = n <= self.moe_token_max.max(1) || n > QWEN4_METAL_MAX_WINDOW;
+                if !self.skip("router") && !self.skip("topk") {
+                    self.q.router_select(cmd, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
+                    self.step(cmd, 1, "topk")?;
                 }
                 if self.skip("moe") {
                     return Ok(());
                 }
-                if n <= self.moe_token_max.max(1) || n > QWEN4_METAL_MAX_WINDOW {
-                    self.q.moe_gate_up(cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
-                    self.step(cmd, 1, "moe_gate_up")?;
-                    self.q.moe_down_combine(cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
-                    self.step(cmd, 1, "moe_down")?;
+                if per_token {
+                    if !self.skip("moe_gate_up") {
+                        self.q.moe_gate_up(cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
+                        self.step(cmd, 1, "moe_gate_up")?;
+                    }
+                    if !self.skip("moe_down") {
+                        self.q.moe_down_combine(cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                        self.step(cmd, 1, "moe_down")?;
+                    }
                 } else {
                     self.q.moe_plan(cmd, &ids, &s.plan, top_k as u32, nt)?;
                     self.step(cmd, 1, "moe_plan")?;

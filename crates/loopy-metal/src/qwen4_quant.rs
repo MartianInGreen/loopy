@@ -918,8 +918,26 @@ impl Qwen4QuantKernels {
         topk_w: &BufferView,
         n_tok: u32,
     ) -> Result<(), MetalError> {
-        if n_exp != 256 || top_k == 0 || top_k > 16 {
-            return Err(invalid(format!("router_topk: n_exp={n_exp} top_k={top_k}")));
+        self.router_gemv(cmd, w_router, cur, cur_stride, d, n_exp, logits_scratch, n_tok)?;
+        cmd.memory_barrier_buffers();
+        self.router_select(cmd, n_exp, top_k, logits_scratch, topk_ids, topk_w, n_tok)
+    }
+
+    /// First half of `router_topk`: the F32 router GEMV into `logits_scratch [T][n_exp]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_gemv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_router: &BufferView,
+        cur: &BufferView,
+        cur_stride: u32,
+        d: u32,
+        n_exp: u32,
+        logits_scratch: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_exp != 256 {
+            return Err(invalid(format!("router_gemv: n_exp={n_exp}")));
         }
         self.gemv(
             cmd,
@@ -934,8 +952,24 @@ impl Qwen4QuantKernels {
             cur,
             cur_stride,
             n_tok,
-        )?;
-        cmd.memory_barrier_buffers();
+        )
+    }
+
+    /// Second half of `router_topk`: softmax and top-k of the logits (needs a barrier after
+    /// `router_gemv`).
+    pub fn router_select(
+        &self,
+        cmd: &CommandBatch<'_>,
+        n_exp: u32,
+        top_k: u32,
+        logits_scratch: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_exp != 256 || top_k == 0 || top_k > 16 {
+            return Err(invalid(format!("router_select: n_exp={n_exp} top_k={top_k}")));
+        }
         let p = Q4qRouterParams { n_tok, n_exp, top_k, logits_stride: n_exp };
         self.bind(cmd, "q4q_router_select", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, logits_scratch);

@@ -491,3 +491,94 @@ fn batch_step_bench() {
         }
     }
 }
+
+/// Dependency-cost sweep: GPU ms of 1- and 2-token windows and the wall ms of a k=1 draft under
+/// timing knobs, configs alternating round by round in one process. `LOOPY_SW_CFGS` is a
+/// `;`-separated list of `base`, `nb:<stage>,<stage>` (drop the barrier after these stages) and
+/// `skip:<class>,<class>` (leave these kernel classes out); `+` joins an nb and a skip part.
+/// Knobs other than `base` give garbage tokens. Also prints dispatches and barriers per stage of
+/// one 1-token and one 2-token window and of a k=1 draft.
+#[test]
+fn barrier_sweep() {
+    let Some(w) = weights() else { return };
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let toks = prompt_tokens("short_qa");
+    let cfgs: Vec<String> = std::env::var("LOOPY_SW_CFGS").unwrap_or("base".into()).split(';').map(|s| s.trim().to_string()).collect();
+    let rounds: usize = std::env::var("LOOPY_SW_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let reps: usize = std::env::var("LOOPY_SW_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let parse = |c: &str| -> (Vec<String>, Vec<String>) {
+        let (mut skip, mut nb) = (Vec::new(), Vec::new());
+        for part in c.split('+') {
+            if let Some(x) = part.strip_prefix("nb:") {
+                nb.extend(x.split(',').map(|s| s.to_string()));
+            } else if let Some(x) = part.strip_prefix("skip:") {
+                skip.extend(x.split(',').map(|s| s.to_string()));
+            }
+        }
+        (skip, nb)
+    };
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    let mut cur = pf.next_token_id;
+    let print_counts = |what: &str, c: Vec<(String, u64, u64)>| {
+        let (td, tb) = c.iter().fold((0, 0), |a, x| (a.0 + x.1, a.1 + x.2));
+        println!("SWCOUNT {what} total dispatches {td} barriers {tb}");
+        for (k, d, b) in &c {
+            println!("SWCOUNT {what} {k:14} dispatches {d:4} barriers {b:4}");
+        }
+    };
+    for n in [1usize, 2] {
+        e.debug_stage_counts(true);
+        let out = e.forward_window(&vec![cur; n], SamplingMode::Greedy).unwrap();
+        cur = out.token_ids[0];
+        print_counts(&format!("n={n}"), e.debug_stage_counts(false));
+    }
+    e.debug_stage_counts(true);
+    e.draft_mtp_greedy(cur, 1).unwrap();
+    print_counts("draft", e.debug_stage_counts(false));
+    let mut res: Vec<[Vec<f64>; 3]> = vec![[Vec::new(), Vec::new(), Vec::new()]; cfgs.len()];
+    for _ in 0..rounds {
+        for (ci, c) in cfgs.iter().enumerate() {
+            e.debug_set_timing_knobs(Vec::new(), Vec::new());
+            e.reset().unwrap();
+            let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+            let mut cur = pf.next_token_id;
+            let (skip, nb) = parse(c);
+            e.debug_set_timing_knobs(skip, nb);
+            for (slot, n) in [(0usize, 1usize), (1, 2)] {
+                for r in 0..reps + 1 {
+                    let out = e.forward_window(&vec![cur; n], SamplingMode::Greedy).unwrap();
+                    cur = out.token_ids[0].min(1000);
+                    if r > 0 {
+                        res[ci][slot].push(out.gpu_ms);
+                    }
+                }
+            }
+            for r in 0..reps + 1 {
+                let t = std::time::Instant::now();
+                e.draft_mtp_greedy(cur, 1).unwrap();
+                if r > 0 {
+                    res[ci][2].push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+    }
+    e.debug_set_timing_knobs(Vec::new(), Vec::new());
+    let med = |v: &Vec<f64>| {
+        let mut s = v.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s[s.len() / 2]
+    };
+    let base: Vec<f64> = (0..3).map(|i| med(&res[0][i])).collect();
+    for (ci, c) in cfgs.iter().enumerate() {
+        let m: Vec<f64> = (0..3).map(|i| med(&res[ci][i])).collect();
+        println!(
+            "SW {c:40} n1 {:7.3} ({:+6.3}) n2 {:7.3} ({:+6.3}) draft {:6.3} ({:+6.3})",
+            m[0],
+            m[0] - base[0],
+            m[1],
+            m[1] - base[1],
+            m[2],
+            m[2] - base[2]
+        );
+    }
+}
