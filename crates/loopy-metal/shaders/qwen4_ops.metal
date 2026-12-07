@@ -148,7 +148,7 @@ kernel void q4o_copy_f32(
 struct Q4oArgmaxMergeParams {
     uint n1;
     uint n2;
-    uint _pad0;
+    uint want_conf; // 1: also write the confidence of the pick to `conf`
     uint _pad1;
 };
 
@@ -156,11 +156,15 @@ inline bool q4o_better(float v, uint i, float bv, uint bi) {
     return v > bv || (v == bv && i < bi);
 }
 
+// With `want_conf`, `conf[0..3]` gets the confidence of the pick, from the partials alone: the
+// best logit, the best logit of any other partial, and sum(exp(v - best)) over the partials (a
+// softmax over the partial maxima, so 1 / conf[2] bounds the top-1 probability from above).
 kernel void q4o_argmax_merge(
     device const uint* part [[buffer(0)]],
     device const uint* ids [[buffer(1)]],
     device uint* out_tok [[buffer(2)]],
     constant Q4oArgmaxMergeParams& p [[buffer(3)]],
+    device float* conf [[buffer(4)]],
     uint tid [[thread_index_in_threadgroup]])
 {
     threadgroup float bvs[256];
@@ -185,6 +189,36 @@ kernel void q4o_argmax_merge(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) out_tok[0] = bis[0] == 0xFFFFFFFFu ? 0u : bis[0];
+    if (p.want_conf == 0u) return;
+    float best = bvs[0];
+    uint best_id = bis[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sv = -INFINITY;
+    float se = 0.0f;
+    for (uint i = tid; i < p.n1 + p.n2; i += 256u) {
+        float v = as_type<float>(part[2u * i]);
+        uint id = part[2u * i + 1u];
+        if (i >= p.n1) id = ids[id];
+        se += exp(v - best);
+        if (id != best_id) sv = max(sv, v);
+    }
+    threadgroup float ses[256];
+    bvs[tid] = sv;
+    ses[tid] = se;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            bvs[tid] = max(bvs[tid], bvs[tid + s]);
+            ses[tid] += ses[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        conf[0] = best;
+        conf[1] = bvs[0];
+        conf[2] = ses[0];
+        conf[3] = 0.0f;
+    }
 }
 
 // ---------------------------------------------------------------------------
