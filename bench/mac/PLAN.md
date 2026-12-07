@@ -1095,3 +1095,43 @@ Job `gate2`, decode_bench mtp1, C X1 X2 C X1 X2 C with X1 = p:0.3 and X2 = p:0.2
 p:0.3 beats both adjacent controls twice, +1.3% on the mean, every prompt up, story_gen +4.6%. p:0.25 helps long_context more and story_gen less; p:0.4 (job `gate1`) cost short_qa 1.8%. Tokens are the same in every run. Made the default, `LOOPY_QWEN4_SPEC_GATE=off` turns it off. It applies to `--spec mtp` and `--spec auto` in the pipelined MTP loop; the profiling path (`spec_step`) still verifies every draft.
 
 Draft cost: the standalone 1-draft call is 1.25 to 1.31 ms wall, and 1.42 GPU ms inside a pipelined step, where it also runs the merged MTP refresh (2 or 3 MTP rows). The per-stage profile (`LOOPY_QWEN4_PROFILE=1`, one command buffer per stage) is dominated by per-buffer overhead (6.9 ms per draft) and does not split it usefully. The 32768-row shortlist head reads 55 MB of Q6_K rows, 0.3 to 0.4 ms of it; a smaller shortlist is the one draft knob left in this track and is tried next. The rest is one MTP decoder layer on 2 to 3 rows, made of the same kernels as the trunk.
+
+### 2026-12-07 19:45 UTC: SPEC track, where the 2-token window's extra time goes, and three policy levers rejected from the logs
+
+Job `cb1`, class bench at n=1 and n=2 (3 common experts for the MoE classes), ms per 40 layers with barriers:
+
+| class | n=1 | n=2 | delta | GB/s n=1 (bytes of one token) |
+| --- | ---: | ---: | ---: | ---: |
+| hc (hc_down + hc_up) | 3.62 | 5.92 | +2.30 | 64 |
+| proj | 3.89 | 4.36 | +0.47 | 201 |
+| out | 1.84 | 2.39 | +0.56 | 150 |
+| router | 1.14 | 1.28 | +0.14 | 74 |
+| moe_gu | 2.57 | 4.50 | +1.93 | 104 |
+| moe_dn | 1.88 | 2.98 | +1.10 | 78 |
+| lm | 2.00 | 2.16 | +0.16 | 209 |
+
+The second token costs most in hc (+2.3 ms, the kernel track's) and the MoE (+3.0 ms). Bytes against issue for the MoE: a 2-token window with 3 common routed experts reads 14 distinct experts per layer against 9 for one token (1.56x the bytes), and gate_up takes 1.75x and down 1.59x. Even at n=1 the MoE runs at 78 to 104 GB/s against the 200 GB/s that proj and the head reach, so it is bound by issue and per-dispatch latency, not by bytes. Reading the common experts once (the pair form above) saves at most the gate_up gap between 1.75x and 1.56x, about 0.5 ms per window, and the barrier-bound chain did not let it through.
+
+Three more policy ideas, each replayed on the `speclog1` log with the measured step costs (25.5 ms verified, 19.9 ms gated) before any engine run:
+
+- Gate refinements. A stricter threshold after a rejected draft (p 0.3 after an accepted step, 0.4 or 0.5 after a rejected one), or p combined with the margin (or, and), all land within 0.1% of plain p >= 0.3 in the replay (69.55 tok/s modelled mean for p:0.3, 69.30 to 69.64 for the variants). Inside noise; not run.
+- Skipping the next draft after a gated step. Only 22% to 28% of gated steps are followed by another gated step (story_gen 18 of 65), so the skip would drop a draft worth verifying about 3 times in 4. Loses; not run.
+- Suffix drafts after the MTP draft (a 3-row window when the context repeats). Over the 128-token outputs, a suffix match of 8 or more tokens exists at 21 of 127 positions on code_refactor (18 of them predict the next token), and none on the other prompts (long_context has 15 matches of 4 to 7 tokens, 7 of them right). The third row of a window costs 10.3 ms and pays only above about 72% acceptance given the second, and the MTP draft already takes most of these positions. At most about 3% on code_refactor, under 1% on the mean, for a 3-row pipelined path; not built.
+
+### 2026-12-07 20:25 UTC: SPEC track, smaller draft shortlist (rejected)
+
+Job `sl1`, decode_bench mtp1 with the gate on, C X1 X2 C X1 X2 C with X1 = `LOOPY_QWEN4_DRAFT_VOCAB=16384` and X2 = 24576 (default 32768):
+
+| run | short_qa | code_refactor | long_context | story_gen | mean | draft ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 77.52 | 66.80 | 68.51 | 62.42 | 68.81 | 1.25 |
+| 16384 | 73.15 | 67.12 | 68.68 | 61.42 | 67.59 | 1.11 |
+| 24576 | 72.94 | 66.95 | 68.51 | 61.98 | 67.59 | 1.20 |
+| control | 74.76 | 66.92 | 68.59 | 62.43 | 68.17 | 1.32 |
+| 16384 | 73.15 | 67.16 | 68.60 | 61.34 | 67.56 | 1.18 |
+| 24576 | 73.12 | 66.97 | 68.57 | 62.01 | 67.67 | 1.22 |
+| control | 74.84 | 66.90 | 68.64 | 62.52 | 68.23 | 1.30 |
+
+(The first control's short_qa 77.52 is one fast process; the other two agree with job `gate2`.) Halving the shortlist saves about 0.12 ms of draft and costs short_qa 2% of acceptance (1.91 to 1.87 tokens per step) and story_gen 1.5%. Both sizes lose on the mean. 32768 stays. Tokens the same in all runs.
+
+That is five levers in a row after the gate that lost or stayed in noise (pair form, gate refinements, skipping the draft after a gated step, suffix extension, smaller shortlist), which is this track's stop rule.
