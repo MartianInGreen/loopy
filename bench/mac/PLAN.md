@@ -850,3 +850,168 @@ Levers left, none of them inside this track's rules:
 1. Engine encoding: fewer dispatches and barriers per layer (fold hc_norm into the previous kernel, skip barriers between independent kernels such as router and shared gate). The empty-dispatch cost is 2.5 us and a token has about 450 dispatches.
 2. A split-K hc_down that keeps the lane and half summation order (partials per half written out, summed in order by the consumer). It needs an extra pass or a fused consumer, so it touches engine dispatch.
 3. A cheaper MTP draft or higher acceptance moves tok/s more than any kernel here: at 1.87 tokens per step, +0.1 accepted tokens is worth +5%.
+
+### 2026-12-07 11:15 UTC: SCHED track (branch qwen4-d2-sched), start
+
+This track owns the engine's encoding and the speculative loop in `qwen4.rs` and the small non-weight kernels. Another track works on the big weight kernels in parallel, so every number below is a control-candidate-control A/B inside one binary, with an env knob for the change. `decode_bench` gained a `LOOPY_VERBOSE` line per generation with the wall and GPU ms per MTP step.
+
+Starting point, MTP k=1 (`decode_bench`, mtp1 only, 5 timed runs, medians): 69.4 / 64.2 / 65.0 / 54.8 tok/s on short_qa / code_refactor / long_context / story_gen. A step costs 26.9 ms wall and 26.6 ms GPU on short_qa (draft, then the 2-token verify window). The 2-token window alone is 24.4 to 25.3 ms GPU, the draft 1.41 ms wall.
+
+### 2026-12-07 11:15 UTC: verify window queued behind the draft (accepted)
+
+The MTP step used to be strictly serial: commit the draft, wait, read the draft token, gather its PLE rows, encode the whole verify window (about 460 dispatches), commit, wait. Now (`LOOPY_QWEN4_SPEC_PIPE`, default on) the draft and the window's layer 0 go into two command buffers committed back to back. The window embeds `[cur, draft]` straight from the draft buffer in GPU memory, so it does not need the CPU. Layers 1 to 39 and the head are encoded while those two run, and committed as soon as the CPU has gathered the PLE rows of the drafted token (layer 1 is the only PLE layer). The drafts and the verify arithmetic do not change.
+
+| Prompt | C / X / C tok/s | wall ms per step, C / X | GPU ms per step, C / X |
+| --- | --- | --- | --- |
+| short_qa | 69.43 / 71.18 / 69.26 | 26.9 / 26.2 | 26.6 / 26.2 |
+| code_refactor | 64.20 / 65.77 / 64.25 | 27.2 / 26.5 | 27.2 / 26.7 |
+| long_context | 64.98 / 66.55 / 64.74 | 28.9 / 28.2 | 28.9 / 28.4 |
+| story_gen | 54.79 / 56.28 / 54.88 | 27.0 / 26.3 | 27.0 / 26.5 |
+
++2.4% to +2.7% on every prompt, the same tokens in all three runs. The CPU gap was smaller than I expected (wall was only 0.3 ms above GPU in the control); most of the gain shows up as lower GPU time per step, which fits the GPU starting the next command buffer without going idle between them.
+
+### 2026-12-07 11:30 UTC: MTP refresh and the next draft as one MTP window (accepted)
+
+After a verify accepts drafts, the MTP KV of the accepted positions has to be rewritten with the trunk's hidden states. That was a separate 1-row MTP pass (about 15 dependent dispatches) at the start of the next draft's command buffer, before the 1-row draft pass. Now (`LOOPY_QWEN4_MTP_MERGE`, default on) the refresh rows and the first draft row run as one MTP window of `accepted + 1` rows at consecutive positions, and the draft head runs on the last row only. Row t of a window has the bits of a 1-row pass (the decode kernel contract), so the drafts and the output do not change.
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 54.79 / 55.02 / 54.84 | 71.21 / 72.08 / 71.13 |
+| code_refactor | 54.07 / 54.18 / 54.04 | 65.75 / 66.33 / 65.49 |
+| long_context | 53.36 / 51.39 / 51.36 | 66.65 / 67.52 / 66.52 |
+| story_gen | 55.10 / 54.92 / 54.73 | 56.66 / 56.69 / 56.27 |
+
+MTP gains 0.9% to 1.4% on the three prompts that accept 75% to 88% of drafts. story_gen accepts 48%, so it refreshes half as often, and gains next to nothing (still above both controls). Off mode does not run this code (long_context off in the first control has two slow runs, 51.0 and 51.5, out of five). Same tokens in all runs, off and mtp1 agree.
+
+### 2026-12-07 11:35 UTC: what barriers cost, and the draft shortlist size
+
+Upper bound for barrier work: `LOOPY_QWEN4_NOBARRIER=1` (timing only, the tokens are garbage) drops every barrier the engine puts between dependent steps, so all ~457 dispatches of a window may overlap. `decode_bench` window times, GPU ms:
+
+| Window | with barriers | no barriers |
+| --- | ---: | ---: |
+| 1 token | 18.2 to 18.5 | 13.8 to 13.9 |
+| 2 tokens | 24.6 to 24.9 | 18.5 to 18.8 |
+
+So the dependent chain leaves about a quarter of the GPU idle. Almost all of those barriers are true dependencies (hc_down then hc_up then the projection, GDN or attention, the output projection, router GEMV then top-k then MoE gate/up then down), so the bound is not reachable by dropping barriers. It is the budget for anything that overlaps work across the chain.
+
+Draft shortlist (`LOOPY_QWEN4_DRAFT_VOCAB`, the leading rows of the output head the MTP draft head scans; verify always scans all 248k), MTP k=1 after the two changes above, tok/s with accepted tokens per step in brackets:
+
+| Rows | draft ms | short_qa | code_refactor | long_context | story_gen |
+| ---: | ---: | --- | --- | --- | --- |
+| 16384 | 1.18 | 71.67 (1.84) | 61.74 (1.62) | 65.84 (1.83) | 58.44 (1.52) |
+| 32768 | 1.29 | 72.38 (1.87) | 64.06 (1.68) | 66.65 (1.85) | 58.24 (1.52) |
+| 49152 (default) | 1.39 | 72.08 (1.87) | 66.33 (1.75) | 67.52 (1.88) | 56.69 (1.48) |
+| all 248320 | 2.75 | 69.35 (1.90) | 66.78 (1.85) | 64.16 (1.88) | 54.36 (1.50) |
+
+Every prompt wants a different size. code_refactor loses 0.1 accepted tokens per step to the 49152 cut (its identifiers have high ids), story_gen accepts more with a smaller list. That points at a shortlist that follows the text rather than a fixed prefix (next entry).
+
+### 2026-12-07 11:35 UTC: cache warm-up dispatches beside compute-only steps (rejected)
+
+The window reads weights at about 125 GB/s of the 200 the box can do, and the no-barrier bound says the chain leaves the GPU idle a quarter of the time. `LOOPY_QWEN4_PREFETCH` puts a `q4o_prefetch` dispatch (one 4-byte read per 128-byte line) in the same barrier segment as a compute-only step, aimed at the next weight kernel: `gdn` warms `ssm_out` during the GDN recurrence, `attn` warms `attn_output` during attention, `moe_dn` warms the 8 routed down experts (ids read on the GPU) and the shared down during gate/up. Screen on short_qa, 3 timed runs each:
+
+| Prefetch | off tok/s | MTP tok/s | 2-token window GPU ms |
+| --- | ---: | ---: | ---: |
+| none | 55.22 | 74.21 | 25.33 / 24.10 |
+| gdn | 57.76 | 71.30 | 24.85 / 25.18 |
+| attn | 54.66 | 71.73 | 24.44 / 24.90 |
+| moe_dn | 54.46 | 71.48 | 24.80 / 25.07 |
+| all three | 54.34 | 70.64 | 25.01 / 25.25 |
+| none | 54.87 | 71.99 | 24.59 / 24.86 |
+
+No site helps and all three together are the slowest. The gdn off number (57.76) comes from a 3-run set spread from 52.2 to 58.0 and its MTP run is below both controls. The warm-up reads either land in a cache too small to hold them until use, or compete with the weight kernels for bandwidth. The kernel and knob stay out of the default path. Note also the spread between the two controls (74.2 against 72.0 MTP), larger than in earlier jobs; the other agent's builds share the VM's CPUs, so every verdict here rests on adjacent controls.
+
+### 2026-12-07 12:10 UTC: draft head scans the shortlist plus the context's own tokens (accepted)
+
+`DraftCtx` keeps a copy of the output-head rows of every prompt and output token whose id lies past the shortlist (byte copies of `output.weight` rows, up to 4096, reset per sequence). The MTP draft head runs `lm_head_argmax` stage 1 over the shortlist and over the copied rows into one partials buffer, then `q4o_argmax_merge` maps the copied rows' partials back to their vocabulary ids and picks the max (ties to the lower id, like the full head). Verify still scans all 248320 rows, so the tokens cannot change. With the context rows in, the shortlist can shrink: the default goes from 49152 to 32768 rows. The kernel suite checks the merge against the GPU logits argmax over the union.
+
+First screen (job e5_ctx, MTP k=1 tok/s, two controls at 49152 without context rows):
+
+| Setting | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| control | 71.76 | 66.23 | 67.10 | 56.36 |
+| ctx + 49152 | 72.75 | 66.16 | 66.98 | 57.07 |
+| ctx + 16384 | 71.34 | 65.94 | 67.58 | 59.04 |
+| ctx + 32768 | 73.17 | 65.51 | 67.27 | 58.74 |
+| control | 71.74 | 66.13 | 67.09 | 56.42 |
+
+Repeat of the winner (job e57, C/X/C/X/C plus one more X from the next A/B):
+
+| Run | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| control | 71.75 | 66.17 | 67.06 | 56.41 |
+| ctx + 32768 | 73.28 | 67.70 | 67.33 | 58.91 |
+| control | 71.81 | 66.20 | 67.14 | 56.39 |
+| ctx + 32768 | 73.20 | 65.56 | 67.34 | 58.77 |
+| control | 71.89 | 66.24 | 67.22 | 56.51 |
+| ctx + 32768 | 73.25 | 65.48 | 67.30 | 58.74 |
+
+short_qa +2.0%, story_gen +4.2%, long_context +0.2%, all above every control. code_refactor is bimodal: one set at 67.70, three at 65.5, so about 1% under the controls. Its accepted tokens per step go from 1.75 to 1.73, because its output has only 9 tokens past id 49152 and the smaller prefix costs a few drafts. Mean over the four prompts +1.3%. The draft costs 1.25 to 1.30 ms against 1.37 to 1.41 before. Accepted: the one loss is inside 3% and the mean gain repeats in four sets.
+
+### 2026-12-07 12:10 UTC: MTP refresh of the accepted row beside the verify head (rejected)
+
+Idea: in a k=1 step the MTP refresh of verify row 0 (h of `cur`, token d1) does not depend on the verify head, so it could run beside it in its own encoder of the verify command buffer (second scratch, `LOOPY_QWEN4_MTP_SPEC_REFRESH`). On accept the next draft then skips the refresh row. First a direct test of encoder overlap (`class_bench` classes `ovl_serial` and `ovl`): the HC chain of all layers followed by the router chain on other buffers, in one encoder or in two encoders of one command buffer.
+
+| n | one encoder | two encoders |
+| ---: | ---: | ---: |
+| 1 | 4.557 ms | 4.536 ms |
+| 2 | 7.848 ms | 7.794 ms |
+
+Two concurrent encoders in one command buffer run one after the other on this GPU (0.5% apart). The A/B (job e57, on top of the context rows) agrees:
+
+| Run | short_qa | code_refactor | long_context | story_gen |
+| --- | ---: | ---: | ---: | ---: |
+| spec refresh | 72.14 | 64.41 | 66.31 | 57.67 |
+| control | 73.25 | 65.48 | 67.30 | 58.74 |
+| spec refresh | 72.14 | 64.46 | 66.30 | 57.72 |
+
+1.5% slower on every prompt: the extra encoder costs its own start and the refresh row runs serially anyway, while the merged refresh row in the next draft window was nearly free. Code removed; `CommandBatch::split_encoder` and the `ovl` classes stay as the measurement.
+
+### 2026-12-07 12:40 UTC: shared expert gate/up beside the router GEMV (rejected)
+
+In the per-token MoE path the shared expert's gate/up reads only `cur`, so it can go in the router GEMV's barrier segment instead of waiting for the top-k. `LOOPY_QWEN4_MOE_SH_EARLY` split `q4q_moe_gate_up` by slot (a `slot_base` argument): the shared slot runs beside the router, the 8 routed slots after the top-k. The kernel suite checked that the split dispatch writes the same bits as the full one for 1 to 3 tokens. Job e8, C/X/C/X/C, decode_bench off and MTP k=1:
+
+| Run | off short_qa | off code_refactor | off long_context | off story_gen | MTP short_qa | MTP code_refactor | MTP long_context | MTP story_gen |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 55.44 | 54.36 | 51.43 | 54.71 | 75.24 | 65.35 | 67.45 | 58.88 |
+| shared early | 54.95 | 53.81 | 51.26 | 54.38 | 73.28 | 65.43 | 67.59 | 58.92 |
+| control | 55.13 | 54.19 | 51.45 | 54.77 | 73.17 | 65.41 | 67.44 | 58.85 |
+| shared early | 55.04 | 53.83 | 51.16 | 54.49 | 73.21 | 65.41 | 67.45 | 58.87 |
+| control | 55.06 | 54.13 | 51.55 | 54.81 | 73.18 | 65.47 | 67.39 | 58.92 |
+
+MTP is flat, off mode is 0.3% to 0.7% slower. The first control's short_qa MTP median (75.24) comes from a set with a 66.4 outlier and does not repeat. The shared slot is one of nine and the split adds a dispatch, so there is nothing left to hide. Code removed.
+
+### 2026-12-07 12:47 UTC: draft length revisited after the MTP changes (k=1 stays)
+
+Job e9, decode_bench MTP with k = 1, 2, 3 (draft head with context rows and 32768-row shortlist):
+
+| k | short_qa | code_refactor | long_context | story_gen | GPU ms per step |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 73.24 (1.90) | 65.43 (1.73) | 67.39 (1.88) | 58.87 (1.54) | 25.8 to 28.0 |
+| 2 | 56.49 (2.08) | 58.22 (2.17) | 54.85 (2.17) | 47.88 (1.77) | 36.6 to 39.8 |
+| 3 | 50.95 (2.12) | 52.64 (2.21) | 50.77 (2.27) | 42.67 (1.77) | 41.4 to 44.6 |
+
+The MTP head's second draft is accepted only 20% to 35% of the time (it was trained for one step ahead), and a 3-token window costs 34.8 ms against 24.7 for 2 tokens. The extra 10 ms buys 0.2 to 0.3 tokens. k=1 stays, and `auto` keeps using it.
+
+### 2026-12-07 13:05 UTC: STATUS of the SCHED track (branch qwen4-d2-sched)
+
+Stopped after three levers in a row that did not win: the spec refresh beside the head (-1.5%), the shared expert beside the router (noise), and longer drafts (k=2 and k=3 lose 10% to 25%). The 3x goal is not met.
+
+MTP k=1 decode, decode_bench medians of 5 runs, tok/s (accepted tokens per step):
+
+| Prompt | track start (0f537e2) | now | change | vs llama.cpp 43.7 |
+| --- | ---: | ---: | ---: | ---: |
+| short_qa | 69.3 (1.87) | 73.2 (1.90) | +5.6% | 1.68x |
+| code_refactor | 64.2 (1.75) | 65.4 (1.73) | +1.9% | 1.50x |
+| long_context | 64.9 (1.88) | 67.4 (1.88) | +3.9% | 1.54x |
+| story_gen | 54.8 (1.48) | 58.9 (1.54) | +7.5% | 1.35x |
+
+Off mode is unchanged (55.1 / 54.2 / 51.5 / 54.8). Accepted, one commit each: the verify window queued behind the draft and encoded during GPU time (a111d62), the MTP refresh rows and the next draft row as one MTP window (acc6423), and a draft head that scans a 32768-row shortlist plus the context's own tokens (4ecd650). Rejected: cache warm-up dispatches, the refresh in its own encoder beside the verify head, the shared expert beside the router, k > 1.
+
+Gates on the final tree: kernel suites pass (19 quant, 15 ops, including the new argmax merge test). `qwen4_spec_parity.sh s2gate "off mtp1 auto"`: all three modes give the same 128 tokens on all 4 prompts, f64 first divergence 92 / none / none / 107 as before. `qwen4_batch_parity.sh`: 8 of 8 and 16 of 16 slots match single-stream. The off tokens are the same as in the qualified run, so the teacher-forced result (509/512) carries over unchanged. No weights changed, f32 activations and accumulation throughout. The CLI decode numbers in the parity run (single runs, first one after the other track's job) are lower than the bench medians and are not a speed result.
+
+Where it stops, in numbers:
+
+- A step is a 2-token verify window (24.7 ms GPU) plus the draft (1.25 ms). With every barrier removed the window still takes 18.5 ms, so dropping dependency cost alone caps MTP k=1 near 1.9 / 19.8 ms = 96 tok/s on the best prompt.
+- At the bytes, the 2-token window reads about 1.12 x 2.26 GB = 2.5 GB, 12.7 ms at 200 GB/s. With a 1 ms draft and 1.90 tokens per step that is 139 tok/s on short_qa, 112 on story_gen (1.54), 128 at the mean acceptance. So 131 tok/s needs the weight kernels at the bandwidth ceiling and zero barrier cost at the same time; it is out of reach for k=1 MTP on this box, and k=2 does not help because the second draft is accepted 20% to 35% of the time.
+- Two encoders in one command buffer do not overlap on this paravirtual GPU, so the only way to fill the idle quarter of the window is inside a kernel (fusing dependent steps), which is weight-kernel work.
+- The draft is now 5% of a step. A cheaper draft head can give at most that.

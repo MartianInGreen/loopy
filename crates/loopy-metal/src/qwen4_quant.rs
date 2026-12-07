@@ -1222,6 +1222,37 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// Stage 1 of `lm_head_argmax` alone for one token: the per-threadgroup best `(f32 bits,
+    /// row)` pairs of `W_out[0..n_rows] @ cur` into `part` (`n_rows.div_ceil(16)` pairs, row ids
+    /// local to `w_out`). Returns the number of pairs. Lets a caller scan two row sets (the draft
+    /// shortlist plus rows copied elsewhere) and merge the partials itself.
+    pub fn lm_head_argmax_partials(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_out: &Q4Weight,
+        cols: u32,
+        cur: &BufferView,
+        part: &BufferView,
+        n_rows: u32,
+    ) -> Result<u32, MetalError> {
+        check_ty("lm_head_argmax_partials", w_out.ty)?;
+        check_cols("lm_head_argmax_partials", cols)?;
+        check_x("lm_head_argmax_partials", cur, cols)?;
+        let n_tg = n_rows.div_ceil(Q4Q_LM_ROWS_PER_TG);
+        if n_rows == 0 || part.len < n_tg as usize * 8 {
+            return Err(invalid("lm_head_argmax_partials: empty or part too small".into()));
+        }
+        let p = Q4qLmParams { n_tok: 1, n_rows, cols, row_bytes: row_bytes(w_out.ty, cols), x_stride: cols, n_tg, _pad: [0; 2] };
+        self.bind(cmd, "q4q_lm_head_argmax_s1", w_out.ty, w_out.ty, n_tok_key(1))?;
+        cmd.set_view(0, &w_out.view);
+        cmd.set_view(1, cur);
+        cmd.set_view(2, part);
+        cmd.set_bytes(3, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_out.ty));
+        cmd.dispatch_threadgroups([n_tg, 1, 1], TPG);
+        Ok(n_tg)
+    }
+
     /// Full logits `logits[t][v] = (W_out @ cur[t])[v]`, for sampling and tests.
     pub fn lm_head_logits(
         &self,

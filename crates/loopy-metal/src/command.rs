@@ -234,6 +234,24 @@ impl<'a> CommandBatch<'a> {
         }
     }
 
+    /// Ends the current compute encoder and starts a new one (same dispatch type) in the same
+    /// command buffer. Metal orders encoders by the hazards of the tracked buffers they touch, so
+    /// work in the new encoder that shares no written buffer with the previous one may overlap it.
+    pub fn split_encoder(&mut self) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.as_ref().expect("command buffer active");
+        let enc = if self.concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        self.enc = Some(enc);
+        Ok(())
+    }
+
     /// Record a stage timing boundary when profiling is enabled; zero-cost no-op otherwise.
     pub fn end_stage(&mut self, stage_name: &str) -> Result<(), MetalError> {
         if !self.profile_stages {
