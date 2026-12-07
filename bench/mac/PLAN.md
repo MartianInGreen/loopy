@@ -1015,3 +1015,24 @@ Where it stops, in numbers:
 - At the bytes, the 2-token window reads about 1.12 x 2.26 GB = 2.5 GB, 12.7 ms at 200 GB/s. With a 1 ms draft and 1.90 tokens per step that is 139 tok/s on short_qa, 112 on story_gen (1.54), 128 at the mean acceptance. So 131 tok/s needs the weight kernels at the bandwidth ceiling and zero barrier cost at the same time; it is out of reach for k=1 MTP on this box, and k=2 does not help because the second draft is accepted 20% to 35% of the time.
 - Two encoders in one command buffer do not overlap on this paravirtual GPU, so the only way to fill the idle quarter of the window is inside a kernel (fusing dependent steps), which is weight-kernel work.
 - The draft is now 5% of a step. A cheaper draft head can give at most that.
+
+### 2026-12-07 14:15 UTC: STATUS after the second decode round
+
+Merged tree `148ce1e` against the pre-round head `0f537e2` (`bench/mac/jobs/dir_ab.sh`, control and candidate alternating in one lock, medians): MTP k=1 decode 74.3 / 66.4 / 68.5 / 59.7 tok/s against 69.2 / 63.8 / 64.8 / 54.8 (short_qa / code_refactor / long_context / story_gen); 2-token window 24.4 against 24.9 ms GPU; draft 1.30 against 1.41 ms; batch-8 step 123.5 against 119.7 tok/s, batch-16 117.5 against 114.4; tg128 55.5 and pp128/512/2048 486/557/541 unchanged within noise. Spec parity (off, mtp1, auto identical on all 4 prompts, f64 first divergence 92 / none / none / 107 unchanged) and batch parity (8/8, 16/16, step hashes identical between control and candidate) pass on the merged tree.
+
+Final 5-round comparison, `bench/results/mac/comparison_qwen4_mac.{md,json}` (the previous run is `comparison_qwen4_mac_v2.*`):
+
+| Metric | llama.cpp | loopy | vs llama.cpp | 3x target |
+| --- | ---: | ---: | ---: | ---: |
+| pp128 | 268.8 | 486.3 | 1.81x | 806 |
+| pp512 | 315.0 | 557.6 | 1.77x | 945 |
+| pp2048 | 474.3 | 549.2 | 1.16x | 1423 |
+| tg128 | 43.6 | 55.3 | 1.27x | 131 |
+| MTP decode, mean of 4 prompts (llama.cpp draft-mtp) | 45.3 | 67.3 | 1.48x | 136 |
+| short_qa TTFT ms | 528 | 168 | 3.14x | |
+| batch-8 aggregate decode | 79.1 | 114.3 | 1.44x | 237 |
+| batch-16 aggregate decode | 3.6 | 112.8 | 31x | |
+
+Teacher-forced agreement was not rerun: the kernel track's change is bitwise identical and the scheduling track changes only the draft, so verify logits and greedy tokens are unchanged (the stored 509/512 for loopy stands).
+
+Where it stops: plain decode at 125 GB/s of the 200 GB/s ceiling, because the weight kernels are bound by instruction issue and per-dispatch latency (a barrier-free 2-token window still takes 18.5 ms, capping MTP near 96 tok/s); prefill at about 80 to 85% of the measured MMA ceiling; batch decode at about 0.7 TFLOPS in per-lane f32 GEMV, kept so slots match single-stream. 3x is reachable on none of the throughput metrics on this GPU without giving up the exactness rules. The levers left are a split-K hc_down with a decode-matching sum order (prefill and verify), better draft acceptance, and engine-level dispatch fusion.

@@ -204,30 +204,30 @@ The Metal backend runs `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf` with its built-
 - llama.cpp: master at `56354d96`, Metal build, with [bench/mac/llama_force_simdgroup.patch](bench/mac/llama_force_simdgroup.patch) applied, run with `GGML_METAL_FORCE_SIMDGROUP=1` and the default mmap load.
 - llama.cpp numbers are stored runs from `bench/mac/llama_baseline_mac.sh` and `bench/mac/llama_batch_mac.sh`, taken on the same box the same day with nothing else running. loopy numbers come from `bench/mac/jobs/qwen4_compare.sh` on the committed tree: 5 interleaved rounds, medians, greedy, `128` tokens per prompt.
 
-Full tables are in [comparison_qwen4_mac.md](bench/results/mac/comparison_qwen4_mac.md), raw data in [comparison_qwen4_mac.json](bench/results/mac/comparison_qwen4_mac.json). The first Mac comparison, before the speed work, is kept as [comparison_qwen4_mac_v1.md](bench/results/mac/comparison_qwen4_mac_v1.md).
+Full tables are in [comparison_qwen4_mac.md](bench/results/mac/comparison_qwen4_mac.md), raw data in [comparison_qwen4_mac.json](bench/results/mac/comparison_qwen4_mac.json). Earlier runs are kept: [comparison_qwen4_mac_v1.md](bench/results/mac/comparison_qwen4_mac_v1.md) is the first working port, and [comparison_qwen4_mac_v2.md](bench/results/mac/comparison_qwen4_mac_v2.md) is the tree before the second decode round.
 
 | Metric | llama.cpp | loopy | vs llama.cpp | 3x llama.cpp | ceiling on this GPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pp128` prefill tok/s | 268.8 | 486.5 | 1.81x | 806 | |
-| `pp512` prefill tok/s | 315.0 | 557.3 | 1.77x | 945 | about 650 to 700 |
-| `pp2048` prefill tok/s | 474.3 | 547.8 | 1.15x | 1423 | about 665 |
-| `tg128` decode tok/s, no speculation | 43.6 | 55.4 | 1.27x | 131 | 88.7 |
+| `pp128` prefill tok/s | 268.8 | 486.3 | 1.81x | 806 | |
+| `pp512` prefill tok/s | 315.0 | 557.6 | 1.77x | 945 | about 650 to 700 |
+| `pp2048` prefill tok/s | 474.3 | 549.2 | 1.16x | 1423 | about 665 |
+| `tg128` decode tok/s, no speculation | 43.6 | 55.3 | 1.27x | 131 | 88.7 |
 | decode tok/s, no speculation, mean of 4 prompts | 43.7 | 53.7 | 1.23x | 131 | 88.7 |
-| decode tok/s with MTP, mean of 4 prompts | 45.3 | 63.1 | 1.39x | 136 | about 130 |
-| `long_context` (3029 tokens) TTFT ms | 6861 | 6276 | 1.09x | | |
-| `short_qa` (36 tokens) TTFT ms | 528 | 167 | 3.16x | | |
-| batch-8 aggregate decode tok/s | 79.1 | 111.8 | 1.41x | 237 | |
-| batch-8 end-to-end generation tok/s | 37.7 | 60.8 | 1.61x | | |
-| batch-8 mean TTFT ms | 14868 | 2428 | 6.1x | | |
-| batch-16 aggregate decode tok/s | 3.6 | 110.1 | 30x | | |
-| batch-16 wall time s | 604.9 | 30.9 | 19.6x | | |
+| decode tok/s with MTP, mean of 4 prompts | 45.3 | 67.3 | 1.48x | 136 | about 96 with today's kernels, about 130 at full bandwidth |
+| `long_context` (3029 tokens) TTFT ms | 6861 | 6275 | 1.09x | | |
+| `short_qa` (36 tokens) TTFT ms | 528 | 168 | 3.14x | | |
+| batch-8 aggregate decode tok/s | 79.1 | 114.3 | 1.44x | 237 | |
+| batch-8 end-to-end generation tok/s | 37.7 | 61.9 | 1.64x | | |
+| batch-8 mean TTFT ms | 14868 | 2421 | 6.1x | | |
+| batch-16 aggregate decode tok/s | 3.6 | 112.8 | 31x | | |
+| batch-16 wall time s | 604.9 | 27.7 | 21.9x | | |
 
-llama.cpp's MTP row is its built-in `draft-mtp` with 3 draft tokens, and loopy's is `mtp`. With MTP, loopy decodes `69.1`, `63.9`, `64.6` and `54.6 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, accepting `1.87`, `1.75`, `1.88` and `1.48` tokens per step. llama.cpp decodes `46.5`, `51.3`, `48.1` and `35.5`. Without speculation loopy decodes `54.8`, `54.2`, `51.3` and `54.5 tok/s` against `43.6` to `44.3` for llama.cpp.
+llama.cpp's MTP row is its built-in `draft-mtp` with 3 draft tokens, and loopy's is `mtp`. With MTP, loopy decodes `74.4`, `66.6`, `68.4` and `59.6 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, accepting `1.90`, `1.73`, `1.88` and `1.54` tokens per step. llama.cpp decodes `46.5`, `51.3`, `48.1` and `35.5`. Without speculation loopy decodes `54.8`, `54.0`, `51.3` and `54.6 tok/s` against `43.4` to `44.3` for llama.cpp. The MTP draft head scans a 32768-row shortlist of the output head plus the rows of every token already in the context, and the verify window is queued behind the draft while the CPU encodes the rest. A wrong draft only costs time, because the verify window still decides every token.
 
 The 3x target is not met on any throughput metric. The ceilings come from [THEORY.md](bench/mac/THEORY.md):
 
 - Plain decode reads 2.255 GB of weights per token, which caps it at 88.7 tok/s at the measured 200 GB/s. `tg128` runs at 125 GB/s. Small HC and MoE kernels reach only 50 to 100 GB/s, and a token takes about 450 dispatches at 4 to 5 us each.
-- MTP with one draft token could reach about 130 tok/s, but only with a shortlist draft head, 70% acceptance and kernels near the bandwidth limit. A 2-token verify window takes 24.5 ms of GPU time, 1.35x a decode token, where the bytes alone would allow 1.12x.
+- MTP with one draft token could reach about 130 tok/s, but only with kernels near the bandwidth limit. A 2-token verify window takes 24.4 ms of GPU time, 1.32x a decode token, where the bytes alone would allow 1.12x. With every barrier removed (a timing-only knob that gives wrong results) the window still takes 18.5 ms, which caps MTP near 96 tok/s with today's kernels. The weight kernels are bound by instruction issue and per-dispatch latency, not bytes. Every threadgroup shape, dequant layout and unrolling change tried in two rounds was slower, and two encoders do not overlap on the paravirtual GPU. Drafting 2 or 3 tokens loses 10 to 28%, because the second draft is accepted only 20 to 35% of the time.
 - Prefill at 3x `pp512` needs 5.26 TFLOPS on the GEMMs alone, the most a threadgroup-fed `simdgroup_float8x8` GEMM measures on this GPU, with nothing left for dequantization, attention or GDN. 3x `pp2048` needs 7.9 TFLOPS, above the 6.2 TFLOPS register-only peak.
 - A batch-8 step takes 66 ms of GPU time at about 0.7 TFLOPS in the per-lane f32 GEMV kernels. MMA tiles would be faster but would change the summation order, and then slots would stop matching single-stream output.
 
