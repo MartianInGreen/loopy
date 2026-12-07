@@ -470,6 +470,9 @@ pub struct MetalQwen4Engine {
     /// half (0: always the fused hc_down/hc_up_collapse pair, which one token keeps using). Both
     /// give the same bits. `LOOPY_QWEN4_HC_XN`.
     hc_xn_rows: u32,
+    /// Rows per half of hc_down_xn for windows of 8 or more rows (batch steps;
+    /// `LOOPY_QWEN4_HC_XN_BIG`). Same bits as any other value.
+    hc_xn_rows_big: u32,
     /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
     /// (`LOOPY_QWEN4_MOE_GV`); `LOOPY_QWEN4_MOE_V1=1` runs the original 32-pair tiles instead.
     moe_gv_max: u32,
@@ -582,6 +585,7 @@ impl MetalQwen4Engine {
             moe_token_max: env_usize("LOOPY_QWEN4_MOE_TOKEN_MAX", 3),
             hc_inv_buf: std::env::var("LOOPY_QWEN4_HC_INV").map_or(true, |v| v.trim() != "0"),
             hc_xn_rows: env_usize("LOOPY_QWEN4_HC_XN", 1) as u32,
+            hc_xn_rows_big: env_usize("LOOPY_QWEN4_HC_XN_BIG", 2) as u32,
             moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
             moe_gv_nt: env_usize(
                 "LOOPY_QWEN4_MOE_GV_NT",
@@ -697,6 +701,15 @@ impl MetalQwen4Engine {
         Ok(())
     }
 
+    /// Rows per half of hc_down_xn for an `n`-row window.
+    fn hc_xn_rows_for(&self, n: usize) -> u32 {
+        if n >= 8 && self.hc_xn_rows_big > 0 {
+            self.hc_xn_rows_big
+        } else {
+            self.hc_xn_rows
+        }
+    }
+
     fn skip(&self, class: &str) -> bool {
         !self.skip.is_empty() && self.skip.iter().any(|x| x == class)
     }
@@ -748,7 +761,7 @@ impl MetalQwen4Engine {
                 let inv = rows(&s.inv, t0, n, 4);
                 self.q.hc_norm(cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
-                self.q.hc_down_xn(cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows)?;
+                self.q.hc_down_xn(cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows_for(n))?;
                 self.step(cmd, 1, stage)?;
                 self.q.hc_up_xn(cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
@@ -1594,7 +1607,7 @@ impl MetalQwen4Engine {
                         let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
                         self.q.hc_norm(&cmd, &res, &hc.norm, &xn, &inv, &self.hc_shape, nt)?;
                         bar(&cmd, 1, &mut nd);
-                        self.q.hc_down_xn(&cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows.max(1))?;
+                        self.q.hc_down_xn(&cmd, &xn, &hc.down.q4w(), &hc_li, &lo, hc.down.rows(), &self.hc_shape, nt, self.hc_xn_rows_for(n).max(1))?;
                         bar(&cmd, 1, &mut nd);
                         self.q.hc_up_xn(&cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
                         bar(&cmd, 1, &mut nd);
