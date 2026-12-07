@@ -647,3 +647,56 @@ Levers left, best first:
 2. Prefill several slots in one window (short prompts together), so the 36- and 47-token prompts stop running at 200 to 250 tok/s.
 3. 16-token groups for 16-row windows in the MoE and lm head, so batch 16 decodes its weights once per step instead of twice. Needs the register budget that broke the 4-row GEMV, so try it on the grouped MoE first.
 4. Stage x in threadgroup memory for the 8-token GEMV group: the per-lane x loads, not the dequantization, are what the rows-per-half results point at.
+
+### 2026-12-07 10:07 UTC: qualification on the committed head (5aaca78)
+
+Clean sync of 5aaca78 to `~/loopy` (no stale source files on the box, checksums of `qwen4.rs` and `qwen4_quant.metal` match), fresh `cargo build --release` of loopy-metal, loopy-engine and loopy-cli. Box idle, no lock holder, wired limit 14336.
+
+Kernel suites (`eng_kernel_tests.sh`, `LOOPY_QWEN4_GGUF` set): `qwen4_quant_test` 19/19, `qwen4_ops_test` 15/15 with 1 bench ignored, including `gemm_prefill_tiles_bitwise`, `hc_prefill_matches_decode`, `moe_prefill_matches_decode`, `moe2_prefill_matches_v1` and the token invariance tests.
+
+Full comparison (`qwen4_compare.sh 5`, run 1). Every number matched the branch reports except synthetic `tg128`: 56.1 in round 1, then 49.6 to 50.4 in rounds 2 to 5 (median 50.0), while `tg256` stayed at 54.5 to 55.0. Round 1 follows the job's own untimed tg128 run. Rounds 2 to 5 follow the previous round's prompt suite, which evicts the PLE rows of the synthetic decode tokens. `LOOPY_BENCH_WARM=1` warmed every prefill and prompt case but not the synthetic decode cases, and the v1 comparison shows the same pattern (49.4 against 53.9 for tg256).
+
+### 2026-12-07 10:36 UTC: warm pass for the synthetic decode cases (bench only)
+
+`loopy bench` with `LOOPY_BENCH_WARM=1` now decodes the same greedy tokens once untimed before each timed `tg128` and `tg256`, as it already did for prefill and prompts. llama-bench runs its own warmup too. No engine code changed.
+
+Rerun of the full comparison (run 2, same tree plus this change): `tg128` 55.3 to 55.5 in all 5 rounds, median 55.4, against 50.0 in run 1. Everything else is within noise of run 1: pp128 486.5 / 487.4, pp512 557.3 / 557.8, pp2048 547.8 / 548.3, tg256 54.8 / 55.0, MTP decode mean 63.1 / 63.1, batch-8 decode 111.8 / 111.9, batch-16 110.1 / 110.0. `pp2048` still dips in some rounds (455.5 and 487.9 in run 2, 495.9 and 516.6 in run 1), which looks like the same page eviction hitting the 2048 PLE rows of the timed pass. The median is unaffected. Tokens of every engine, prompt and round are identical between run 1 and run 2, and off, mtp and auto give one token sequence per prompt. Accepted as a measurement fix. Run 2 is `bench/results/mac/comparison_qwen4_mac.{md,json}`; the pre-climb comparison is kept as `comparison_qwen4_mac_v1.{md,json}`.
+
+### 2026-12-07 10:35 UTC: teacher-forced agreement, loopy and llama.cpp, all 4 prompts
+
+`bench/mac/jobs/qwen4_teacher_forced.sh` (new) takes `loopy:off` tokens from the run 1 comparison and `llama:none` from the stored llama.cpp baseline, and reruns the f64 CPU reference with `--teacher-force` (10 threads, 28 minutes, under the GPU lock so it does not evict another job's pages). Output: `bench/results/mac/qwen4_iq2xs_f64_teacher_forced.json`. The reference regenerated exactly the stored 512 tokens.
+
+| Prompt | loopy first divergence | llama.cpp first divergence | loopy teacher-forced | llama.cpp teacher-forced |
+| --- | --- | --- | ---: | ---: |
+| short_qa | 92 (margin 0.097) | 92 (margin 0.097) | 127/128 | 126/128 |
+| code_refactor | none | 103 (margin 0.381) | 128/128 | 127/128 |
+| long_context | none | 113 (margin 0.950) | 128/128 | 127/128 |
+| story_gen | 107 (margin 0.005) | 11 (margin 0.091) | 126/128 | 114/128 |
+
+loopy 509/512, llama.cpp 494/512. loopy's misses: short_qa step 92 (gap 0.097, the same rank-2 token llama.cpp picks), story_gen step 107 (gap 0.005) and step 120 (gap 0.947, 13 tokens after leaving the reference). llama.cpp's misses on story_gen include 5 with gaps above 0.5 (up to 1.79, rank 3 and 4 tokens). Against the start of the climb, short_qa and code_refactor traded places (128 + 127 before, 127 + 128 now, see MoE v2 above), so the total did not drop.
+
+### 2026-12-07 11:00 UTC: STATUS (final qualification of t3/qwen-mac-mini-speedup)
+
+| Metric | llama.cpp | loopy at climb start (v1 comparison) | loopy final (run 2) | final / llama.cpp | 3x target | ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| pp128 tok/s | 268.8 (mean 301.1) | 348.1 | 486.5 | 1.81x | 806 (903 by mean) | below pp512 |
+| pp512 tok/s | 315.0 | 455.7 | 557.3 | 1.77x | 945 | about 650 to 700 |
+| pp2048 tok/s | 474.3 | 506.2 | 547.8 | 1.15x | 1423 | about 665 |
+| tg128 tok/s | 43.6 | 49.4 cold, 54.5 warm | 55.4 | 1.27x | 131 | 88.7 at 200 GB/s |
+| decode, no spec, mean of 4 prompts | 43.7 | 52.7 | 53.7 | 1.23x | 131 | 88.7 |
+| decode with MTP, mean of 4 prompts | 45.3 (draft-mtp) | 61.1 | 63.1 | 1.39x | 136 | about 130 (shortlist head, 70% acceptance) |
+| short_qa TTFT ms | 528 | 305 | 167 | 3.16x | | |
+| long_context TTFT ms | 6861 | 6839 | 6276 | 1.09x | | |
+| batch-8 aggregate decode tok/s | 79.1 | 99.1 | 111.8 | 1.41x | 237 | |
+| batch-8 end-to-end tok/s | 37.7 | 36.8 | 60.8 (37.9 without prompt sharing) | 1.61x | | |
+| batch-16 aggregate decode tok/s | 3.6 (swap) | 103.9 | 110.1 | 30x | | |
+
+Gates on the final tree: kernel suites pass; off, mtp and auto give identical tokens on all 4 prompts in all 5 rounds; batch 8 and 16 slots match single-stream in all rounds (40/40, 80/80); f64 first divergence 92 / none / none / 107, teacher-forced 509/512 against llama.cpp's 494/512. MTP decode per prompt 69.1 / 63.9 / 64.6 / 54.6 tok/s (accept 1.87 / 1.75 / 1.88 / 1.48 tokens per step).
+
+None of the 3x targets is met. Why it stops here, with the evidence in THEORY.md and the entries above:
+- Plain decode is capped at 88.7 tok/s by 2.255 GB per token at 200 GB/s. tg128 reads at 125 GB/s; the small HC and MoE kernels run at 50 to 100 GB/s and a token is about 450 dependent dispatches of 4 to 5 us. 131 tok/s is above the ceiling.
+- MTP could reach about 130 tok/s only with a shortlist draft head, 70% acceptance and near-ceiling kernels. Measured: a 2-token verify window costs 1.35x a decode token (bytes allow 1.12x), and acceptance is 1.48 to 1.88 tokens per step.
+- pp512 at 3x needs 5.26 TFLOPS on the GEMMs alone, equal to the measured threadgroup-fed MMA peak; pp2048 at 3x needs 7.9, above the 6.2 register-only peak.
+- Batch decode is compute bound in per-lane f32 GEMV kernels at about 0.7 TFLOPS. MMA tiles would break bit parity with single-stream.
+
+README.md has a new section for this box with these numbers, the accuracy table and the fairness notes. `bench/mac/llama_force_simdgroup.patch` is the llama.cpp patch, and `instabox_mac.sh setup` now applies it.

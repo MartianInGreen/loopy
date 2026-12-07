@@ -1,6 +1,6 @@
 # loopy
 
-`loopy` is a Rust and Metal inference engine for Gemma models on Apple Silicon. It runs Gemma 4 26B A4B MoE, its 4-layer MTP assistant model, and Q2_K quants from GGUF files or automatic 16 KiB page-aligned `.loopy-pack` caches with zero-copy unified memory mappings, grouped Metal MoE kernels, speculative decoding, and continuous batching. A CUDA backend runs Qwen4-35B-A3B on an NVIDIA RTX 5090; see [Qwen4-35B-A3B on NVIDIA RTX 5090](#qwen4-35b-a3b-on-nvidia-rtx-5090).
+`loopy` is a Rust and Metal inference engine for Gemma models on Apple Silicon. It runs Gemma 4 26B A4B MoE, its 4-layer MTP assistant model, and Q2_K quants from GGUF files or automatic 16 KiB page-aligned `.loopy-pack` caches with zero-copy unified memory mappings, grouped Metal MoE kernels, speculative decoding, and continuous batching. A CUDA backend runs Qwen4-35B-A3B on an NVIDIA RTX 5090; see [Qwen4-35B-A3B on NVIDIA RTX 5090](#qwen4-35b-a3b-on-nvidia-rtx-5090). The Metal backend runs its IQ2_XS quant on a 16 GB Mac VM; see [Qwen4-35B-A3B IQ2_XS on an instabox Mac mini (M4 Pro VM)](#qwen4-35b-a3b-iq2_xs-on-an-instabox-mac-mini-m4-pro-vm).
 
 ## Memory bandwidth and batch physics
 
@@ -191,6 +191,96 @@ python3 scripts/render_qwen4_chart.py
 ```
 
 To rebuild the reference on the GPU, run `loopy reference --device gpu --model <gguf>`. It writes `bench/results/qwen4_f32_reference.json` by default and needs about 22 GiB of free VRAM, so stop other GPU jobs first.
+
+## Qwen4-35B-A3B IQ2_XS on an instabox Mac mini (M4 Pro VM)
+
+The Metal backend runs `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf` with its built-in MTP head on a macOS VM with 16 GB of RAM. The GPU weights take `11.8 GiB` and are mapped into Metal buffers without a copy. The `10.7 GiB` Q4_0 per-layer embedding table stays in the memory-mapped GGUF, and the CPU gathers its rows for each token while the GPU runs layer 0. The design is in [docs/qwen4_metal_port.md](docs/qwen4_metal_port.md), the speed ceilings in [bench/mac/THEORY.md](bench/mac/THEORY.md), and every experiment, kept or rejected, in [bench/mac/PLAN.md](bench/mac/PLAN.md).
+
+### Setup
+
+- Box: instabox `macos` template, a macOS 26.6.2 VM on an Apple M4 Pro with 12 vCPUs and 16 GB. The GPU shows up as `Apple Paravirtual device` and reports only `MTLGPUFamilyApple5`. A streaming-read kernel measures about 200 GB/s against the 273 GB/s spec.
+- Model: `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` at revision `ba0c5c9d`, 24,229,947,680 bytes, sha256 `ba60e8649bc513ef28d8da0b2bd9ed647cfc1dc841cf50ccd442f483f8ea6e54`.
+- Wired limit: `sudo sysctl iogpu.wired_limit_mb=14336`. The default gives a 10.9 GiB GPU working set, which holds neither engine's weights. The setting does not survive a reboot.
+- llama.cpp: master at `56354d96`, Metal build, with [bench/mac/llama_force_simdgroup.patch](bench/mac/llama_force_simdgroup.patch) applied, run with `GGML_METAL_FORCE_SIMDGROUP=1` and the default mmap load.
+- llama.cpp numbers are stored runs from `bench/mac/llama_baseline_mac.sh` and `bench/mac/llama_batch_mac.sh`, taken on the same box the same day with nothing else running. loopy numbers come from `bench/mac/jobs/qwen4_compare.sh` on the committed tree: 5 interleaved rounds, medians, greedy, `128` tokens per prompt.
+
+Full tables are in [comparison_qwen4_mac.md](bench/results/mac/comparison_qwen4_mac.md), raw data in [comparison_qwen4_mac.json](bench/results/mac/comparison_qwen4_mac.json). The first Mac comparison, before the speed work, is kept as [comparison_qwen4_mac_v1.md](bench/results/mac/comparison_qwen4_mac_v1.md).
+
+| Metric | llama.cpp | loopy | vs llama.cpp | 3x llama.cpp | ceiling on this GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `pp128` prefill tok/s | 268.8 | 486.5 | 1.81x | 806 | |
+| `pp512` prefill tok/s | 315.0 | 557.3 | 1.77x | 945 | about 650 to 700 |
+| `pp2048` prefill tok/s | 474.3 | 547.8 | 1.15x | 1423 | about 665 |
+| `tg128` decode tok/s, no speculation | 43.6 | 55.4 | 1.27x | 131 | 88.7 |
+| decode tok/s, no speculation, mean of 4 prompts | 43.7 | 53.7 | 1.23x | 131 | 88.7 |
+| decode tok/s with MTP, mean of 4 prompts | 45.3 | 63.1 | 1.39x | 136 | about 130 |
+| `long_context` (3029 tokens) TTFT ms | 6861 | 6276 | 1.09x | | |
+| `short_qa` (36 tokens) TTFT ms | 528 | 167 | 3.16x | | |
+| batch-8 aggregate decode tok/s | 79.1 | 111.8 | 1.41x | 237 | |
+| batch-8 end-to-end generation tok/s | 37.7 | 60.8 | 1.61x | | |
+| batch-8 mean TTFT ms | 14868 | 2428 | 6.1x | | |
+| batch-16 aggregate decode tok/s | 3.6 | 110.1 | 30x | | |
+| batch-16 wall time s | 604.9 | 30.9 | 19.6x | | |
+
+llama.cpp's MTP row is its built-in `draft-mtp` with 3 draft tokens, and loopy's is `mtp`. With MTP, loopy decodes `69.1`, `63.9`, `64.6` and `54.6 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, accepting `1.87`, `1.75`, `1.88` and `1.48` tokens per step. llama.cpp decodes `46.5`, `51.3`, `48.1` and `35.5`. Without speculation loopy decodes `54.8`, `54.2`, `51.3` and `54.5 tok/s` against `43.6` to `44.3` for llama.cpp.
+
+The 3x target is not met on any throughput metric. The ceilings come from [THEORY.md](bench/mac/THEORY.md):
+
+- Plain decode reads 2.255 GB of weights per token, which caps it at 88.7 tok/s at the measured 200 GB/s. `tg128` runs at 125 GB/s. Small HC and MoE kernels reach only 50 to 100 GB/s, and a token takes about 450 dispatches at 4 to 5 us each.
+- MTP with one draft token could reach about 130 tok/s, but only with a shortlist draft head, 70% acceptance and kernels near the bandwidth limit. A 2-token verify window takes 24.5 ms of GPU time, 1.35x a decode token, where the bytes alone would allow 1.12x.
+- Prefill at 3x `pp512` needs 5.26 TFLOPS on the GEMMs alone, the most a threadgroup-fed `simdgroup_float8x8` GEMM measures on this GPU, with nothing left for dequantization, attention or GDN. 3x `pp2048` needs 7.9 TFLOPS, above the 6.2 TFLOPS register-only peak.
+- A batch-8 step takes 66 ms of GPU time at about 0.7 TFLOPS in the per-lane f32 GEMV kernels. MMA tiles would be faster but would change the summation order, and then slots would stop matching single-stream output.
+
+### Accuracy
+
+`loopy reference --device cpu` is the same f64 reference as in the RTX 5090 section. It ran on the box against the same GGUF and wrote [qwen4_iq2xs_f64_reference.json](bench/results/mac/qwen4_iq2xs_f64_reference.json). `bench/mac/jobs/qwen4_teacher_forced.sh` reran it with each engine's greedy tokens fed back in and wrote [qwen4_iq2xs_f64_teacher_forced.json](bench/results/mac/qwen4_iq2xs_f64_teacher_forced.json). The reference regenerated the same 512 tokens as the stored run.
+
+| Prompt | loopy first divergence | llama.cpp first divergence | loopy teacher-forced agreement | llama.cpp teacher-forced agreement |
+| --- | --- | --- | ---: | ---: |
+| `short_qa` | step 92 (margin 0.10) | step 92 (margin 0.10) | 127/128 | 126/128 |
+| `code_refactor` | none, 128/128 | step 103 (margin 0.38) | 128/128 | 127/128 |
+| `long_context` | none, 128/128 | step 113 (margin 0.95) | 128/128 | 127/128 |
+| `story_gen` | step 107 (margin 0.005) | step 11 (margin 0.09) | 126/128 | 114/128 |
+
+loopy agrees with the reference on 509 of 512 teacher-forced steps and llama.cpp on 494. Two of loopy's three misses are near-ties: on `short_qa` both engines pick the same rank-2 token at step 92, and on `story_gen` the reference prefers its token by 0.005 logits. The third is step 120 of `story_gen`, 13 tokens after the near-tie, with a gap of 0.95. llama.cpp misses 14 steps on `story_gen`, five of them by more than 0.5 logits.
+
+What the accuracy work guarantees:
+
+- Decode, MTP verify and batch steps keep f32 activations against exact integer weights and accumulate in f32. No weight is requantized.
+- `mtp` and `auto` emit exactly the tokens `off` emits on every prompt. The 2 to 16 token verify kernels repeat the 1-token decode arithmetic bit for bit, which the `qwen4_quant_test` and `qwen4_ops_test` kernel suites check.
+- Every batch-8 and batch-16 slot in all 5 rounds matches loopy's single-stream output, 40 of 40 and 80 of 80 slots. That rules out MMA tiles for batch decode, since they would change the summation order.
+- Prefill uses `simdgroup_float8x8` MMA tiles with f32 inputs. A prefill change that moved a near-tie had to keep teacher-forced agreement from dropping; one that cost 2 steps was rejected even though it was 10% faster at 40 tokens.
+
+### Fairness notes
+
+- Stock llama.cpp sees `MTLGPUFamilyApple5` on the paravirtual GPU and turns off simdgroup reductions and matrices, so most ops fall back to the CPU: 28.8 tok/s at pp128 and 3.95 tok/s at tg32. The 7-line patch opts back in when `GGML_METAL_FORCE_SIMDGROUP=1` is set. Without it loopy would win by more than 10x, and the comparison would mean nothing.
+- llama.cpp batch runs give each slot 4096 tokens of context. At 8192 per slot, batch 8 swapped down to 40.4 tok/s and batch 16 timed out. Even at 4096, batch 16 swaps 5.2 GB and crawls at 3.6 tok/s, so the batch-16 ratio measures memory pressure, not kernels.
+- The batch bench sends each of its 4 prompts to 2 slots at batch 8 and to 4 slots at batch 16. With `LOOPY_QWEN4_BATCH_SHARE` on by default, loopy prefills an identical prompt once and copies the slot state. That is where most of its batch TTFT and end-to-end lead comes from. With sharing off, loopy's batch-8 end-to-end generation is 37.9 tok/s against llama.cpp's 37.7, and batch-16 is 40.7. Aggregate decode does not depend on it.
+- The 16 GB box cannot keep the GPU weights and the 10.7 GiB PLE table in RAM at once, so pages evict each other. With `LOOPY_BENCH_WARM=1`, loopy runs every timed case once untimed first, and llama-bench does its own warmup run. Before the synthetic decode cases got that warm pass, `tg128` measured 49.6 to 50.4 tok/s in rounds that followed the prompt suite against 55.4 now. `pp2048` still dipped to 455.5 and 487.9 tok/s in two of the 5 rounds. Its median is 547.8.
+- The llama.cpp `pp128` median is 268.8 tok/s. Its mean, 301.1, is pulled up by one 421 tok/s sample of 5.
+- loopy's synthetic `tg128` decodes greedy tokens from a seed, so it reads new PLE rows for each token. llama-bench's `tg128` decodes the same token over and over.
+
+Reproduce on the instabox Mac VM. Every job that touches the GPU takes the box-wide lock in `bench/mac/gpu_lock.sh`. instabox caps `exec` at 600 s, so the long jobs run detached. Start each one after the previous one has written its exit line to `~/logs`. Two model loads on 16 GB evict each other's pages and spoil both timings.
+
+```sh
+export LOOPY_REMOTE_REPO=loopy
+scripts/instabox_mac.sh up
+scripts/instabox_mac.sh sync
+scripts/instabox_mac.sh setup    # rustup, llama.cpp 56354d96 with the patch, the GGUF
+scripts/instabox_mac.sh exec 'sudo sysctl iogpu.wired_limit_mb=14336'
+scripts/instabox_mac.sh build
+scripts/instabox_mac.sh exec 'cd ~/loopy && nohup bash bench/mac/llama_baseline_mac.sh > ~/logs/llama.log 2>&1 &'
+scripts/instabox_mac.sh exec 'cd ~/loopy && nohup bash bench/mac/llama_batch_mac.sh > ~/logs/llama_batch.log 2>&1 &'
+scripts/instabox_mac.sh exec 'cd ~/loopy && nohup bash bench/mac/qwen4_f64_reference.sh > ~/logs/ref.log 2>&1 &'
+scripts/instabox_mac.sh exec 'source ~/.cargo/env; cd ~/loopy && cargo test -p loopy-metal --release --test qwen4_quant_test --test qwen4_ops_test --no-run'
+scripts/instabox_mac.sh exec 'cd ~/loopy && bash bench/mac/jobs/eng_kernel_tests.sh'
+scripts/instabox_mac.sh exec 'cd ~/loopy && nohup bash bench/mac/jobs/qwen4_compare.sh 5 > ~/logs/compare.log 2>&1 &'
+scripts/instabox_mac.sh exec 'cd ~/loopy && nohup bash bench/mac/jobs/qwen4_teacher_forced.sh > ~/logs/tf.log 2>&1 &'
+scripts/instabox_mac.sh pull bench/results/mac/comparison_qwen4_mac.md bench/results/mac/comparison_qwen4_mac.json \
+  bench/results/mac/qwen4_iq2xs_f64_teacher_forced.json
+```
+
+`llama_baseline_mac.sh` also runs batch 8 and 16 at 8192 tokens per slot, which swap; the comparison reads the 4096-per-slot files that `llama_batch_mac.sh` writes. The f64 reference takes about 30 to 45 minutes on the CPU, most of it the 3029-token `long_context` prefill. The comparison takes about 20 minutes, and the teacher-forced run about 30.
 
 ## Architecture and model support
 
