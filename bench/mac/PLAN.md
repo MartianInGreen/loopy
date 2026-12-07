@@ -392,3 +392,31 @@ Engine A/B with those limits (`narrow2_ab`, A = `LOOPY_QWEN4_HC_NARROW=0`, tok/s
 Every B run beats its neighbouring A runs on pp40 and pp128. Same bits, so no parity change. Accepted.
 
 Gates on the final tree (`final_gates`, every accepted change in, defaults): both kernel suites pass; off, mtp1 and auto agree on every prompt; batch 8 and 16 slots match single-stream (8/8, 16/16). The tokens are those of the MoE v2 run: all 128 on code_refactor and long_context, 92 on short_qa (margin 0.097 near-tie), 107 on story_gen, so the teacher-forced totals are the MoE v2 ones (127 + 128 on the two prompts that moved, against 128 + 127 at the start). Batch prefill time: batch 8 18.9 s at the start of the day, 16.4 s after MoE v2, 15.1 s now; batch 16 35.5, 39.2 and 32.1 s.
+
+### 2026-12-07 08:12 UTC: STATUS of the prefill climb (branch qwen4-climb-prefill)
+
+Start against final in one binary (`final_ab`). A turns every change off (`LOOPY_QWEN4_MOE_V1=1 LOOPY_Q4Q_GEMM_TILE=0 LOOPY_QWEN4_HC_NARROW=0`), which gives the arithmetic and speed of the start of the branch. B is the default. Warm, A B A B ..., medians in tok/s:
+
+| Case | llama.cpp | loopy start (6 runs) | loopy now (5 runs) | now / start | now / llama.cpp | 3x target | practical ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pp40 (TTFT) | | 187.2 (214 ms) | 296.3 (135 ms) | 1.58x | | | |
+| pp128 | 301.1 | 348.7 | 486.5 | 1.40x | 1.62x | 903 | below pp512's |
+| pp512 | 316.0 | 456.7 | 557.8 | 1.22x | 1.77x | 948 | about 650 to 700 |
+| pp2048 | 473.7 | 504.2 | 550.3 | 1.09x | 1.16x | 1421 | about 665 |
+
+The 3x targets are not reachable on this GPU. THEORY.md has the arithmetic: 1421 tok/s needs 7.9 TFLOPS on the GEMMs alone, above the 6.2 TFLOPS register-only MMA peak, and 948 needs 5.26 TFLOPS, the threadgroup-fed peak with no time left for dequantization, attention or GDN. pp512 now runs at about 80 to 85% of the practical ceiling.
+
+Accepted: MoE v2 tile classes with a GEMV class (0c03b06), dense tile by shape (df4091d), GEMV token group per expert (6d66ccd), 64-pair MoE tiles (82df684), narrow hc_down tiles (23576bd). Rejected: f16 hi+lo split (f16 MMA is 1.03x), 64x64 tile with 128 threads (spills), GEMV-only MoE at large T, stream-split hc_down (faster, 1.106x at pp40, but teacher-forced agreement fell from 255 to 253), CPU sync and PLE overlap (1.3 ms of a 149 ms pp40, nothing to win).
+
+What limits further gains, measured:
+- MoE is still about half of prefill. The MMA tiles reach 2.0 to 3.4 TFLOPS against 4.3 for the dense tiles, because IQ2_XS, IQ2_S and IQ3_XXS dequantization (grid lookups and signs) has to happen once per 8 to 64 pairs instead of once per 128 tokens. At T = 40 the GEMV class runs at 0.7 to 1.0 TFLOPS.
+- hc_down on short windows: one threadgroup walks all 8192 columns in one accumulator. Only splitting K helps (186 against 332 us at T = 40), and that changes the sums, which the accuracy gate did not allow.
+- Attention (10 QSA layers) and GDN (30 layers) are about 240 and 200 ms of a 2048-token prefill, about 11% of it.
+
+Remaining levers, best first:
+1. Split-K hc_down (about +10% at pp40, +3% at pp128). It needs the decode hc_down to sum streams in the same order so both paths keep agreeing, which belongs to the decode owner, or an accepted near-tie move.
+2. MoE GEMV class for T up to 128: more rows per threadgroup, so the IQ grid copy into threadgroup memory is paid once per 64 rows instead of 16.
+3. Dequantize straight into simdgroup registers for the MoE MMA tiles, skipping the threadgroup weight stage. The upside is bounded by 6.2 against 5.3 TFLOPS at the MMA level.
+4. MMA flash attention for QSA prefill (up to about 6% of pp2048).
+5. Chunkwise-parallel (WY) GDN (up to about 5% of pp2048).
+6. A narrower token tile for hc_up_collapse on the last partial tile of short windows (hc_up is about 9% of pp40).
