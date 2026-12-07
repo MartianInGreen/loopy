@@ -69,6 +69,11 @@ cmd_setup() {
         if [[ \"\$(git rev-parse HEAD)\" != \"$LLAMA_COMMIT\" ]]; then
             git fetch origin && git checkout -q $LLAMA_COMMIT
         fi
+        # The paravirtual GPU reports only MTLGPUFamilyApple5, so stock llama.cpp runs most ops on
+        # the CPU. The patch lets GGML_METAL_FORCE_SIMDGROUP=1 turn simdgroup ops back on.
+        if git diff --quiet -- ggml/src/ggml-metal/ggml-metal-device.m; then
+            git apply \"\$HOME/$REMOTE_REPO/bench/mac/llama_force_simdgroup.patch\"
+        fi
         if [[ ! -x build/bin/llama-server ]]; then
             cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DLLAMA_CURL=OFF
             cmake --build build --target llama-bench llama-server llama-cli llama-tokenize llama-perplexity -j12
