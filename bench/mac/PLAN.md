@@ -32,3 +32,22 @@ The baseline is forced simdgroup with mmap load, the fastest config that runs fu
 `bench/mac/qwen4_f64_reference.sh` (detached, 10 threads, nice 5, no GPU) writes `bench/results/mac/qwen4_iq2xs_f64_reference.json` after each prompt. Measured: prefill about 0.55 s/token, decode about 0.68 s/token, so all 4 prompts x 128 tokens (3,683 prompt + 512 decode forwards) take about 45 minutes. Memory: peak footprint 228 MB plus page cache for the weights it touches.
 
 llama.cpp greedy vs this reference so far: short_qa first diverges at step 92 (reference margin 0.097), code_refactor at step 103 (margin 0.381). Both are near-ties, and llama.cpp matches the reference before them.
+
+### 2026-12-07 02:37 UTC: f64 reference done
+
+`bench/results/mac/qwen4_iq2xs_f64_reference.json`, 4 prompts x 128 tokens, wall time 41 minutes (short_qa 1.8 min, code_refactor 6.7, long_context 31.6 of which 30.5 is prefill, story_gen 0.9). Prefill ran at 0.55 to 0.60 s/token next to a swapping llama-server, decode at 0.32 to 0.68 s/token. Max RSS 10.1 GB, all of it mmap page cache; peak footprint 615 MB.
+
+llama.cpp greedy (`llama_qwen4_mac_baseline.json`) vs the reference, first divergence and reference margin there:
+
+| Prompt | First divergence | Reference margin | Reference min margin |
+| --- | ---: | ---: | ---: |
+| short_qa | 92 | 0.097 | 0.004 |
+| code_refactor | 103 | 0.381 | 0.075 |
+| long_context | 113 | 0.950 | 0.036 |
+| story_gen | 11 | 0.091 | 0.005 |
+
+Three of the four are near-ties. long_context diverges at a 0.95-logit margin, which is more than f32 rounding alone explains. llama.cpp's f16 K/V and its f16 Metal matmuls in prefill are the likely causes. The Metal port should match the reference at least as long as llama.cpp does on every prompt.
+
+### 2026-12-07 02:35 UTC: existing loopy-metal tests on the paravirtual GPU
+
+`cargo test -p loopy-metal --release`: 18 passed, 1 failed, 1 ignored (bench). The failure is `test_mmap_nocopy_and_residency_set`: `newResidencySetWithDescriptor` returns an error on the "Apple Paravirtual device". The Gemma engine calls `new_residency_set` with `?` in `gemma4.rs`, `assistant.rs`, `batch.rs` and `kv_cache.rs`, so it would fail to load on this box. Not fixed (Gemma code). The Qwen4 contract makes residency sets optional. Every compute kernel test passed, including simdgroup matrix prefill, flash attention, MoE and LM-head argmax.
