@@ -244,3 +244,121 @@ fn prefill_length_timing() {
         }
     }
 }
+
+/// Per-class decode kernel time over all 40 trunk layers with real weights
+/// (`MetalQwen4Engine::debug_class_bench`), with and without buffer barriers between dispatches.
+#[test]
+fn class_bench() {
+    let Some(w) = weights() else { return };
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let toks = prompt_tokens("short_qa");
+    e.prefill(&toks, SamplingMode::Greedy).unwrap();
+    let classes: Vec<String> = std::env::var("LOOPY_CB_CLASSES")
+        .unwrap_or("empty,hc_down,hc_up,hc,proj,out,router,moe_gu,moe_dn,moe,lm".into())
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    let ns: Vec<usize> = std::env::var("LOOPY_CB_NS").unwrap_or("1,2".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    // Warm the weights once.
+    for c in &classes {
+        e.debug_class_bench(c, 1, true, 1).unwrap();
+    }
+    for c in &classes {
+        for &n in &ns {
+            let (b, nd) = e.debug_class_bench(c, n, true, 7).unwrap();
+            let (nb, _) = e.debug_class_bench(c, n, false, 7).unwrap();
+            println!(
+                "CB {c:8} n={n} dispatches {nd:4}: barriers {b:7.3} ms ({:6.2} us/disp), no barriers {nb:7.3} ms",
+                b * 1000.0 / nd.max(1) as f64
+            );
+        }
+    }
+}
+
+/// Decode speed in one process: every prompt of the suite (or `LOOPY_DB_PROMPTS`), each mode of
+/// `LOOPY_DB_MODES` (off, mtpK, auto), `LOOPY_DB_REPS` timed runs after one untimed run, 128
+/// greedy tokens. Prints per-run decode tok/s, the medians, and checks that every run of every
+/// mode emits the tokens of the first `off` run. Then times 1- and 2-token windows and a k=1 draft.
+#[test]
+fn decode_bench() {
+    use loopy_engine::{GenerateConfig, SpecMode};
+    let Some(w) = weights() else { return };
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let prompts: Vec<String> = std::env::var("LOOPY_DB_PROMPTS")
+        .unwrap_or("short_qa,code_refactor,long_context,story_gen".into())
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    let modes: Vec<String> = std::env::var("LOOPY_DB_MODES").unwrap_or("off,mtp1".into()).split(',').map(|s| s.to_string()).collect();
+    let reps: usize = std::env::var("LOOPY_DB_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let max_tokens: usize = std::env::var("LOOPY_DB_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    let mut bad = 0;
+    for pid in &prompts {
+        let toks = prompt_tokens(pid);
+        let mut ref_toks: Option<Vec<u32>> = None;
+        for m in &modes {
+            let spec = match m.as_str() {
+                "off" => SpecMode::Off,
+                "auto" => SpecMode::Auto,
+                x if x.starts_with("mtp") => SpecMode::Mtp { draft_len: x[3..].parse().unwrap_or(1) },
+                x => panic!("mode {x}"),
+            };
+            let cfg = GenerateConfig { max_tokens, spec_mode: spec, auto_mtp_draft_len: 1, ..Default::default() };
+            let mut tps = Vec::new();
+            let mut acc = 0.0;
+            for r in 0..=reps {
+                let out = e.generate_with_callback(&toks, &cfg, |_| true).unwrap();
+                match &ref_toks {
+                    None => ref_toks = Some(out.token_ids.clone()),
+                    Some(rt) => {
+                        if *rt != out.token_ids {
+                            let d = rt.iter().zip(&out.token_ids).position(|(a, b)| a != b);
+                            println!("MISMATCH {pid} {m} rep {r}: first diff {d:?}");
+                            bad += 1;
+                        }
+                    }
+                }
+                if r > 0 {
+                    tps.push(out.decode_tok_s);
+                    acc = out.spec_stats.mean_accept_len();
+                }
+            }
+            let mut s = tps.clone();
+            s.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "DB {pid:14} {m:6} median {:7.2} tok/s ({:.2} ms/tok) accept_len {acc:.2} runs {:?}",
+                s[s.len() / 2],
+                1000.0 / s[s.len() / 2],
+                tps.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>()
+            );
+        }
+        if let Some(rt) = &ref_toks {
+            println!("DBTOK {pid} {:?}", rt);
+        }
+    }
+    // Window and draft timing at the end of the short_qa prompt.
+    let toks = prompt_tokens("short_qa");
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    let mut cur = pf.next_token_id;
+    for n in [1usize, 2, 3, 1, 2] {
+        let mut ms = Vec::new();
+        for _ in 0..9 {
+            let win = vec![cur; n];
+            let t = std::time::Instant::now();
+            let out = e.forward_window(&win, SamplingMode::Greedy).unwrap();
+            ms.push((t.elapsed().as_secs_f64() * 1000.0, out.gpu_ms));
+            cur = out.token_ids[0];
+        }
+        ms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("DBWIN n={n}: wall {:.2} ms, gpu {:.2} ms (median of 9)", ms[4].0, ms[4].1);
+    }
+    let mut v = Vec::new();
+    for _ in 0..9 {
+        let t = std::time::Instant::now();
+        e.draft_mtp_greedy(cur, 1).unwrap();
+        v.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    println!("DBDRAFT k=1: wall {:.2} ms (median of 9)", v[4]);
+    assert_eq!(bad, 0, "token mismatches");
+}

@@ -1473,6 +1473,114 @@ impl MetalQwen4Engine {
         Ok((read(&self.s.res_hc, n * cfg.hc_dim()), read(&self.s.cur, n * cfg.hidden_size)))
     }
 
+    /// Timing experiment: one command buffer that runs only the kernels of `class` for every trunk
+    /// layer (real weights, `n`-token windows, current scratch contents), with a buffer barrier
+    /// after each dispatch when `barriers`. Returns the median GPU ms of `reps` buffers and the
+    /// number of dispatches per buffer. The outputs are garbage. Classes: hc_down, hc_up, hc,
+    /// proj, out, router, moe_gu, moe_dn, moe, lm, empty.
+    pub fn debug_class_bench(&mut self, class: &str, n: usize, barriers: bool, reps: usize) -> Result<(f64, u32)> {
+        self.drain_inflight()?;
+        let cfg = self.cfg().clone();
+        let s = &self.s;
+        let d = cfg.hidden_size;
+        let hcd = cfg.hc_dim();
+        let li = self.hc_shape.hc_li_stride as usize;
+        let nt = n as u32;
+        let res = rows(&s.res_hc, 0, n, hcd);
+        let hc_li = rows(&s.hc_li, 0, n, li);
+        let cur = rows(&s.cur, 0, n, d);
+        let inv = rows(&s.inv, 0, n, 4);
+        let top_k = cfg.n_experts_used;
+        let ids = rows(&s.topk_ids, 0, n, top_k);
+        let tw = rows(&s.topk_w, 0, n, top_k);
+        let inter = rows(&s.moe_inter, 0, n, Q4Q_MOE_SLOTS as usize * cfg.expert_ff);
+        let sh_gate = s.sh_gate.slice(0, n.next_multiple_of(4) * 4);
+        let logits = rows(&s.router_logits, 0, n, cfg.n_experts);
+        let mut times = Vec::new();
+        let mut nd = 0u32;
+        for _ in 0..reps {
+            nd = 0;
+            let cmd = CommandBatch::begin_concurrent(&self.device, self.weights.residency_set(), Some("kbench"))?;
+            let bar = |cmd: &CommandBatch<'_>, k: u32, nd: &mut u32| {
+                *nd += k;
+                if barriers {
+                    cmd.memory_barrier_buffers();
+                }
+            };
+            for lw in self.weights.layers.iter().take(cfg.n_trunk_layers) {
+                for hc in [&lw.hc_attn, &lw.hc_ffn] {
+                    if class == "hc_down" || class == "hc" {
+                        self.q.hc_down_inv(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, Some(&inv))?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                    if class == "hc_up" || class == "hc" {
+                        self.q.hc_up_collapse_inv(&cmd, &res, &hc.norm, &hc_li, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt, Some(&inv))?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                }
+                match (class, &lw.attn) {
+                    ("proj", Qwen4AttnWeights::Gdn(gw)) => {
+                        let (qkvz, ba) = self.gdn_inputs(0, n);
+                        let qkvz_w = cfg.ssm_conv_channels() + cfg.ssm_value_dim();
+                        let k = self.enc_proj(&cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, 2 * cfg.ssm_time_step_rank)], &cur, d, nt, Mode::Seq)?;
+                        bar(&cmd, k, &mut nd);
+                    }
+                    ("proj", Qwen4AttnWeights::Qsa(qw)) => {
+                        let mut mats = vec![
+                            Self::mat(&qw.q, &s.qg, 2 * cfg.n_heads * cfg.head_dim),
+                            Self::mat(&qw.k, &s.k, cfg.n_kv_heads * cfg.head_dim),
+                            Self::mat(&qw.v, &s.v, cfg.n_kv_heads * cfg.value_dim),
+                        ];
+                        if let Some(ix) = &qw.indexer {
+                            mats.push(Self::mat(&ix.k_proj, &s.idx_k, cfg.indexer_head_dim));
+                        }
+                        let k = self.enc_proj(&cmd, &mats, &cur, d, nt, Mode::Seq)?;
+                        bar(&cmd, k, &mut nd);
+                    }
+                    ("out", Qwen4AttnWeights::Gdn(gw)) => {
+                        let vd = cfg.ssm_value_dim();
+                        self.enc_out_combine(&cmd, &gw.ssm_out, &s.gdn_out, vd, 0, n, Mode::Seq)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                    ("out", Qwen4AttnWeights::Qsa(qw)) => {
+                        let ao_w = cfg.n_heads * cfg.value_dim;
+                        self.enc_out_combine(&cmd, &qw.o, &s.attn_out, ao_w, 0, n, Mode::Seq)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                    _ => {}
+                }
+                let m = &lw.moe.moe;
+                if class == "router" {
+                    self.q.router_topk(&cmd, &lw.moe.router, &cur, d as u32, d as u32, cfg.n_experts as u32, top_k as u32, &logits, &ids, &tw, nt)?;
+                    bar(&cmd, 2, &mut nd);
+                }
+                if class == "moe_gu" || class == "moe" {
+                    self.q.moe_gate_up(&cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
+                    bar(&cmd, 1, &mut nd);
+                }
+                if class == "moe_dn" || class == "moe" {
+                    self.q.moe_down_combine(&cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                    bar(&cmd, 1, &mut nd);
+                }
+                if class == "empty" {
+                    for _ in 0..10 {
+                        self.o.copy_f32(&cmd, &s.tok_ids, &s.logits, 4)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                }
+            }
+            if class == "lm" {
+                let w = self.weights.output.q4w();
+                self.q.lm_head_argmax(&cmd, &w, d as u32, &cur, d as u32, &s.lm_scratch, &s.out_tok, nt, cfg.vocab_size as u32)?;
+                bar(&cmd, 2, &mut nd);
+            }
+            let (t, _) = cmd.commit_and_wait()?;
+            times.push(t.gpu_ms);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        Ok((times[times.len() / 2], nd))
+    }
+
     pub fn prefill(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<PrefillOutput> {
         self.prefill_with_mtp(tokens, sampling, false)
     }

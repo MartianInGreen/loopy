@@ -274,3 +274,34 @@ Parity in this run: every loopy mode matches the f64 reference for all 128 token
 tg128 (49.4) still trails tg256 (53.9) inside the full synthetic process, where it runs right after pp2048. It reaches 53.4 when it runs alone, so something left over from the pp2048 run costs about 200 ms. I have not found what yet.
 
 Verdict: loopy is ahead of llama.cpp on every single-stream number on this box, by 1.07x (pp2048) to 1.50x (auto decode on code_refactor), and it is more accurate. It is not 3x. Batch end-to-end ties llama.cpp because prefill runs one slot at a time. Decode reaches 121 GB/s, 61% of the 200 GB/s THEORY.md ceiling (88.7 tok/s), and MTP k=1 reaches 61 to 67 tok/s, where THEORY.md expects about 120 at 80% acceptance. The gap is the verify window: 2 tokens cost 1.41x one token, where the bytes say 1.12x.
+
+### 2026-12-07 06:05 UTC: decode track, baseline and per-class profile
+
+Single-stream decode work runs in its own checkout on the box (`~/loopy-dec`) through `bench/mac/jobs/dec_run.sh`, which builds without the GPU lock and then runs a list of steps under one lock. Two new tests in `crates/loopy-engine/tests/qwen4_metal_tests.rs` do the measuring:
+- `decode_bench` runs 128 greedy tokens on each prompt of `bench/prompts_qwen4.json` with spec modes off and MTP k=1, one untimed pass and then 5 timed ones, and prints the medians, the token ids, the forward-window time for 1, 2 and 3 tokens and the MTP draft time. It fails if the modes emit different tokens.
+- `class_bench` replays one kernel class of every layer (HC, projections, attention output, router, MoE gate/up, MoE down, LM head) 50 times at the decode shapes, with and without the barrier the engine puts after every dispatch.
+
+Baseline (HEAD `ae81524`, 4 timed runs, run-to-run spread about 0.2%):
+
+| Prompt | off tok/s | MTP k=1 tok/s | accept length |
+| --- | ---: | ---: | ---: |
+| short_qa | 53.96 | 65.29 | 1.87 |
+| code_refactor | 53.35 | 67.25 | 1.94 |
+| long_context | 50.75 | 61.21 | 1.88 |
+| story_gen | 53.83 | 51.63 | 1.48 |
+
+A 1-token forward takes 18.5 ms on the GPU, 2 tokens 26.5 to 27.0 ms (1.43x) and 3 tokens 37.4 ms. The MTP draft takes 1.40 ms.
+
+Per-class time for one token across all 40 layers, in ms (2-token window in brackets):
+
+| Class | with barriers | without barriers |
+| --- | ---: | ---: |
+| HC (hc_down + hc_up_collapse, 80 sites) | 3.65 (6.74) | 2.11 (4.30) |
+| QKV and other input projections | 3.89 (4.38) | 3.55 (3.94) |
+| attention output | 1.81 (2.40) | 1.46 (1.75) |
+| router | 1.09 (1.29) | 0.96 (1.02) |
+| MoE gate/up | 2.61 (4.51) | 2.21 (4.13) |
+| MoE down + combine | 1.98 (3.13) | 1.42 (2.52) |
+| LM head | 1.99 (2.15) | 1.99 (2.15) |
+
+An empty kernel costs 2.3 to 2.7 us per dispatch with the barrier and 0.9 us without it. The decode step has about 457 dispatches, so barriers and kernel tails cost about 3.3 ms of the 18.5. Every decode kernel moves 250K to 320K weights per microsecond whatever the quant type, so the kernels are bound by instruction issue more than by bytes: about 3.24 G weights per token gives 10.8 ms of kernel time at that rate, close to the 11.3 ms the bytes alone need at 200 GB/s. The 2-token window costs 1.43x mostly in HC (+3.1 ms) and MoE (+3.1 ms), which scale with the token count, while the dense projections only add 12%.
