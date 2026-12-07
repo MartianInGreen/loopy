@@ -12,6 +12,10 @@ pub mod gemma4;
 pub mod kv_cache;
 #[cfg(target_os = "macos")]
 pub mod weights;
+#[cfg(target_os = "macos")]
+pub mod qwen4;
+#[cfg(target_os = "macos")]
+pub mod qwen4_weights;
 
 #[cfg(not(target_os = "macos"))]
 pub mod cuda;
@@ -32,6 +36,10 @@ pub use batch::{
 };
 #[cfg(target_os = "macos")]
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
+#[cfg(target_os = "macos")]
+pub use qwen4::MetalQwen4Engine;
+#[cfg(target_os = "macos")]
+pub use qwen4_weights::Qwen4Weights;
 #[cfg(target_os = "macos")]
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
 #[cfg(target_os = "macos")]

@@ -5,7 +5,10 @@ use std::time::Instant;
 use clap::Args;
 use loopy_core::{detect_architecture, ModelArch, SamplingParams, DEFAULT_SHORTLIST_SIZE};
 #[cfg(not(target_os = "macos"))]
-use loopy_engine::{CudaQwen4Engine, Qwen4Weights};
+use loopy_engine::CudaQwen4Engine as Qwen4EngineImpl;
+#[cfg(target_os = "macos")]
+use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
+use loopy_engine::Qwen4Weights;
 use loopy_engine::{
     AssistantWeights, Device, EngineConfig, Gemma4Assistant, Gemma4Engine, GenerateConfig,
     LoadOptions, ModelWeights, SpecMode, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
@@ -166,16 +169,15 @@ pub fn format_chat_for_arch(
     }
 }
 
-/// Loaded CUDA runtime for Qwen4-35B-A3B (`qwen4exp`), including built-in MTP if present.
-#[cfg(not(target_os = "macos"))]
+/// Loaded runtime for Qwen4-35B-A3B (`qwen4exp`): the CUDA engine (including built-in MTP if
+/// present) or, on macOS, the Metal engine.
 pub struct LoadedQwen4Runtime {
-    pub engine: CudaQwen4Engine,
+    pub engine: Qwen4EngineImpl,
     pub tokenizer: Tokenizer,
     pub model_load_ms: f64,
     pub runtime_opts: RuntimeOpts,
 }
 
-#[cfg(not(target_os = "macos"))]
 impl LoadedQwen4Runtime {
     pub fn load(model_path: &Path, fp16_acc: bool, profile: bool, opts: &RuntimeOpts) -> anyhow::Result<Self> {
         let t0 = Instant::now();
@@ -187,7 +189,7 @@ impl LoadedQwen4Runtime {
             profile,
             ..EngineConfig::default()
         };
-        let engine = CudaQwen4Engine::new(weights, engine_cfg)?;
+        let engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
         let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             engine,

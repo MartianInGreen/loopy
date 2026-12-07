@@ -7,7 +7,6 @@ use loopy_engine::generate_with_callback;
 use loopy_gguf::{format_gemma4_chat, ChatFormatOptions, ChatMessage};
 use serde::Serialize;
 
-#[cfg(not(target_os = "macos"))]
 use crate::common::{format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime};
 use crate::common::{
     detect_model_arch, prepare_prefix_cache_safe, resolve_spec_mode, LoadedRuntime, RuntimeOpts,
@@ -276,7 +275,6 @@ fn run_interactive_chat(
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
 fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
     let mut rt = LoadedQwen4Runtime::load(
         &args.model,
@@ -449,17 +447,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<()> {
     };
 
     if detect_model_arch(&args.model)? == ModelArch::Qwen4 {
-        #[cfg(not(target_os = "macos"))]
-        {
-            return execute_qwen4(args, raw_prompt);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = raw_prompt;
-            anyhow::bail!(
-                "Qwen4-35B-A3B (`qwen4exp`) inference is currently supported on CUDA (Linux); use `loopy inspect` on macOS"
-            );
-        }
+        return execute_qwen4(args, raw_prompt);
     }
 
     let mut rt = LoadedRuntime::load(

@@ -15,7 +15,6 @@ use loopy_engine::{
 use loopy_gguf::{ChatFormatOptions, ChatMessage, Tokenizer};
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_os = "macos"))]
 use crate::common::{resolve_spec_mode_for_arch, LoadedQwen4Runtime};
 use crate::common::{
     detect_model_arch, format_chat_for_arch, open_weights, resolve_spec_mode, LoadedRuntime,
@@ -274,7 +273,6 @@ pub(crate) fn prepare_prompts(
 }
 
 /// `LOOPY_PROFILE_RANGE=1` brackets timed synthetic cases with cudaProfilerStart/Stop.
-#[cfg(not(target_os = "macos"))]
 fn profile_range_enabled() -> bool {
     std::env::var("LOOPY_PROFILE_RANGE").is_ok_and(|v| v.trim() == "1")
 }
@@ -669,16 +667,34 @@ fn print_human_summary(out: &BenchOutput, profile_text: Option<&str>) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// `cudaProfilerStart` / `Stop` around a timed range (CUDA only; no-op on Metal).
+fn qwen4_profiler_range(start: bool) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        if start {
+            loopy_cuda::profiler_start();
+        } else {
+            loopy_cuda::profiler_stop();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = start;
+}
+
 fn execute_qwen4_bench(
     args: BenchArgs,
     prompt_entries: Option<&[PromptEntry]>,
 ) -> anyhow::Result<()> {
     let run_single = !args.skip_synthetic || !args.skip_prompts;
     let run_batches = !args.batch.is_empty();
+    #[cfg(target_os = "macos")]
+    if run_batches {
+        anyhow::bail!("Qwen4 batched decode (--batch) is not implemented on Metal yet");
+    }
 
     let mut synthetic = BTreeMap::new();
     let mut prompt_results = Vec::new();
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut batches = BTreeMap::new();
     let mut model_load_ms = 0.0f64;
     let mut resolved_spec_mode = SpecMode::Off;
@@ -740,13 +756,13 @@ fn execute_qwen4_bench(
                     rt.engine.reset()?;
                     let prof = profile_range_enabled();
                     if prof {
-                        loopy_cuda::profiler_start();
+                        qwen4_profiler_range(true);
                     }
                     let t0 = Instant::now();
                     let out = rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
                     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if prof {
-                        loopy_cuda::profiler_stop();
+                        qwen4_profiler_range(false);
                     }
                     let tok_per_sec = if wall_ms > 0.0 {
                         (n as f64) / (wall_ms * 1e-3)
@@ -780,7 +796,7 @@ fn execute_qwen4_bench(
                     let mut total_gpu_ms = 0.0f64;
                     let prof = profile_range_enabled();
                     if prof {
-                        loopy_cuda::profiler_start();
+                        qwen4_profiler_range(true);
                     }
                     let t0 = Instant::now();
                     if std::env::var_os("LOOPY_BENCH_TG_STEPWISE").is_some() {
@@ -812,7 +828,7 @@ fn execute_qwen4_bench(
                     }
                     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if prof {
-                        loopy_cuda::profiler_stop();
+                        qwen4_profiler_range(false);
                     }
                     let tok_per_sec = if wall_ms > 0.0 {
                         (n_gen as f64) / (wall_ms * 1e-3)
@@ -852,7 +868,7 @@ fn execute_qwen4_bench(
                     };
                     let prof = profile_range_enabled();
                     if prof {
-                        loopy_cuda::profiler_start();
+                        qwen4_profiler_range(true);
                     }
                     let t0 = Instant::now();
                     let out = rt
@@ -860,7 +876,7 @@ fn execute_qwen4_bench(
                         .generate_with_callback(&[seed_tok], &cfg, |_| true)?;
                     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if prof {
-                        loopy_cuda::profiler_stop();
+                        qwen4_profiler_range(false);
                     }
                     let tok_per_sec = if wall_ms > 0.0 {
                         (out.token_ids.len() as f64) / (wall_ms * 1e-3)
@@ -889,7 +905,7 @@ fn execute_qwen4_bench(
                 let prepared = prepare_prompts(ModelArch::Qwen4, &rt.tokenizer, entries)?;
                 let prof_prompts = args.skip_synthetic && profile_range_enabled();
                 if prof_prompts {
-                    loopy_cuda::profiler_start();
+                    qwen4_profiler_range(true);
                 }
                 for p in prepared {
                     let max_tokens = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
@@ -956,12 +972,13 @@ fn execute_qwen4_bench(
                     });
                 }
                 if prof_prompts {
-                    loopy_cuda::profiler_stop();
+                    qwen4_profiler_range(false);
                 }
             }
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     if run_batches {
         let t_load = Instant::now();
         let device = Device::system_default()?;
@@ -1050,7 +1067,7 @@ fn execute_qwen4_bench(
             let prof = profile_range_enabled();
             #[cfg(not(target_os = "macos"))]
             if prof {
-                loopy_cuda::profiler_start();
+                qwen4_profiler_range(true);
             }
             let t0 = Instant::now();
             let stats = batch_engine.generate_batch_greedy(
@@ -1063,7 +1080,7 @@ fn execute_qwen4_bench(
             let total_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
             #[cfg(not(target_os = "macos"))]
             if prof {
-                loopy_cuda::profiler_stop();
+                qwen4_profiler_range(false);
             }
             let eff_gb_s = if stats.decode_gpu_ms > 0.0 {
                 let steps = (stats.decode_tokens as f64) / (b as f64);
@@ -1192,17 +1209,7 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
     };
 
     if arch == ModelArch::Qwen4 {
-        #[cfg(not(target_os = "macos"))]
-        {
-            return execute_qwen4_bench(args, prompt_entries.as_deref());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = prompt_entries;
-            anyhow::bail!(
-                "Qwen4-35B-A3B (`qwen4exp`) benchmarking is currently supported on CUDA (Linux); use `loopy inspect` on macOS"
-            );
-        }
+        return execute_qwen4_bench(args, prompt_entries.as_deref());
     }
 
     let run_single = !args.skip_synthetic || !args.skip_prompts;
