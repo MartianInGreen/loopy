@@ -46,4 +46,32 @@ With built-in MTP, one draft token per cycle: verify reads trunk dense + about 1
 
 ## Prefill ceiling
 
-FLOPs per token are about 2 x active parameters, roughly 2 x 3.4 B = 6.8 GFLOP, plus attention on 10 QSA layers and the chunked GDN recurrence on 30 layers. At an assumed 50% of a ~8 TFLOPS fp16 simdgroup-matrix peak, the practical ceiling is about 600 tok/s. The peak is not measured yet, so measure it before relying on this.
+### Matrix throughput (measured 2026-12-07)
+
+`bench/mac/mma_peak.swift` runs 8 independent 8x8x8 multiply-accumulates per simdgroup in registers, `bench/mac/mma_tile.swift` feeds `simdgroup_float8x8` from threadgroup memory the way a GEMM does. Both on the paravirtual GPU, under the GPU lock.
+
+| Path | TFLOPS |
+| --- | ---: |
+| `simdgroup_float8x8`, registers only | 6.18 |
+| `simdgroup_half8x8`, registers only | 6.38 |
+| half inputs, float accumulator | 5.95 |
+| `simdgroup_bfloat8x8` | 5.3 to 5.5 |
+| scalar f32 FMA | 5.46 |
+| half2 FMA | 6.14 |
+| f32 MMA loaded from threadgroup memory, 8x8 per simdgroup | 4.91 |
+| same, 16x16 | 5.19 |
+| same, 32x16 | 5.33 |
+
+Half precision buys 3%, so there is no f16 fast path to reach for, and an f16 hi+lo split would cost two or three MMAs for one. About 5.3 TFLOPS is the most a GEMM that stages operands in threadgroup memory can get, before it spends a single instruction on dequantizing weights.
+
+### What that allows
+
+The prefill GEMMs (dense projections, HC, router, shared and routed experts, PLE, indexer) are 5.55 GFLOP per token, counted by `bench_prefill` in `qwen4_quant_test.rs`. Attention on the 10 QSA layers and the GDN recurrence on 30 layers come on top: about 240 ms and 200 ms of a 2048-token prefill in the engine.
+
+| Target | Needs on the GEMMs alone | Verdict |
+| --- | ---: | --- |
+| pp2048 1421 tok/s (3x llama.cpp) | 7.9 TFLOPS | above the 6.2 register-only peak, impossible |
+| pp512 948 tok/s | 5.26 TFLOPS | equals the threadgroup-fed peak with zero dequant cost and zero attention/GDN time, impossible in practice |
+| pp128 903 tok/s | 5.0 TFLOPS | 1024 (token, slot) pairs spread over 256 experts gives about 4 each, so the routed experts run as GEMV at 1.2 to 1.3 TFLOPS, impossible |
+
+A practical ceiling uses the rates the kernels reach. The best dense prefill tile runs at 4.3 TFLOPS with the IQ/K-quant dequant included. At that rate the GEMMs cost 1.29 ms per token, and attention plus GDN add 0.21 ms per token at 2048, so pp2048 tops out near 1 / 1.50 ms = 665 tok/s. pp512 has less attention per token but more MoE tiles that run part-full, and lands around 650 to 700. 3x llama.cpp is out of reach on this GPU. 1.4x to 1.5x of the current loopy numbers is the realistic upper end.

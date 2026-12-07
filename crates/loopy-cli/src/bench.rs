@@ -742,7 +742,14 @@ fn execute_qwen4_bench(
 
         if !args.skip_synthetic {
             let ctx_len = rt.engine.weights().config().context_length;
-            for n in [128usize, 512, 2048] {
+            // `LOOPY_BENCH_PP_EXTRA=40,...` adds more prefill lengths (short-prompt TTFT).
+            let mut pp_lens: Vec<usize> = std::env::var("LOOPY_BENCH_PP_EXTRA")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            pp_lens.extend([128usize, 512, 2048]);
+            for n in pp_lens {
                 if n <= ctx_len && synthetic_case_enabled(&format!("pp{n}")) {
                     let tokens = synthetic_tokens(n, vocab, seed_tok);
                     if bench_warm_pass() {

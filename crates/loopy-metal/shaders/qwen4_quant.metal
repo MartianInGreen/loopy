@@ -1580,10 +1580,10 @@ inline float q4q_sh_gate_dot(
 }
 
 // Gate+up of one expert for up to NT entries. Each half: 2 rows of gate and the same 2 of up.
-template <uint QT, uint NT, typename GP>
+template <uint QT, uint NT, typename EP, typename GP>
 inline void q4q_gate_up_body(
     device const uchar* wg, device const uchar* wu, uint row_bytes,
-    device const float* cur, uint x_stride, thread const uint* ents, uint n_ent,
+    device const float* cur, uint x_stride, EP ents, uint n_ent,
     device float* inter, uint ff, uint d, uint tile, uint sgid, uint lane,
     GP grid)
 {
@@ -1620,11 +1620,11 @@ inline void q4q_gate_up_body(
     }
 }
 
-template <uint NT, typename GP>
+template <uint NT, typename EP, typename GP>
 inline void q4q_gate_up_dispatch(
     bool shared, device const uchar* wg, device const uchar* wu, device const uchar* shg,
     device const uchar* shu, uint expert, constant Q4qMoeParams& p, device const float* cur,
-    thread const uint* ents, uint n_ent, device float* inter, uint tile, uint sgid, uint lane,
+    EP ents, uint n_ent, device float* inter, uint tile, uint sgid, uint lane,
     GP grid)
 {
 #define Q4Q_GU_ROUTED(Q)                                                                         \
@@ -2314,6 +2314,158 @@ kernel void q4q_gemm_prefill(
 }
 
 // ============================================================================
+// Prefill GEMM with a configurable tile: TM rows x TN tokens per threadgroup of
+// 32 * SGR * SGT threads. The K order is the one of q4q_gemm_loop (blocks of 32, MMAs at
+// kk = 0, 8, 16, 24 into one accumulator per output), so every output element has the same bits
+// for any tile; only the work split between threadgroups changes. Simdgroups form an SGR x SGT
+// grid over the tile, each owning (TM / SGR) rows x (TN / SGT) tokens.
+// Tile memory (threadgroup(1)): Wt [NW][TM][32] then Xt [TN][32] floats; the epilogue stages
+// C as [NW][TM][TN] floats over the same memory, so it needs max(NW*TM*32 + TN*32, NW*TM*TN).
+// ============================================================================
+
+// Activation source of the tiled GEMM: 8 consecutive inputs k..k+7 of tile token i.
+struct Q4qGxRow {
+    device const float* x;
+    uint stride;
+    uint tok0;
+    uint n_tok;
+};
+
+inline void q4q_gx8(thread const Q4qGxRow& s, uint i, uint k, thread float* v) {
+    uint t = s.tok0 + i;
+    if (t >= s.n_tok) {
+        for (uint j = 0u; j < 8u; ++j) v[j] = 0.0f;
+        return;
+    }
+    device const float* row = s.x + t * s.stride;
+    float4 a = *(device const float4*)(row + k);
+    float4 b = *(device const float4*)(row + k + 4u);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
+template <uint QT, uint NW, uint TM, uint TN, uint SGR, uint SGT, typename XS>
+inline void q4q_gemm_loop_g(
+    device const uchar* thread const* wbase, uint row0, uint rows, uint row_bytes,
+    thread const XS& xs, uint cols, threadgroup float* Wt, threadgroup float* Xt,
+    threadgroup const uint* grid, uint tid, uint sgid, thread simdgroup_float8x8* C)
+{
+    constexpr uint NTHR = 32u * SGR * SGT;
+    constexpr uint FM = TM / (8u * SGR), FN = TN / (8u * SGT);
+    uint sg_r = sgid % SGR, sg_t = sgid / SGR;
+    for (uint i = 0u; i < NW * FM * FN; ++i) C[i] = simdgroup_float8x8(0.0f);
+    for (uint kb = 0u; kb < cols; kb += Q4Q_GT) {
+        for (uint c = tid; c < NW * TM * 4u; c += NTHR) {
+            uint m = c / (TM * 4u), rc = c % (TM * 4u);
+            uint r = rc >> 2, k8 = (rc & 3u) * 8u;
+            float y[8];
+            q4q_deq8<QT>(wbase[m] + min(row0 + r, rows - 1u) * row_bytes, kb + k8, grid, y);
+            threadgroup float* dst = Wt + (m * TM + r) * Q4Q_GT + k8;
+            for (uint j = 0u; j < 8u; ++j) dst[j] = y[j];
+        }
+        for (uint c = tid; c < TN * 4u; c += NTHR) {
+            uint i = c >> 2, k8 = (c & 3u) * 8u;
+            float v[8];
+            q4q_gx8(xs, i, kb + k8, v);
+            threadgroup float* dst = Xt + i * Q4Q_GT + k8;
+            for (uint j = 0u; j < 8u; ++j) dst[j] = v[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < Q4Q_GT; kk += 8u) {
+            simdgroup_float8x8 B[FN];
+            for (uint j = 0u; j < FN; ++j) {
+                simdgroup_load(B[j], Xt + (sg_t * (TN / SGT) + j * 8u) * Q4Q_GT + kk, Q4Q_GT, ulong2(0, 0), true);
+            }
+            for (uint m = 0u; m < NW; ++m) {
+                for (uint i = 0u; i < FM; ++i) {
+                    simdgroup_float8x8 A;
+                    simdgroup_load(A, Wt + (m * TM + sg_r * (TM / SGR) + i * 8u) * Q4Q_GT + kk, Q4Q_GT);
+                    for (uint j = 0u; j < FN; ++j) {
+                        uint c = (m * FM + i) * FN + j;
+                        simdgroup_multiply_accumulate(C[c], A, B[j], C[c]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Store the C fragments of matrix m into Ct[row][tok] (TM x TN, row-major).
+template <uint TM, uint TN, uint SGR, uint SGT>
+inline void q4q_gemm_stage_g(thread simdgroup_float8x8* C, uint m, threadgroup float* Ct, uint sgid) {
+    constexpr uint FM = TM / (8u * SGR), FN = TN / (8u * SGT);
+    uint sg_r = sgid % SGR, sg_t = sgid / SGR;
+    for (uint i = 0u; i < FM; ++i) {
+        for (uint j = 0u; j < FN; ++j) {
+            simdgroup_store(C[(m * FM + i) * FN + j],
+                            Ct + (sg_r * (TM / SGR) + i * 8u) * TN + sg_t * (TN / SGT) + j * 8u, TN);
+        }
+    }
+}
+
+template <uint QT, uint TM, uint TN, uint SGR, uint SGT>
+inline void q4q_gemm_g_body(
+    device const uchar* w, device const float* x, device float* out, device const float* hc_li,
+    constant Q4qGemmParams& p, uint2 tgp, uint tid, uint sgid,
+    threadgroup const uint* grid, threadgroup float* tile)
+{
+    constexpr uint NTHR = 32u * SGR * SGT;
+    uint row0 = tgp.x * TM, tok0 = tgp.y * TN;
+    device const uchar* wb[1];
+    wb[0] = w;
+    Q4qGxRow xs;
+    xs.x = x;
+    xs.stride = p.x_stride;
+    xs.tok0 = tok0;
+    xs.n_tok = p.n_tok;
+    simdgroup_float8x8 C[(TM / (8u * SGR)) * (TN / (8u * SGT))];
+    q4q_gemm_loop_g<QT, 1u, TM, TN, SGR, SGT>(wb, row0, p.rows, p.row_bytes, xs, p.cols, tile, tile + TM * Q4Q_GT, grid, tid, sgid, C);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 0u, tile, sgid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < TM * TN; idx += NTHR) {
+        uint tt = idx / TM, r = idx % TM;
+        uint row = row0 + r, t = tok0 + tt;
+        if (row >= p.rows || t >= p.n_tok) continue;
+        float y = tile[r * TN + tt];
+        if (p.epi == 0u) {
+            out[t * p.out_stride + row] = y;
+        } else {
+            q4q_hc_combine_store(out, hc_li, t, row, y, p.hc_li_stride, p.inj_off, p.res_tok_stride,
+                                 p.res_stream_stride, p.n_streams);
+        }
+    }
+}
+
+// Grid (ceil(rows / TM), ceil(T / TN)). FC_N_TOK picks the tile (rows x tokens, threads):
+// 1 = 32x32 (128), 2 = 64x32 (128), 3 = 32x64 (128), 5 = 32x128 (256), 6 = 64x64 (256),
+// 7 = 64x128 (512).
+kernel void q4q_gemm_pf(
+    device const uchar* w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    device const float* hc_li [[buffer(3)]],
+    constant Q4qGemmParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup float* tile [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint2 ntg2 [[threads_per_threadgroup]])
+{
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, ntg2.x);
+#define Q4Q_GEMMG_CALL(Q)                                                                                   \
+    if (FC_N_TOK == 2u) q4q_gemm_g_body<Q, 64u, 32u, 2u, 2u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile);      \
+    else if (FC_N_TOK == 3u) q4q_gemm_g_body<Q, 32u, 64u, 2u, 2u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile); \
+    else if (FC_N_TOK == 5u) q4q_gemm_g_body<Q, 32u, 128u, 2u, 4u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile); \
+    else if (FC_N_TOK == 6u) q4q_gemm_g_body<Q, 64u, 64u, 2u, 4u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile); \
+    else if (FC_N_TOK == 7u) q4q_gemm_g_body<Q, 64u, 128u, 4u, 4u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile); \
+    else q4q_gemm_g_body<Q, 32u, 32u, 2u, 2u>(w, x, out, hc_li, p, tgp, tid, sgid, grid, tile);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_GEMMG_CALL)
+#undef Q4Q_GEMMG_CALL
+}
+
+// ============================================================================
 // MoE prefill: CSR plan over (token, slot) pairs, grouped GEMM tiles of 32 pairs.
 // Plan layout (u32): [0] n_tiles, [1] n_tok, [2] n_pairs, [3] pad,
 // [4 + e] count, [4 + 257 + e] offset (e = 256 is the shared expert),
@@ -2534,6 +2686,498 @@ kernel void q4q_moe_prefill_down(
 }
 
 // ============================================================================
+// MoE prefill v2: per-expert tile sizing.
+// q4q_moe_plan2 (one threadgroup of 1024 threads) counts the pairs of every expert, groups the
+// pair entries t * 9 + k by expert (the order inside an expert is not fixed; no result depends
+// on it, see below) and sorts every expert into one class by its pair count c (the shared
+// expert, e = 256, has c = n_tok):
+//   c <= gv_max:  GEMV class, the decode core over groups of Q4Q_NT pairs (one list entry);
+//   otherwise:    with use64, floor(c / 64) MMA tiles of 64 pairs (one more if c % 64 > 48;
+//                 routed experts only), then on what is left floor(r / 32) tiles of 32, and the
+//                 remainder goes to one more tile of 32 (> 16), of 16 (9..16) or of 8 (1..8).
+// Every MMA tile width uses the same K order (q4q_gemm_loop_g), so a pair's result does not
+// depend on its tile or its position in it; the GEMV class is per expert. The plan also writes
+// the indirect dispatch arguments of the 10 kernels that follow (gate_up and down x 5 classes).
+// Layout (u32): [0] n_tok, [1] n_pairs, [4 + e] count, [4 + 257 + e] pair offset,
+//   [Q4Q_P2_ARGS + 4 * i] indirect args (x, y, z) of kernel i: 0..4 gate_up gemv/32/16/8/64,
+//   5..9 down gemv/32/16/8/64, [Q4Q_P2_NT + c] tiles of class c (c = 0 gemv, 1 = 32, 2 = 16,
+//   3 = 8, 4 = 64), [Q4Q_P2_PAIRS + i] pair entries, then the lists: gemv experts [257],
+//   tiles32 [max32][2], tiles16 [257][2], tiles8 [257][2], tiles64 [max32][2], max32 = p.max32.
+// ============================================================================
+
+#define Q4Q_P2_CNT 4u
+#define Q4Q_P2_OFF (4u + 257u)
+#define Q4Q_P2_ARGS (4u + 514u)
+#define Q4Q_P2_NT (Q4Q_P2_ARGS + 40u)
+#define Q4Q_P2_PAIRS (Q4Q_P2_NT + 8u)
+
+struct Q4qPlan2Params {
+    uint n_tok;
+    uint top_k;
+    uint gv_max;   // largest pair count that takes the GEMV class
+    uint max32;    // capacity of the 32-pair tile list
+    uint gu_x_gv;  // grid x of the gate_up kernels (gemv: ff / 16, mma: ff / 32)
+    uint gu_x_mma;
+    uint dn_x_gv;  // grid x of the down kernels (gemv: d / 16, mma: d / 32)
+    uint dn_x_mma;
+    uint use64;    // routed experts with 49+ pairs left take tiles of 64
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// Tiles of each class for an expert with c pairs: n[0] gemv, n[1] 32, n[2] 16, n[3] 8, n[4] 64.
+inline void q4q_p2_split(uint c, bool routed, constant Q4qPlan2Params& p, thread uint* n) {
+    for (uint i = 0u; i < 5u; ++i) n[i] = 0u;
+    if (c == 0u) return;
+    if (c <= p.gv_max) {
+        n[0] = 1u;
+        return;
+    }
+    uint r = c;
+    if (p.use64 != 0u && routed) {
+        n[4] = r / 64u;
+        r = r % 64u;
+        if (r > 48u) {
+            n[4] += 1u;
+            r = 0u;
+        }
+    }
+    n[1] = r / 32u;
+    r = r % 32u;
+    if (r > 16u) n[1] += 1u;
+    else if (r > 8u) n[2] = 1u;
+    else if (r > 0u) n[3] = 1u;
+}
+
+inline uint q4q_p2_list(uint n_tok, uint c, uint max32) {
+    uint base = Q4Q_P2_PAIRS + n_tok * 9u;
+    if (c == 0u) return base;
+    base += 257u;
+    if (c == 1u) return base;
+    base += 2u * max32;
+    if (c == 2u) return base;
+    base += 2u * 257u;
+    if (c == 3u) return base;
+    return base + 2u * 257u;
+}
+
+kernel void q4q_moe_plan2(
+    device const uint* topk_ids [[buffer(0)]],
+    device uint* plan [[buffer(1)]],
+    constant Q4qPlan2Params& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint cnt[257];
+    threadgroup atomic_uint cursor[257];
+    threadgroup uint off[257];
+    threadgroup uint toff[5][257];
+    uint n_pairs = p.n_tok * p.top_k;
+    for (uint e = tid; e < 257u; e += 1024u) {
+        atomic_store_explicit(&cnt[e], e == 256u ? p.n_tok : 0u, memory_order_relaxed);
+        atomic_store_explicit(&cursor[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_pairs; i += 1024u) {
+        atomic_fetch_add_explicit(&cnt[topk_ids[i]], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint o = 0u;
+        uint nt[5] = {0u, 0u, 0u, 0u, 0u};
+        for (uint e = 0u; e < 257u; ++e) {
+            uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+            off[e] = o;
+            o += c;
+            uint n[5];
+            q4q_p2_split(c, e < 256u, p, n);
+            for (uint k = 0u; k < 5u; ++k) {
+                toff[k][e] = nt[k];
+                nt[k] += n[k];
+            }
+        }
+        plan[0] = p.n_tok;
+        plan[1] = n_pairs;
+        plan[2] = 0u;
+        plan[3] = 0u;
+        for (uint c = 0u; c < 5u; ++c) {
+            plan[Q4Q_P2_NT + c] = nt[c];
+            uint gx = c == 0u ? p.gu_x_gv : p.gu_x_mma;
+            uint dx = c == 0u ? p.dn_x_gv : p.dn_x_mma;
+            plan[Q4Q_P2_ARGS + 4u * c + 0u] = nt[c] > 0u ? gx : 0u;
+            plan[Q4Q_P2_ARGS + 4u * c + 1u] = nt[c];
+            plan[Q4Q_P2_ARGS + 4u * c + 2u] = 1u;
+            plan[Q4Q_P2_ARGS + 4u * c + 3u] = 0u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 0u] = nt[c] > 0u ? dx : 0u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 1u] = nt[c];
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 2u] = 1u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 3u] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint* pairs = plan + Q4Q_P2_PAIRS;
+    for (uint i = tid; i < n_pairs; i += 1024u) {
+        uint e = topk_ids[i];
+        uint pos = atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
+        uint t = i / p.top_k, k = i % p.top_k;
+        pairs[off[e] + pos] = t * 9u + k;
+    }
+    for (uint t = tid; t < p.n_tok; t += 1024u) pairs[off[256] + t] = t * 9u + 8u;
+    for (uint e = tid; e < 257u; e += 1024u) {
+        plan[Q4Q_P2_CNT + e] = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+        plan[Q4Q_P2_OFF + e] = off[e];
+        uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+        uint n[5];
+        q4q_p2_split(c, e < 256u, p, n);
+        if (n[0] != 0u) {
+            plan[q4q_p2_list(p.n_tok, 0u, p.max32) + toff[0][e]] = e;
+            continue;
+        }
+        uint start = off[e];
+        device uint* l64 = plan + q4q_p2_list(p.n_tok, 4u, p.max32);
+        for (uint i = 0u; i < n[4]; ++i) {
+            l64[2u * (toff[4][e] + i)] = e;
+            l64[2u * (toff[4][e] + i) + 1u] = start + 64u * i;
+        }
+        start += 64u * n[4];
+        device uint* l32 = plan + q4q_p2_list(p.n_tok, 1u, p.max32);
+        for (uint i = 0u; i < n[1]; ++i) {
+            l32[2u * (toff[1][e] + i)] = e;
+            l32[2u * (toff[1][e] + i) + 1u] = start + 32u * i;
+        }
+        start += 32u * n[1];
+        if (n[2] != 0u) {
+            device uint* l16 = plan + q4q_p2_list(p.n_tok, 2u, p.max32);
+            l16[2u * toff[2][e]] = e;
+            l16[2u * toff[2][e] + 1u] = start;
+        } else if (n[3] != 0u) {
+            device uint* l8 = plan + q4q_p2_list(p.n_tok, 3u, p.max32);
+            l8[2u * toff[3][e]] = e;
+            l8[2u * toff[3][e] + 1u] = start;
+        }
+    }
+}
+
+// Activation source over plan pairs: tile token i is pair pairs[start + i], whose input row is
+// x + (pair / div) * stride (gate_up: div 9, the token's cur row; down: div 1, the pair's inter).
+struct Q4qGxPairs {
+    device const float* x;
+    device const uint* pairs;
+    uint stride;
+    uint start;
+    uint n;
+    uint div;
+};
+
+inline void q4q_gx8(thread const Q4qGxPairs& s, uint i, uint k, thread float* v) {
+    if (i >= s.n) {
+        for (uint j = 0u; j < 8u; ++j) v[j] = 0.0f;
+        return;
+    }
+    device const float* row = s.x + (s.pairs[s.start + i] / s.div) * s.stride;
+    float4 a = *(device const float4*)(row + k);
+    float4 b = *(device const float4*)(row + k + 4u);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
+
+struct Q4qMoe2Params {
+    Q4qMoeParams m;
+    uint max32;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+// One MMA tile of gate+up: 32 rows of ff for TN pairs of expert e.
+template <uint QT, uint TN, uint SGR, uint SGT>
+inline void q4q_moe2_gu_body(
+    device const uchar* wg, device const uchar* wu, uint row_bytes, device const float* cur,
+    uint x_stride, device const uint* pairs, uint start, uint n, device float* inter, uint ff,
+    uint d, uint row0, uint tid, uint sgid, threadgroup const uint* grid, threadgroup float* tile)
+{
+    constexpr uint TM = 32u;
+    constexpr uint NTHR = 32u * SGR * SGT;
+    device const uchar* wb[2];
+    wb[0] = wg;
+    wb[1] = wu;
+    Q4qGxPairs xs;
+    xs.x = cur;
+    xs.pairs = pairs;
+    xs.stride = x_stride;
+    xs.start = start;
+    xs.n = n;
+    xs.div = 9u;
+    simdgroup_float8x8 C[2u * (TM / (8u * SGR)) * (TN / (8u * SGT))];
+    q4q_gemm_loop_g<QT, 2u, TM, TN, SGR, SGT>(wb, row0, ff, row_bytes, xs, d, tile, tile + 2u * TM * Q4Q_GT, grid, tid, sgid, C);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 0u, tile, sgid);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 1u, tile + TM * TN, sgid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < TM * TN; idx += NTHR) {
+        uint pi = idx / TM, r = idx % TM;
+        if (pi >= n) continue;
+        float g = tile[r * TN + pi];
+        float u = tile[TM * TN + r * TN + pi];
+        inter[pairs[start + pi] * ff + row0 + r] = q4q_silu(g) * u;
+    }
+}
+
+template <uint TN, uint SGR, uint SGT>
+inline void q4q_moe2_gu_tile(
+    device const uchar* wg, device const uchar* wu, device const uchar* shg, device const uchar* shu,
+    device const float* sh_inp, device const float* cur, device const uint* plan,
+    device float* inter, device float* sh_gate, constant Q4qMoe2Params& pp, uint list,
+    uint2 tgp, uint tid, uint sgid, uint lane, threadgroup uint* grid, threadgroup float* tile,
+    threadgroup float* tmp)
+{
+    constant Q4qMoeParams& p = pp.m;
+    uint n_tok = plan[0];
+    device const uint* tl = plan + q4q_p2_list(n_tok, list, pp.max32);
+    uint e = tl[2u * tgp.y], start = tl[2u * tgp.y + 1u];
+    uint end = plan[Q4Q_P2_OFF + e] + plan[Q4Q_P2_CNT + e];
+    uint n = min(TN, end - start);
+    device const uint* pairs = plan + Q4Q_P2_PAIRS;
+    uint row0 = tgp.x * 32u;
+    if (e < 256u) {
+        q4q_load_grid(FC_QUANT_TYPE, grid, tid, 32u * SGR * SGT);
+#define Q4Q_M2GU_R(Q) q4q_moe2_gu_body<Q, TN, SGR, SGT>(wg + e * p.gu_expert_stride, wu + e * p.gu_expert_stride, p.gu_row_bytes, cur, p.x_stride, pairs, start, n, inter, p.ff, p.d, row0, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_M2GU_R)
+#undef Q4Q_M2GU_R
+    } else {
+#define Q4Q_M2GU_S(Q) q4q_moe2_gu_body<Q, TN, SGR, SGT>(shg, shu, p.sh_gu_row_bytes, cur, p.x_stride, pairs, start, n, inter, p.ff, p.d, row0, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_M2GU_S)
+#undef Q4Q_M2GU_S
+        if (tgp.x == 0u) {
+            for (uint i = 0u; i < n; ++i) {
+                uint t = pairs[start + i] / 9u;
+                float g = q4q_sh_gate_dot(sh_inp, cur + t * p.x_stride, p.d, tid, sgid, lane, tmp);
+                if (tid == 0u) sh_gate[t] = g;
+            }
+        }
+    }
+}
+
+// Indirect grid (ff / 32, tiles of the class), 128 threads (256 for width 64). FC_N_TOK = tile
+// width 64, 32, 16 or 8.
+kernel void q4q_moe2_gate_up(
+    device const uchar* wg [[buffer(0)]],
+    device const uchar* wu [[buffer(1)]],
+    device const uchar* shg [[buffer(2)]],
+    device const uchar* shu [[buffer(3)]],
+    device const float* sh_inp [[buffer(4)]],
+    device const float* cur [[buffer(5)]],
+    device const uint* plan [[buffer(6)]],
+    device float* inter [[buffer(7)]],
+    device float* sh_gate [[buffer(8)]],
+    constant Q4qMoe2Params& pp [[buffer(9)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup float* tile [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tmp[4];
+    if (FC_N_TOK == 64u) {
+        // Routed experts only (the shared expert never takes this class), 256 threads.
+        q4q_moe2_gu_tile<64u, 2u, 4u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 4u, tgp, tid, sgid, lane, grid, tile, tmp);
+    } else if (FC_N_TOK == 32u) {
+        q4q_moe2_gu_tile<32u, 2u, 2u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 1u, tgp, tid, sgid, lane, grid, tile, tmp);
+    } else if (FC_N_TOK == 16u) {
+        q4q_moe2_gu_tile<16u, 4u, 1u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 2u, tgp, tid, sgid, lane, grid, tile, tmp);
+    } else {
+        q4q_moe2_gu_tile<8u, 4u, 1u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 3u, tgp, tid, sgid, lane, grid, tile, tmp);
+    }
+}
+
+template <uint QT, uint TN, uint SGR, uint SGT>
+inline void q4q_moe2_dn_body(
+    device const uchar* w, uint row_bytes, device const float* inter, device const uint* pairs,
+    uint start, uint n, device float* ys, uint ff, uint d, uint row0, uint tid, uint sgid,
+    threadgroup const uint* grid, threadgroup float* tile)
+{
+    constexpr uint TM = 32u;
+    constexpr uint NTHR = 32u * SGR * SGT;
+    device const uchar* wb[1];
+    wb[0] = w;
+    Q4qGxPairs xs;
+    xs.x = inter;
+    xs.pairs = pairs;
+    xs.stride = ff;
+    xs.start = start;
+    xs.n = n;
+    xs.div = 1u;
+    simdgroup_float8x8 C[(TM / (8u * SGR)) * (TN / (8u * SGT))];
+    q4q_gemm_loop_g<QT, 1u, TM, TN, SGR, SGT>(wb, row0, d, row_bytes, xs, ff, tile, tile + TM * Q4Q_GT, grid, tid, sgid, C);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 0u, tile, sgid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < TM * TN; idx += NTHR) {
+        uint pi = idx / TM, r = idx % TM;
+        if (pi >= n) continue;
+        ys[pairs[start + pi] * d + row0 + r] = tile[r * TN + pi];
+    }
+}
+
+template <uint TN, uint SGR, uint SGT>
+inline void q4q_moe2_dn_tile(
+    device const uchar* wd, device const uchar* shd, device const float* inter,
+    device const uint* plan, device float* ys, constant Q4qMoe2Params& pp, uint list, uint2 tgp,
+    uint tid, uint sgid, threadgroup uint* grid, threadgroup float* tile)
+{
+    constant Q4qMoeParams& p = pp.m;
+    uint n_tok = plan[0];
+    device const uint* tl = plan + q4q_p2_list(n_tok, list, pp.max32);
+    uint e = tl[2u * tgp.y], start = tl[2u * tgp.y + 1u];
+    uint end = plan[Q4Q_P2_OFF + e] + plan[Q4Q_P2_CNT + e];
+    uint n = min(TN, end - start);
+    device const uint* pairs = plan + Q4Q_P2_PAIRS;
+    uint row0 = tgp.x * 32u;
+    if (e < 256u) {
+        q4q_load_grid(FC_QUANT_TYPE, grid, tid, 32u * SGR * SGT);
+#define Q4Q_M2DN_R(Q) q4q_moe2_dn_body<Q, TN, SGR, SGT>(wd + e * p.down_expert_stride, p.down_row_bytes, inter, pairs, start, n, ys, p.ff, p.d, row0, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_M2DN_R)
+#undef Q4Q_M2DN_R
+    } else {
+#define Q4Q_M2DN_S(Q) q4q_moe2_dn_body<Q, TN, SGR, SGT>(shd, p.sh_down_row_bytes, inter, pairs, start, n, ys, p.ff, p.d, row0, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_M2DN_S)
+#undef Q4Q_M2DN_S
+    }
+}
+
+// Indirect grid (d / 32, tiles of the class), 128 threads. FC_N_TOK = tile width 64, 32, 16 or 8.
+kernel void q4q_moe2_down(
+    device const uchar* wd [[buffer(0)]],
+    device const uchar* shd [[buffer(1)]],
+    device const float* inter [[buffer(2)]],
+    device const uint* plan [[buffer(3)]],
+    device float* ys [[buffer(4)]],
+    constant Q4qMoe2Params& pp [[buffer(5)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup float* tile [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]])
+{
+    if (FC_N_TOK == 64u) {
+        q4q_moe2_dn_tile<64u, 2u, 2u>(wd, shd, inter, plan, ys, pp, 4u, tgp, tid, sgid, grid, tile);
+    } else if (FC_N_TOK == 32u) {
+        q4q_moe2_dn_tile<32u, 2u, 2u>(wd, shd, inter, plan, ys, pp, 1u, tgp, tid, sgid, grid, tile);
+    } else if (FC_N_TOK == 16u) {
+        q4q_moe2_dn_tile<16u, 4u, 1u>(wd, shd, inter, plan, ys, pp, 2u, tgp, tid, sgid, grid, tile);
+    } else {
+        q4q_moe2_dn_tile<8u, 4u, 1u>(wd, shd, inter, plan, ys, pp, 3u, tgp, tid, sgid, grid, tile);
+    }
+}
+
+// Token group of a GEMV-class expert with n pairs: the smallest of 1, 2, 4, 8 that holds n,
+// capped by FC_N_TOK (the host passes the group that holds the class limit). Every NT gives the
+// same per-token bits, so this only trims accumulators and reductions for 1- and 2-pair experts.
+#define Q4Q_M2_NT_SWITCH(n, CALL)                                                                \
+    if (FC_N_TOK >= 8u && (n) > 4u) { CALL(8u) }                                              \
+    else if (FC_N_TOK >= 4u && (n) > 2u) { CALL(4u) }                                         \
+    else if (FC_N_TOK >= 2u && (n) > 1u) { CALL(2u) }                                         \
+    else { CALL(1u) }
+
+// GEMV class of gate+up. Indirect grid (ff / 16, experts of the class).
+kernel void q4q_moe2_gate_up_gemv(
+    device const uchar* wg [[buffer(0)]],
+    device const uchar* wu [[buffer(1)]],
+    device const uchar* shg [[buffer(2)]],
+    device const uchar* shu [[buffer(3)]],
+    device const float* sh_inp [[buffer(4)]],
+    device const float* cur [[buffer(5)]],
+    device const uint* plan [[buffer(6)]],
+    device float* inter [[buffer(7)]],
+    device float* sh_gate [[buffer(8)]],
+    constant Q4qMoe2Params& pp [[buffer(9)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tmp[4];
+    constant Q4qMoeParams& p = pp.m;
+    uint n_tok = plan[0];
+    uint tile = tgp.x;
+    uint e = plan[q4q_p2_list(n_tok, 0u, pp.max32) + tgp.y];
+    uint n = plan[Q4Q_P2_CNT + e];
+    device const uint* ents = plan + Q4Q_P2_PAIRS + plan[Q4Q_P2_OFF + e];
+    bool shared = e >= 256u;
+    if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_M2GU_NT(NT) q4q_gate_up_dispatch<NT>(shared, wg, wu, shg, shu, shared ? 0u : e, p, cur, ents, n, inter, tile, sgid, lane, (threadgroup const uint*)grid);
+    Q4Q_M2_NT_SWITCH(n, Q4Q_M2GU_NT)
+#undef Q4Q_M2GU_NT
+    if (shared && tile == 0u) {
+        for (uint i = 0u; i < n; ++i) {
+            uint t = ents[i] / 9u;
+            float g = q4q_sh_gate_dot(sh_inp, cur + t * p.x_stride, p.d, tid, sgid, lane, tmp);
+            if (tid == 0u) sh_gate[t] = g;
+        }
+    }
+}
+
+template <uint NT>
+inline void q4q_moe2_down_gemv_body(
+    device const uchar* wd, device const uchar* shd, device const float* inter, uint e, bool shared,
+    device const uint* pe, uint n_ent, device float* ys, constant Q4qMoeParams& p, uint row0,
+    uint sub, threadgroup const uint* grid)
+{
+    for (uint e0 = 0u; e0 < n_ent; e0 += NT) {
+        uint nt = min(NT, n_ent - e0);
+        uint ents[NT];
+        for (uint i = 0u; i < NT; ++i) ents[i] = pe[min(e0 + i, n_ent - 1u)];
+        float acc[2u * NT];
+        if (!shared) {
+            device const uchar* w = wd + e * p.down_expert_stride;
+#define Q4Q_M2DG_R(Q) q4q_down_rows<Q, NT>(w, p.down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_M2DG_R)
+#undef Q4Q_M2DG_R
+        } else {
+#define Q4Q_M2DG_S(Q) q4q_down_rows<Q, NT>(shd, p.sh_down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_M2DG_S)
+#undef Q4Q_M2DG_S
+        }
+        if (sub == 0u) {
+            for (uint i = 0u; i < NT; ++i) {
+                if (i >= nt) continue;
+                ys[ents[i] * p.d + row0] = acc[i];
+                ys[ents[i] * p.d + row0 + 1u] = acc[NT + i];
+            }
+        }
+    }
+}
+
+// GEMV class of down. Indirect grid (d / 16, experts of the class).
+kernel void q4q_moe2_down_gemv(
+    device const uchar* wd [[buffer(0)]],
+    device const uchar* shd [[buffer(1)]],
+    device const float* inter [[buffer(2)]],
+    device const uint* plan [[buffer(3)]],
+    device float* ys [[buffer(4)]],
+    constant Q4qMoe2Params& pp [[buffer(5)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constant Q4qMoeParams& p = pp.m;
+    uint n_tok = plan[0];
+    uint e = plan[q4q_p2_list(n_tok, 0u, pp.max32) + tgp.y];
+    uint n_ent = plan[Q4Q_P2_CNT + e];
+    device const uint* pe = plan + Q4Q_P2_PAIRS + plan[Q4Q_P2_OFF + e];
+    bool shared = e >= 256u;
+    if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint row0 = tgp.x * 16u + hid * 2u;
+#define Q4Q_M2DN_NT(NT) q4q_moe2_down_gemv_body<NT>(wd, shd, inter, e, shared, pe, n_ent, ys, p, row0, sub, grid);
+    Q4Q_M2_NT_SWITCH(n_ent, Q4Q_M2DN_NT)
+#undef Q4Q_M2DN_NT
+}
+
+// ============================================================================
 // Hyper-connection prefill: inv_rms once per token, then GEMM tiles.
 // ============================================================================
 
@@ -2598,6 +3242,93 @@ kernel void q4q_hc_down_prefill(
 #define Q4Q_HCDP_CALL(Q) q4q_hc_down_pf_body<Q>(w, res, nw, inv, hc_li, p, tgp, tid, sgid, grid, Wt, Xt);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDP_CALL)
 #undef Q4Q_HCDP_CALL
+}
+// ============================================================================
+// hc_down prefill with narrow row tiles: TM = 8 or 16 rows (FC_N_TOK) x 32 tokens, full
+// K = 4d in one accumulator. hc_down has 260 rows, so the 32-row kernel has 9 row tiles and
+// leaves most of the GPU idle on short windows; this has 17 or 33. The K order is the one of
+// q4q_hc_down_prefill, so the result is bit-identical to it.
+// ============================================================================
+
+// Grouped-RMSNorm activations of res_hc: (x * inv[t][k / d]) * w[k], as q4q_xl8(Q4qXlNorm).
+struct Q4qGxNorm {
+    device const float* res;
+    device const float* nw;
+    device const float* inv;
+    uint stride;
+    uint tok0;
+    uint n_tok;
+    uint d_shift;
+};
+
+inline void q4q_gx8(thread const Q4qGxNorm& g, uint i, uint k, thread float* v) {
+    uint t = g.tok0 + i;
+    if (t >= g.n_tok) {
+        for (uint j = 0u; j < 8u; ++j) v[j] = 0.0f;
+        return;
+    }
+    device const float* row = g.res + t * g.stride;
+    float inv = g.inv[t * 4u + (k >> g.d_shift)];
+    for (uint j = 0u; j < 8u; ++j) {
+        float y = row[k + j] * inv;
+        v[j] = y * g.nw[k + j];
+    }
+}
+
+template <uint QT, uint TM, uint SGR, uint SGT>
+inline void q4q_hc_down_narrow_body(
+    device const uchar* w, device const float* res, device const float* nw, device const float* inv,
+    device float* hc_li, constant Q4qHcParams& p, uint2 tgp, uint tid, uint sgid,
+    threadgroup const uint* grid, threadgroup float* tile)
+{
+    constexpr uint TN = 32u;
+    uint row0 = tgp.x * TM, tok0 = tgp.y * TN;
+    device const uchar* wb[1];
+    wb[0] = w;
+    Q4qGxNorm xs;
+    xs.res = res;
+    xs.nw = nw;
+    xs.inv = inv;
+    xs.stride = p.res_tok_stride;
+    xs.tok0 = tok0;
+    xs.n_tok = p.n_tok;
+    xs.d_shift = p.d_shift;
+    simdgroup_float8x8 C[(TM / (8u * SGR)) * (TN / (8u * SGT))];
+    q4q_gemm_loop_g<QT, 1u, TM, TN, SGR, SGT>(wb, row0, p.n_out, p.row_bytes, xs, p.n_streams * p.d, tile, tile + TM * Q4Q_GT, grid, tid, sgid, C);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 0u, tile, sgid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < TM * TN; idx += 128u) {
+        uint tt = idx / TM, r = idx % TM;
+        uint row = row0 + r, t = tok0 + tt;
+        if (row >= p.n_out || t >= p.n_tok) continue;
+        hc_li[t * p.hc_li_stride + row] = p.scale * tile[r * TN + tt];
+    }
+}
+
+// Grid (ceil(n_out / TM), ceil(T / 32)), 128 threads. FC_N_TOK = TM (8 or 16).
+kernel void q4q_hc_down_narrow(
+    device const uchar* w [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device const float* inv [[buffer(3)]],
+    device float* hc_li [[buffer(4)]],
+    constant Q4qHcParams& p [[buffer(5)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup float* tile [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]])
+{
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+    if (FC_N_TOK == 8u) {
+#define Q4Q_HCDN8(Q) q4q_hc_down_narrow_body<Q, 8u, 1u, 4u>(w, res, nw, inv, hc_li, p, tgp, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDN8)
+#undef Q4Q_HCDN8
+    } else {
+#define Q4Q_HCDN16(Q) q4q_hc_down_narrow_body<Q, 16u, 2u, 2u>(w, res, nw, inv, hc_li, p, tgp, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDN16)
+#undef Q4Q_HCDN16
+    }
 }
 
 // Tile rows are (stream s, column j0 + jj) for s < 4, jj < 8, so the collapse over the 4 streams

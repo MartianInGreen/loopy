@@ -67,6 +67,22 @@ const DEFAULT_DRAFT_VOCAB: usize = 49152;
 const DEFAULT_PLAIN_MS_PER_TOK: f64 = 18.9;
 /// MTP steps `--spec auto` runs before it may switch MTP off.
 const AUTO_MIN_MTP_STEPS: usize = 12;
+/// Prefill MoE experts with at most this many (token, slot) pairs run the GEMV class.
+const DEFAULT_MOE_GV_MAX: u32 = 4;
+/// Prefill windows up to this many rows run hc_down with narrow row tiles (more threadgroups).
+/// Past about 200 rows the 32-row kernel has enough threadgroups and is faster.
+const DEFAULT_HC_NARROW_MAX: usize = 192;
+
+/// Row tile of the narrow prefill hc_down for a window of `n` rows (`LOOPY_QWEN4_HC_NARROW_TM`
+/// overrides it).
+fn hc_narrow_tm(n: usize) -> u32 {
+    match env_usize("LOOPY_QWEN4_HC_NARROW_TM", 0) {
+        8 => 8,
+        16 => 16,
+        _ if n <= 64 => 8,
+        _ => 16,
+    }
+}
 
 pub(crate) fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
@@ -163,6 +179,9 @@ struct Scratch {
     ys: BufferView,
     plan: BufferView,
     pf_plan: BufferView,
+    /// v2 prefill MoE plan (`moe2_plan`); its own buffer so the indirect arguments sit at a
+    /// fixed offset.
+    pf_plan2: BufferView,
     ple_emb: BufferView,
     ple_key: BufferView,
     ple_val: BufferView,
@@ -262,6 +281,7 @@ impl Scratch {
             ys: f(c * slots * d, "q4_ys")?,
             plan: f(Q4Q_PLAN_WORDS, "q4_plan")?,
             pf_plan: f(pf_words, "q4_pf_plan")?,
+            pf_plan2: f(Qwen4QuantKernels::moe2_plan_words(c as u32, top_k as u32), "q4_pf_plan2")?,
             ple_emb: f(c * cfg.ple_dim().max(1), "q4_ple_emb")?,
             ple_key: f(c * hcd, "q4_ple_key")?,
             ple_val: f(c * d, "q4_ple_val")?,
@@ -450,6 +470,19 @@ pub struct MetalQwen4Engine {
     /// half (0: always the fused hc_down/hc_up_collapse pair, which one token keeps using). Both
     /// give the same bits. `LOOPY_QWEN4_HC_XN`.
     hc_xn_rows: u32,
+    /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
+    /// (`LOOPY_QWEN4_MOE_GV`); `LOOPY_QWEN4_MOE_V1=1` runs the original 32-pair tiles instead.
+    moe_gv_max: u32,
+    /// Token group cap of the GEMV class (`LOOPY_QWEN4_MOE_GV_NT`, default the smallest that holds
+    /// `moe_gv_max`; every value gives the same bits).
+    moe_gv_nt: u32,
+    /// Prefill MoE: routed experts with 49+ pairs take 64-pair tiles (`LOOPY_QWEN4_MOE_T64=0`
+    /// turns them off; the bits do not change).
+    moe_t64: bool,
+    moe_v1: bool,
+    /// Prefill windows up to this many rows run hc_down with 8- or 16-row tiles
+    /// (`LOOPY_QWEN4_HC_NARROW`, 0 = off; same bits as the 32-row kernel).
+    hc_narrow_max: usize,
 }
 
 impl MetalQwen4Engine {
@@ -549,6 +582,14 @@ impl MetalQwen4Engine {
             moe_token_max: env_usize("LOOPY_QWEN4_MOE_TOKEN_MAX", 3),
             hc_inv_buf: std::env::var("LOOPY_QWEN4_HC_INV").map_or(true, |v| v.trim() != "0"),
             hc_xn_rows: env_usize("LOOPY_QWEN4_HC_XN", 1) as u32,
+            moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
+            moe_gv_nt: env_usize(
+                "LOOPY_QWEN4_MOE_GV_NT",
+                Qwen4QuantKernels::moe2_gv_nt(env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32) as usize,
+            ) as u32,
+            moe_t64: std::env::var("LOOPY_QWEN4_MOE_T64").map_or(true, |v| v.trim() != "0"),
+            moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
+            hc_narrow_max: env_usize("LOOPY_QWEN4_HC_NARROW", DEFAULT_HC_NARROW_MAX),
         })
     }
 
@@ -724,8 +765,14 @@ impl MetalQwen4Engine {
                 let inv = rows(&s.inv, t0, n, 4);
                 self.q.hc_rms(cmd, &res, &inv, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
-                self.q.hc_down_prefill(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt)?;
-                self.step(cmd, 1, stage)?;
+                if n <= self.hc_narrow_max {
+                    let tm = hc_narrow_tm(n);
+                    self.q.hc_down_narrow(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, tm)?;
+                    self.step(cmd, 1, stage)?;
+                } else {
+                    self.q.hc_down_prefill(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt)?;
+                    self.step(cmd, 1, stage)?;
+                }
                 self.q.hc_up_collapse_prefill(cmd, &res, &hc.norm, &inv, &hc_li, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
             }
@@ -1062,12 +1109,23 @@ impl MetalQwen4Engine {
                     },
                 )?;
                 self.step(cmd, 1, "router")?;
-                self.q.moe_prefill_plan(cmd, &ids, &s.pf_plan, top_k as u32, nt)?;
-                self.step(cmd, 1, "moe_plan")?;
-                self.q.moe_prefill_gate_up(cmd, m, &cur, d as u32, &s.pf_plan, &inter, &sh_gate, nt)?;
-                self.step(cmd, 1, "moe_gate_up")?;
-                self.q.moe_prefill_down(cmd, m, &inter, &s.pf_plan, &ys, nt)?;
-                self.step(cmd, 1, "moe_down")?;
+                if self.moe_v1 {
+                    self.q.moe_prefill_plan(cmd, &ids, &s.pf_plan, top_k as u32, nt)?;
+                    self.step(cmd, 1, "moe_plan")?;
+                    self.q.moe_prefill_gate_up(cmd, m, &cur, d as u32, &s.pf_plan, &inter, &sh_gate, nt)?;
+                    self.step(cmd, 1, "moe_gate_up")?;
+                    self.q.moe_prefill_down(cmd, m, &inter, &s.pf_plan, &ys, nt)?;
+                    self.step(cmd, 1, "moe_down")?;
+                } else {
+                    // The plan sizes the 8 indirect dispatches that follow; the 4 of each stage
+                    // write disjoint rows and run without a barrier between them.
+                    self.q.moe2_plan(cmd, m, &ids, &s.pf_plan2, nt, self.moe_gv_max, self.moe_t64)?;
+                    self.step(cmd, 1, "moe_plan")?;
+                    self.q.moe2_gate_up(cmd, m, &cur, d as u32, &s.pf_plan2, &inter, &sh_gate, nt, self.moe_gv_nt)?;
+                    self.step(cmd, 4, "moe_gate_up")?;
+                    self.q.moe2_down(cmd, m, &inter, &s.pf_plan2, &ys, nt, self.moe_gv_nt)?;
+                    self.step(cmd, 4, "moe_down")?;
+                }
                 self.q.moe_combine(cmd, m, &ys, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
                 self.step(cmd, 1, "moe_combine")?;
             }

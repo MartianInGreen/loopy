@@ -538,6 +538,12 @@ fn hc_prefill_matches_decode() {
     for (i, (x, y)) in cd.iter().zip(&cp).enumerate() {
         assert!(((x - y) as f64).abs() <= 1e-4 * scale, "hc chain prefill {i}: {y} vs {x}");
     }
+    // Narrow row tiles give the bits of hc_down_prefill.
+    for tm in [8u32, 16] {
+        let li_n = c.zeros(n_tok * 260 * 4);
+        c.run(|cmd| c.k.hc_down_narrow(cmd, &resv, &nwv, &inv, &wd, &li_n, n_out as u32, &shape, n_tok as u32, tm).unwrap());
+        assert_bits_eq(&read_f32(&li_n, n_tok * 260), &b, &format!("hc_down_narrow tm{tm}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +905,117 @@ fn gemm_prefill_all_types() {
     }
 }
 
+/// v2 MoE prefill: with every expert on the MMA classes the result is bitwise the v1 prefill
+/// result; with the GEMV class it stays within f32 rounding of it. Routing is skewed so that the
+/// counts cover all classes.
+#[test]
+fn moe2_prefill_matches_v1() {
+    let c = ctx();
+    for (gu, dn) in [(QuantType::IQ2XS, QuantType::IQ2S), (QuantType::IQ2S, QuantType::IQ3XXS)] {
+        let case = MoeCase::new(gu, dn, QuantType::Q6K, 512, 256, 960);
+        let w = case.weights(&c);
+        let (d, ff) = (case.d, case.ff);
+        for n_tok in [5usize, 40, 150, 600] {
+            let cur = Rng::new(961).vec(n_tok * d, 1.0);
+            let (ids, tw) = rand_topk(n_tok, 962);
+            let (curv, idv, twv) = (c.f32s(&cur), c.u32s(&ids), c.f32s(&tw));
+            let hc_li = c.f32s(&Rng::new(964).vec(n_tok * 260, 2.0));
+            let res0 = Rng::new(963).vec(n_tok * 4 * d, 1.0);
+            let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
+            let nt = n_tok as u32;
+            let run = |v2: Option<(u32, u32, bool)>| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+                let inter = c.zeros(n_tok * 9 * ff * 4);
+                let shg = c.zeros(n_tok.next_multiple_of(4) * 4);
+                let ys = c.zeros(n_tok * 9 * d * 4);
+                let resv = c.f32s(&res0);
+                match v2 {
+                    None => {
+                        let plan = c.zeros(Qwen4QuantKernels::moe_prefill_plan_words(nt, 8) * 4);
+                        c.run(|cmd| {
+                            c.k.moe_prefill_plan(cmd, &idv, &plan, 8, nt).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe_prefill_gate_up(cmd, &w, &curv, d as u32, &plan, &inter, &shg, nt).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe_prefill_down(cmd, &w, &inter, &plan, &ys, nt).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe_combine(cmd, &w, &ys, &twv, &shg, &resv, &hc_li, &shape, nt).unwrap();
+                        });
+                    }
+                    Some((gv, gv_nt, t64)) => {
+                        let plan = c.zeros(Qwen4QuantKernels::moe2_plan_words(nt, 8) * 4);
+                        c.run(|cmd| {
+                            c.k.moe2_plan(cmd, &w, &idv, &plan, nt, gv, t64).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe2_gate_up(cmd, &w, &curv, d as u32, &plan, &inter, &shg, nt, gv_nt).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe2_down(cmd, &w, &inter, &plan, &ys, nt, gv_nt).unwrap();
+                            cmd.memory_barrier_buffers();
+                            c.k.moe_combine(cmd, &w, &ys, &twv, &shg, &resv, &hc_li, &shape, nt).unwrap();
+                        });
+                    }
+                }
+                (read_f32(&inter, n_tok * 9 * ff), read_f32(&shg, n_tok), read_f32(&resv, n_tok * 4 * d))
+            };
+            let v1 = run(None);
+            let name = format!("moe2 {gu:?}/{dn:?} T{n_tok}");
+            for t64 in [false, true] {
+                let mma = run(Some((0, 1, t64)));
+                assert_bits_eq(&mma.0, &v1.0, &format!("{name} inter (MMA only, t64 {t64})"));
+                assert_bits_eq(&mma.1, &v1.1, &format!("{name} sh_gate (MMA only, t64 {t64})"));
+                assert_bits_eq(&mma.2, &v1.2, &format!("{name} res (MMA only, t64 {t64})"));
+            }
+            for gv in [3u32, 8, 1000] {
+                let g = run(Some((gv, Qwen4QuantKernels::moe2_gv_nt(gv), true)));
+                // The token group cap of the GEMV class never changes the bits.
+                for cap in [1u32, 2, 4, 8] {
+                    let h = run(Some((gv, cap, true)));
+                    assert_bits_eq(&h.0, &g.0, &format!("{name} gv{gv} cap{cap} inter"));
+                    assert_bits_eq(&h.2, &g.2, &format!("{name} gv{gv} cap{cap} res"));
+                }
+                assert_bits_eq(&g.1, &v1.1, &format!("{name} gv{gv} sh_gate"));
+                let si = v1.0.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
+                for (i, (a, b)) in g.0.iter().zip(&v1.0).enumerate() {
+                    assert!(((a - b) as f64).abs() <= 1e-5 * si, "{name} gv{gv} inter {i}: {a} vs {b}");
+                }
+                let sr = v1.2.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
+                for (i, (a, b)) in g.2.iter().zip(&v1.2).enumerate() {
+                    assert!(((a - b) as f64).abs() <= 1e-5 * sr, "{name} gv{gv} res {i}: {a} vs {b}");
+                }
+            }
+        }
+    }
+}
+
+/// Every tile of `q4q_gemm_pf` gives the bits of the original 32x32 prefill GEMM.
+#[test]
+fn gemm_prefill_tiles_bitwise() {
+    let c = ctx();
+    for ty in [QuantType::Q6K, QuantType::Q5K, QuantType::BF16, QuantType::F32, QuantType::IQ2XS] {
+        for (rows, cols, n_tok) in [(40usize, 256usize, 1usize), (200, 512, 97), (64, 1024, 130)] {
+            let w = rand_weights(ty, rows, cols, 300 + rows as u64 + ty as u64);
+            let x = Rng::new(301).vec(n_tok * cols, 1.0);
+            let (wv, xv) = (c.bytes(&w), c.f32s(&x));
+            let hc_li = c.f32s(&Rng::new(302).vec(n_tok * 260, 1.0));
+            let shape = Q4HcShape::qwen4(rows as u32, 4, 256, 1e-6);
+            for hc in [false, true] {
+                let n_out = if hc { n_tok * 4 * rows } else { n_tok * rows };
+                let stride = if hc { 4 * rows } else { rows };
+                let mut outs = Vec::new();
+                for tile in [0u32, 1, 2, 3, 5, 6, 7] {
+                    let out = c.f32s(&Rng::new(303).vec(n_out, 1.0));
+                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
+                    let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
+                    c.run(|cmd| c.k.gemm_prefill_tiled(cmd, &mat, &xv, cols as u32, n_tok as u32, &epi, tile).unwrap());
+                    outs.push(read_f32(&out, n_out));
+                }
+                for tile in 1..outs.len() {
+                    assert_bits_eq(&outs[tile], &outs[0], &format!("gemm tile {tile} {ty:?} {rows}x{cols} T{n_tok} hc={hc}"));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn moe_prefill_matches_decode() {
     let c = ctx();
@@ -1151,5 +1268,145 @@ fn bench() {
         let ms = bench_time(&c, 3, &|cmd| c.k.gemm_prefill(cmd, &mat, &xs, cols as u32, n_tok, &Q4Epilogue::None).unwrap());
         let flops = 2.0 * rows as f64 * cols as f64 * n_tok as f64;
         eprintln!("BENCH gemm_prefill {ty:?} {rows}x{cols} T{n_tok}: {:.2} ms, {:.0} GFLOP/s", ms, flops / (ms * 1e-3) / 1e9);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prefill kernel times at the model's real shapes (LOOPY_Q4Q_BENCH=1, LOOPY_PF_T=40,512,...)
+// ---------------------------------------------------------------------------
+
+/// Uniform top-8 routing without the hot-expert bias of `rand_topk`.
+fn uniform_topk(n_tok: usize, seed: u64) -> (Vec<u32>, Vec<f32>) {
+    let mut rng = Rng::new(seed);
+    let mut ids = Vec::new();
+    for _ in 0..n_tok {
+        let mut chosen: Vec<u32> = Vec::new();
+        while chosen.len() < 8 {
+            let e = (rng.next() % 256) as u32;
+            if !chosen.contains(&e) {
+                chosen.push(e);
+            }
+        }
+        ids.extend_from_slice(&chosen);
+    }
+    (ids, vec![0.125f32; n_tok * 8])
+}
+
+#[test]
+fn bench_prefill() {
+    if std::env::var("LOOPY_Q4Q_BENCH").is_err() {
+        eprintln!("set LOOPY_Q4Q_BENCH=1 to run");
+        return;
+    }
+    let c = ctx();
+    let ts: Vec<u32> = std::env::var("LOOPY_PF_T").unwrap_or("40,512,2048".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let t_max = *ts.iter().max().unwrap() as usize;
+    let mk = |ty: QuantType, rows: usize, cols: usize, seed: u64| c.bytes(&rand_weights(ty, rows, cols, seed));
+    let x = c.f32s(&Rng::new(2).vec(t_max * 8192, 1.0));
+    let out = c.zeros(t_max * 12288 * 4);
+    let shape = Q4HcShape::qwen4(2048, 4, 256, 1e-6);
+    let res = c.f32s(&Rng::new(3).vec(t_max * 8192, 1.0));
+    let nw = c.f32s(&vec![1.0f32; 8192]);
+    let inv = c.zeros(t_max * 4 * 4);
+    let hc_li = c.f32s(&Rng::new(4).vec(t_max * 260, 1.0));
+    let dense: Vec<(&str, QuantType, usize, usize, f64)> = vec![
+        // name, type, rows, cols, uses per prefill
+        ("qkvz", QuantType::Q6K, 12288, 2048, 30.0),
+        ("ba", QuantType::Q6K, 64, 2048, 30.0),
+        ("ssm_out+hc", QuantType::Q6K, 2048, 4096, 30.0),
+        ("q", QuantType::Q6K, 8192, 2048, 10.0),
+        ("k", QuantType::Q6K, 512, 2048, 20.0),
+        ("idx_k", QuantType::BF16, 128, 2048, 10.0),
+        ("attn_out+hc", QuantType::Q6K, 2048, 4096, 10.0),
+        ("router", QuantType::F32, 256, 2048, 40.0),
+    ];
+    let wd: Vec<BufferView> = dense.iter().enumerate().map(|(i, d)| mk(d.1, d.2, d.3, 100 + i as u64)).collect();
+    let wdn = mk(QuantType::Q5K, 260, 8192, 20);
+    let wup = mk(QuantType::Q5K, 8192, 256, 21);
+    let moe_cases = [
+        (QuantType::IQ2XS, QuantType::IQ2S, 30.0),
+        (QuantType::IQ2S, QuantType::IQ3XXS, 10.0),
+    ];
+    let moe_w: Vec<(Q4MoeWeights, f64)> = moe_cases
+        .iter()
+        .map(|(gu, dn, uses)| (MoeCase::new(*gu, *dn, QuantType::Q6K, 2048, 512, 40).weights(&c), *uses))
+        .collect();
+    for &n_tok in &ts {
+        let tn = n_tok as usize;
+        let mut total = 0.0f64;
+        let mut flops_total = 0.0f64;
+        let mut line = |name: &str, ms: f64, uses: f64, flops: f64| {
+            total += ms * uses;
+            flops_total += flops * uses;
+            let gf = if flops > 0.0 { format!("{:7.0} GFLOP/s", flops / (ms * 1e-3) / 1e9) } else { String::new() };
+            eprintln!("PF T{n_tok:<5} {name:<28} {:9.1} us x{uses:<3} = {:8.2} ms {gf}", ms * 1000.0, ms * uses);
+        };
+        for (i, (name, ty, rows, cols, uses)) in dense.iter().enumerate() {
+            let hc = name.ends_with("+hc");
+            let o = if hc { res.clone() } else { out.clone() };
+            let mat = Q4Mat { w: wd[i].clone(), ty: *ty, rows: *rows as u32, cols: *cols as u32, out: o, out_stride: if hc { 8192 } else { *rows as u32 } };
+            let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
+            let tiles: Vec<u32> = std::env::var("LOOPY_PF_TILES").unwrap_or("0".into()).split(',').map(|x| x.parse().unwrap()).collect();
+            for (ti, &tile) in tiles.iter().enumerate() {
+                let ms = bench_time(&c, 3, &|cmd| c.k.gemm_prefill_tiled(cmd, &mat, &x, *cols as u32, n_tok, &epi, tile).unwrap());
+                let u = if ti + 1 == tiles.len() { *uses } else { 0.0 };
+                line(&format!("{name} tile{tile}"), ms, u, 2.0 * (*rows * *cols * tn) as f64);
+            }
+        }
+        let ms = bench_time(&c, 3, &|cmd| c.k.hc_rms(cmd, &res, &inv, &shape, n_tok).unwrap());
+        line("hc_rms", ms, 80.0, 0.0);
+        let ms = bench_time(&c, 3, &|cmd| {
+            c.k.hc_down_prefill(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok).unwrap()
+        });
+        line("hc_down Q5K 260x8192", ms, 80.0, 2.0 * (260 * 8192 * tn) as f64);
+        for tm in [8u32, 16] {
+            let ms = bench_time(&c, 3, &|cmd| {
+                c.k.hc_down_narrow(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok, tm).unwrap()
+            });
+            line(&format!("hc_down_narrow{tm} Q5K"), ms, 0.0, 2.0 * (260 * 8192 * tn) as f64);
+        }
+        let ms = bench_time(&c, 3, &|cmd| {
+            c.k.hc_up_collapse_prefill(cmd, &res, &nw, &inv, &hc_li, &Q4Weight { view: wup.clone(), ty: QuantType::Q5K }, &out, 2048, &shape, n_tok).unwrap()
+        });
+        line("hc_up Q5K 8192x256", ms, 80.0, 2.0 * (8192 * 256 * tn) as f64);
+        for (w, uses) in &moe_w {
+            let (ids, tw) = uniform_topk(tn, 41 + n_tok as u64);
+            let idv = c.u32s(&ids);
+            let twv = c.f32s(&tw);
+            let plan = c.zeros(Qwen4QuantKernels::moe_prefill_plan_words(n_tok, 8) * 4);
+            let inter = c.zeros(tn * 9 * 512 * 4);
+            let shg = c.zeros(tn.next_multiple_of(4) * 4);
+            let ys = c.zeros(tn * 9 * 2048 * 4);
+            let resb = c.zeros(tn * 8192 * 4);
+            let ms = bench_time(&c, 3, &|cmd| c.k.moe_prefill_plan(cmd, &idv, &plan, 8, n_tok).unwrap());
+            line(&format!("moe_plan {:?}", w.gu_ty), ms, *uses, 0.0);
+            let f_gu = 2.0 * 2.0 * (512 * 2048 * tn * 9) as f64;
+            let ms = bench_time(&c, 3, &|cmd| c.k.moe_prefill_gate_up(cmd, w, &x, 2048, &plan, &inter, &shg, n_tok).unwrap());
+            line(&format!("moe_gate_up {:?}", w.gu_ty), ms, *uses, f_gu);
+            let ms = bench_time(&c, 3, &|cmd| c.k.moe_prefill_down(cmd, w, &inter, &plan, &ys, n_tok).unwrap());
+            line(&format!("moe_down {:?}", w.down_ty), ms, *uses, f_gu / 2.0);
+            let plan2 = c.zeros(Qwen4QuantKernels::moe2_plan_words(n_tok, 8) * 4);
+            let gvs: Vec<u32> = std::env::var("LOOPY_PF_GV").unwrap_or("0,4,8".into()).split(',').map(|x| x.parse().unwrap()).collect();
+            for &gv in &gvs {
+                let t64 = std::env::var("LOOPY_PF_T64").map_or(true, |v| v != "0");
+                let gv_nt = std::env::var("LOOPY_PF_GV_NT").ok().and_then(|v| v.parse().ok()).unwrap_or(Qwen4QuantKernels::moe2_gv_nt(gv));
+                let ms = bench_time(&c, 3, &|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv, t64).unwrap());
+                line(&format!("moe2_plan gv{gv}"), ms, 0.0, 0.0);
+                c.run(|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv, t64).unwrap());
+                let ms = bench_time(&c, 3, &|cmd| c.k.moe2_gate_up(cmd, w, &x, 2048, &plan2, &inter, &shg, n_tok, gv_nt).unwrap());
+                line(&format!("moe2_gate_up {:?} gv{gv}", w.gu_ty), ms, 0.0, f_gu);
+                let ms = bench_time(&c, 3, &|cmd| c.k.moe2_down(cmd, w, &inter, &plan2, &ys, n_tok, gv_nt).unwrap());
+                line(&format!("moe2_down {:?} gv{gv}", w.down_ty), ms, 0.0, f_gu / 2.0);
+            }
+            let ms = bench_time(&c, 3, &|cmd| c.k.moe_combine(cmd, w, &ys, &twv, &shg, &resb, &hc_li, &shape, n_tok).unwrap());
+            line("moe_combine", ms, *uses, 0.0);
+        }
+        eprintln!(
+            "PF T{n_tok:<5} TOTAL quant kernels {:.1} ms = {:.0} tok/s, {:.2} GFLOP/token, {:.0} GFLOP/s",
+            total,
+            tn as f64 / (total * 1e-3),
+            flops_total / tn as f64 / 1e9,
+            flops_total / (total * 1e-3) / 1e9
+        );
     }
 }
