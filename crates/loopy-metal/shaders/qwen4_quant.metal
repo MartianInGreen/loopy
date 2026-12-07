@@ -1707,13 +1707,25 @@ kernel void q4q_moe_gate_up_grouped(
     uint expert = plan[Q4Q_PLAN_EXP + slot];
     uint n_ent = plan[Q4Q_PLAN_CNT + slot];
     bool shared = expert >= 256u;
-    if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
     uint ents[Q4Q_PLAN_MAX_TOK];
     for (uint i = 0u; i < Q4Q_PLAN_MAX_TOK; ++i) {
         ents[i] = i < n_ent ? plan[Q4Q_PLAN_ENT + slot * Q4Q_PLAN_MAX_TOK + i] : 0u;
     }
-    q4q_gate_up_dispatch<Q4Q_NT>(shared, wg, wu, shg, shu, shared ? 0u : expert, p, cur, ents, n_ent,
-                                 inter, tile, sgid, lane, grid);
+    // Function constant 2: token group sized to the expert's entry count (1, 2, 4 or 8) and the
+    // IQ grid read from constant memory. Every token group gives the same per-token bits.
+    if (FC_FP16_ACC) {
+#define Q4Q_GUG_NT(NTV) q4q_gate_up_dispatch<NTV>(shared, wg, wu, shg, shu, shared ? 0u : expert, p, cur, ents, \
+                                                  n_ent, inter, tile, sgid, lane, q4q_cgrid(FC_QUANT_TYPE));
+        if (n_ent > 4u) { Q4Q_GUG_NT(8u) }
+        else if (n_ent > 2u) { Q4Q_GUG_NT(4u) }
+        else if (n_ent > 1u) { Q4Q_GUG_NT(2u) }
+        else { Q4Q_GUG_NT(1u) }
+#undef Q4Q_GUG_NT
+    } else {
+        if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_gate_up_dispatch<Q4Q_NT>(shared, wg, wu, shg, shu, shared ? 0u : expert, p, cur, ents, n_ent,
+                                     inter, tile, sgid, lane, grid);
+    }
     if (shared && tile == 0u) {
         for (uint i = 0u; i < n_ent; ++i) {
             uint t = ents[i] / 9u;
@@ -1822,7 +1834,42 @@ kernel void q4q_moe_down_combine(
     }
 }
 
+// Grouped down rows of one plan slot with token group NT.
+template <uint NT, typename GP>
+inline void q4q_moe_down_grouped_body(
+    device const uchar* wd, device const uchar* shd, device const float* inter,
+    device const uint* plan, device float* ys, constant Q4qMoeParams& p, uint slot, uint expert,
+    uint n_ent, bool shared, uint row0, uint sub, GP grid)
+{
+    for (uint e0 = 0u; e0 < n_ent; e0 += NT) {
+        uint nt = min(NT, n_ent - e0);
+        uint ents[NT];
+        for (uint i = 0u; i < NT; ++i) {
+            ents[i] = plan[Q4Q_PLAN_ENT + slot * Q4Q_PLAN_MAX_TOK + min(e0 + i, n_ent - 1u)];
+        }
+        float acc[2u * NT];
+        if (!shared) {
+            device const uchar* w = wd + expert * p.down_expert_stride;
+#define Q4Q_DNG_R(Q) q4q_down_rows<Q, NT>(w, p.down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_DNG_R)
+#undef Q4Q_DNG_R
+        } else {
+#define Q4Q_DNG_S(Q) q4q_down_rows<Q, NT>(shd, p.sh_down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_DNG_S)
+#undef Q4Q_DNG_S
+        }
+        if (sub == 0u) {
+            for (uint i = 0u; i < NT; ++i) {
+                if (i >= nt) continue;
+                ys[ents[i] * p.d + row0] = acc[i];
+                ys[ents[i] * p.d + row0 + 1u] = acc[NT + i];
+            }
+        }
+    }
+}
+
 // Grouped down: ys[(t * 9 + k) * d + row] = Wd[e] @ inter[t][k]. Grid (d / 16, max_slots).
+// Function constant 2: token group sized to the entry count, IQ grid from constant memory.
 kernel void q4q_moe_down_grouped(
     device const uchar* wd [[buffer(0)]],
     device const uchar* shd [[buffer(1)]],
@@ -1841,34 +1888,21 @@ kernel void q4q_moe_down_grouped(
     uint expert = plan[Q4Q_PLAN_EXP + slot];
     uint n_ent = plan[Q4Q_PLAN_CNT + slot];
     bool shared = expert >= 256u;
-    if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint row0 = tgp.x * 16u + hid * 2u;
-    for (uint e0 = 0u; e0 < n_ent; e0 += Q4Q_NT) {
-        uint nt = min(Q4Q_NT, n_ent - e0);
-        uint ents[Q4Q_NT];
-        for (uint i = 0u; i < Q4Q_NT; ++i) {
-            ents[i] = plan[Q4Q_PLAN_ENT + slot * Q4Q_PLAN_MAX_TOK + min(e0 + i, n_ent - 1u)];
-        }
-        float acc[2u * Q4Q_NT];
-        if (!shared) {
-            device const uchar* w = wd + expert * p.down_expert_stride;
-#define Q4Q_DNG_R(Q) q4q_down_rows<Q, Q4Q_NT>(w, p.down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
-            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_DNG_R)
-#undef Q4Q_DNG_R
-        } else {
-#define Q4Q_DNG_S(Q) q4q_down_rows<Q, Q4Q_NT>(shd, p.sh_down_row_bytes, row0, inter, p.ff, ents, nt, sub, grid, acc);
-            Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_DNG_S)
-#undef Q4Q_DNG_S
-        }
-        if (sub == 0u) {
-            for (uint i = 0u; i < Q4Q_NT; ++i) {
-                if (i >= nt) continue;
-                ys[ents[i] * p.d + row0] = acc[i];
-                ys[ents[i] * p.d + row0 + 1u] = acc[Q4Q_NT + i];
-            }
-        }
+    if (FC_FP16_ACC) {
+#define Q4Q_DNG_NT(NTV) q4q_moe_down_grouped_body<NTV>(wd, shd, inter, plan, ys, p, slot, expert, n_ent, shared, \
+                                                       row0, sub, q4q_cgrid(FC_QUANT_TYPE));
+        if (n_ent > 4u) { Q4Q_DNG_NT(8u) }
+        else if (n_ent > 2u) { Q4Q_DNG_NT(4u) }
+        else if (n_ent > 1u) { Q4Q_DNG_NT(2u) }
+        else { Q4Q_DNG_NT(1u) }
+#undef Q4Q_DNG_NT
+    } else {
+        if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_moe_down_grouped_body<Q4Q_NT>(wd, shd, inter, plan, ys, p, slot, expert, n_ent, shared, row0, sub,
+                                          (threadgroup const uint*)grid);
     }
 }
 

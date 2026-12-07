@@ -419,12 +419,17 @@ pub struct Qwen4QuantKernels {
     /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
     /// into threadgroup memory first (function constant 2). `LOOPY_Q4_GRIDC=0` restores the copy.
     pub grid_const: bool,
+    /// The grouped decode MoE kernels size the token group to each expert's entry count and read
+    /// the IQ grid from constant memory (function constant 2). Same bits as the fixed 8-token
+    /// group. `LOOPY_Q4_GROUPED_FIT=0` restores the fixed group and the threadgroup grid copy.
+    pub grouped_fit: bool,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
-        Self { cache, grid_const }
+        let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
+        Self { cache, grid_const, grouped_fit }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -494,11 +499,15 @@ impl Qwen4QuantKernels {
             let mut k = self.key("q4q_moe_gate_up", gu, sh, 1);
             k.fp16_acc = self.grid_const;
             self.cache.get_pipeline(k)?;
-            self.cache.get_pipeline(self.key("q4q_moe_gate_up_grouped", gu, sh, 2))?;
+            let mut k = self.key("q4q_moe_gate_up_grouped", gu, sh, 2);
+            k.fp16_acc = self.grouped_fit;
+            self.cache.get_pipeline(k)?;
             let mut k = self.key("q4q_moe_down_combine", dn, sh, 1);
             k.fp16_acc = self.grid_const;
             self.cache.get_pipeline(k)?;
-            self.cache.get_pipeline(self.key("q4q_moe_down_grouped", dn, sh, 2))?;
+            let mut k = self.key("q4q_moe_down_grouped", dn, sh, 2);
+            k.fp16_acc = self.grouped_fit;
+            self.cache.get_pipeline(k)?;
         }
         Ok(())
     }
@@ -1018,11 +1027,11 @@ impl Qwen4QuantKernels {
         }
         let p = Self::moe_params(w, cur_stride, n_tok)?;
         let max_slots = (w.top_k * n_tok).min(256) + 1;
-        self.bind(cmd, "q4q_moe_gate_up_grouped", w.gu_ty, w.sh_ty, 2)?;
+        self.bind_fc2(cmd, "q4q_moe_gate_up_grouped", w.gu_ty, w.sh_ty, 2, self.grouped_fit)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, plan);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.set_threadgroup_memory(0, if self.grouped_fit { 16 } else { grid_bytes(w.gu_ty) });
         cmd.dispatch_threadgroups([w.ff / 16, max_slots, 1], TPG);
         Ok(())
     }
@@ -1076,14 +1085,14 @@ impl Qwen4QuantKernels {
         }
         let p = Self::moe_params(w, 0, n_tok)?;
         let max_slots = (w.top_k * n_tok).min(256) + 1;
-        self.bind(cmd, "q4q_moe_down_grouped", w.down_ty, w.sh_ty, 2)?;
+        self.bind_fc2(cmd, "q4q_moe_down_grouped", w.down_ty, w.sh_ty, 2, self.grouped_fit)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
         cmd.set_view(3, plan);
         cmd.set_view(4, ys);
         cmd.set_bytes(5, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.set_threadgroup_memory(0, if self.grouped_fit { 16 } else { grid_bytes(w.down_ty) });
         cmd.dispatch_threadgroups([w.d / 16, max_slots, 1], TPG);
         Ok(())
     }
