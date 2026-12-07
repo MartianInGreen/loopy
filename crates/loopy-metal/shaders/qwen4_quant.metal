@@ -3054,15 +3054,13 @@ kernel void q4q_hc_down_prefill(
 #undef Q4Q_HCDP_CALL
 }
 // ============================================================================
-// hc_down prefill split by stream: threadgroup (row tile, token tile, s) computes the partial
-// W[:, s*d .. (s+1)*d] @ xn[t][s] over stream s only, into part[s][t][row] (unscaled). Then
-// q4q_hc_down_reduce writes hc_li[t][row] = scale * (((p0 + p1) + p2) + p3). Four times the
-// threadgroups of q4q_hc_down_prefill, whose 9 row tiles leave most of the GPU idle at short
-// prompts. Same per-stream K order; the four stream sums are added at the end instead of
-// carried in one accumulator, so the bits differ from q4q_hc_down_prefill at the f32 level.
+// hc_down prefill with narrow row tiles: TM = 8 or 16 rows (FC_N_TOK) x 32 tokens, full
+// K = 4d in one accumulator. hc_down has 260 rows, so the 32-row kernel has 9 row tiles and
+// leaves most of the GPU idle on short windows; this has 17 or 33. The K order is the one of
+// q4q_hc_down_prefill, so the result is bit-identical to it.
 // ============================================================================
 
-// Grouped-RMSNorm activations of stream-slice k0.. of res_hc: (x * inv[t][s]) * w.
+// Grouped-RMSNorm activations of res_hc: (x * inv[t][k / d]) * w[k], as q4q_xl8(Q4qXlNorm).
 struct Q4qGxNorm {
     device const float* res;
     device const float* nw;
@@ -3070,8 +3068,7 @@ struct Q4qGxNorm {
     uint stride;
     uint tok0;
     uint n_tok;
-    uint k0;
-    uint s;
+    uint d_shift;
 };
 
 inline void q4q_gx8(thread const Q4qGxNorm& g, uint i, uint k, thread float* v) {
@@ -3080,24 +3077,24 @@ inline void q4q_gx8(thread const Q4qGxNorm& g, uint i, uint k, thread float* v) 
         for (uint j = 0u; j < 8u; ++j) v[j] = 0.0f;
         return;
     }
-    device const float* row = g.res + t * g.stride + g.k0;
-    float inv = g.inv[t * 4u + g.s];
+    device const float* row = g.res + t * g.stride;
+    float inv = g.inv[t * 4u + (k >> g.d_shift)];
     for (uint j = 0u; j < 8u; ++j) {
         float y = row[k + j] * inv;
-        v[j] = y * g.nw[g.k0 + k + j];
+        v[j] = y * g.nw[k + j];
     }
 }
 
-template <uint QT>
-inline void q4q_hc_down_split_body(
+template <uint QT, uint TM, uint SGR, uint SGT>
+inline void q4q_hc_down_narrow_body(
     device const uchar* w, device const float* res, device const float* nw, device const float* inv,
-    device float* part, constant Q4qHcParams& p, uint3 tgp, uint tid, uint sgid,
+    device float* hc_li, constant Q4qHcParams& p, uint2 tgp, uint tid, uint sgid,
     threadgroup const uint* grid, threadgroup float* tile)
 {
-    constexpr uint TM = 32u, TN = 32u;
-    uint row0 = tgp.x * TM, tok0 = tgp.y * TN, s = tgp.z;
+    constexpr uint TN = 32u;
+    uint row0 = tgp.x * TM, tok0 = tgp.y * TN;
     device const uchar* wb[1];
-    wb[0] = w + (s * p.d / 256u) * q4q_bb<QT>();
+    wb[0] = w;
     Q4qGxNorm xs;
     xs.res = res;
     xs.nw = nw;
@@ -3105,58 +3102,44 @@ inline void q4q_hc_down_split_body(
     xs.stride = p.res_tok_stride;
     xs.tok0 = tok0;
     xs.n_tok = p.n_tok;
-    xs.k0 = s * p.d;
-    xs.s = s;
-    simdgroup_float8x8 C[4];
-    q4q_gemm_loop_g<QT, 1u, TM, TN, 2u, 2u>(wb, row0, p.n_out, p.row_bytes, xs, p.d, tile, tile + TM * Q4Q_GT, grid, tid, sgid, C);
-    q4q_gemm_stage_g<TM, TN, 2u, 2u>(C, 0u, tile, sgid);
+    xs.d_shift = p.d_shift;
+    simdgroup_float8x8 C[(TM / (8u * SGR)) * (TN / (8u * SGT))];
+    q4q_gemm_loop_g<QT, 1u, TM, TN, SGR, SGT>(wb, row0, p.n_out, p.row_bytes, xs, p.n_streams * p.d, tile, tile + TM * Q4Q_GT, grid, tid, sgid, C);
+    q4q_gemm_stage_g<TM, TN, SGR, SGT>(C, 0u, tile, sgid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid; idx < TM * TN; idx += 128u) {
         uint tt = idx / TM, r = idx % TM;
         uint row = row0 + r, t = tok0 + tt;
         if (row >= p.n_out || t >= p.n_tok) continue;
-        part[(s * p.n_tok + t) * p.hc_li_stride + row] = tile[r * TN + tt];
+        hc_li[t * p.hc_li_stride + row] = p.scale * tile[r * TN + tt];
     }
 }
 
-// Grid (ceil(n_out / 32), ceil(T / 32), 4), 128 threads.
-kernel void q4q_hc_down_split(
+// Grid (ceil(n_out / TM), ceil(T / 32)), 128 threads. FC_N_TOK = TM (8 or 16).
+kernel void q4q_hc_down_narrow(
     device const uchar* w [[buffer(0)]],
     device const float* res [[buffer(1)]],
     device const float* nw [[buffer(2)]],
     device const float* inv [[buffer(3)]],
-    device float* part [[buffer(4)]],
+    device float* hc_li [[buffer(4)]],
     constant Q4qHcParams& p [[buffer(5)]],
     threadgroup uint* grid [[threadgroup(0)]],
     threadgroup float* tile [[threadgroup(1)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
+    uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sgid [[simdgroup_index_in_threadgroup]])
 {
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
-#define Q4Q_HCDS_CALL(Q) q4q_hc_down_split_body<Q>(w, res, nw, inv, part, p, tgp, tid, sgid, grid, tile);
-    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDS_CALL)
-#undef Q4Q_HCDS_CALL
-}
-
-// hc_li[t][r] = scale * (((p0 + p1) + p2) + p3). Grid (T), 128 threads.
-kernel void q4q_hc_down_reduce(
-    device const float* part [[buffer(0)]],
-    device float* hc_li [[buffer(1)]],
-    constant Q4qHcParams& p [[buffer(2)]],
-    uint t [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    uint plane = p.n_tok * p.hc_li_stride;
-    for (uint r = tid; r < p.n_out; r += 128u) {
-        uint i = t * p.hc_li_stride + r;
-        float v = part[i] + part[plane + i];
-        v = v + part[2u * plane + i];
-        v = v + part[3u * plane + i];
-        hc_li[i] = p.scale * v;
+    if (FC_N_TOK == 8u) {
+#define Q4Q_HCDN8(Q) q4q_hc_down_narrow_body<Q, 8u, 1u, 4u>(w, res, nw, inv, hc_li, p, tgp, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDN8)
+#undef Q4Q_HCDN8
+    } else {
+#define Q4Q_HCDN16(Q) q4q_hc_down_narrow_body<Q, 16u, 2u, 2u>(w, res, nw, inv, hc_li, p, tgp, tid, sgid, grid, tile);
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDN16)
+#undef Q4Q_HCDN16
     }
 }
-
 
 // Tile rows are (stream s, column j0 + jj) for s < 4, jj < 8, so the collapse over the 4 streams
 // happens inside the threadgroup.

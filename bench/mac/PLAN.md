@@ -374,3 +374,21 @@ Engine A/B (A = `LOOPY_QWEN4_MOE_T64=0`, B = on, tok/s):
 | `t64b_ab` (repeat) | pp2048 | 535.7 | 551.4 | 1.029 |
 
 In the repeat every B run beats both neighbouring A runs. Accepted.
+
+### 2026-12-07 08:06 UTC: narrow row tiles for the prefill hc_down
+
+The replacement for the rejected stream split. `q4q_hc_down_narrow` runs the same one-accumulator K loop over all 8192 columns as `q4q_hc_down_prefill`, with 8- or 16-row tiles instead of 32, so it has 33 or 17 row tiles instead of 9 and gives the same bits (`hc_prefill_matches_decode` checks both widths bitwise). It gains much less than the split, because the serial 8192-long K loop per threadgroup, not the grid size, is what limits short windows. Kernel time per call: T = 40 332 to 280 us (8 rows), T = 128 399 to 375 us (16 rows), T = 512 895 to 1002 us (16 rows, slower), T = 1024 1582 to 1862 us.
+
+The first engine A/B used it up to 1024 rows (8 rows up to 128): pp40 1.049, pp128 0.998, pp512 0.992. A second (`narrow16_ab`) put 16 rows ahead of 8 at pp128 (1.016) and behind at pp40 (0.991). The engine now uses 8 rows up to 64, 16 rows up to 192 (`LOOPY_QWEN4_HC_NARROW`, `LOOPY_QWEN4_HC_NARROW_TM`), and the 32-row kernel above that.
+
+Engine A/B with those limits (`narrow2_ab`, A = `LOOPY_QWEN4_HC_NARROW=0`, tok/s):
+
+| Case | A median (6) | B median (5) | B/A |
+| --- | ---: | ---: | ---: |
+| pp40 | 282.8 | 296.6 | 1.049 |
+| pp128 | 480.9 | 486.6 | 1.012 |
+| pp512 | 558.3 | 558.7 | 1.001 (not used at 512) |
+
+Every B run beats its neighbouring A runs on pp40 and pp128. Same bits, so no parity change. Accepted.
+
+Gates on the final tree (`final_gates`, every accepted change in, defaults): both kernel suites pass; off, mtp1 and auto agree on every prompt; batch 8 and 16 slots match single-stream (8/8, 16/16). The tokens are those of the MoE v2 run: all 128 on code_refactor and long_context, 92 on short_qa (margin 0.097 near-tie), 107 on story_gen, so the teacher-forced totals are the MoE v2 ones (127 + 128 on the two prompts that moved, against 128 + 127 at the start). Batch prefill time: batch 8 18.9 s at the start of the day, 16.4 s after MoE v2, 15.1 s now; batch 16 35.5, 39.2 and 32.1 s.

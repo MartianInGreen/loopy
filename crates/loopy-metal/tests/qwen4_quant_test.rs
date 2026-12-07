@@ -518,31 +518,12 @@ fn hc_prefill_matches_decode() {
     for (i, (x, y)) in cd.iter().zip(&cp).enumerate() {
         assert!(((x - y) as f64).abs() <= 1e-4 * scale, "hc chain prefill {i}: {y} vs {x}");
     }
-    // Stream-split hc_down against the decode form, and the f64 reference per output.
-    let li_s = c.zeros(n_tok * 260 * 4);
-    let part = c.zeros(Qwen4QuantKernels::hc_down_split_bytes(&shape, n_tok as u32));
-    c.run(|cmd| c.k.hc_down_split(cmd, &resv, &nwv, &inv, &wd, &part, &li_s, n_out as u32, &shape, n_tok as u32).unwrap());
-    let s = read_f32(&li_s, n_tok * 260);
-    let wdq = dequant(ty, &wdn, n_out, hc_dim);
-    let inv_h = read_f32(&inv, n_tok * 4);
-    for t in [0usize, 17, 44] {
-        let xn: Vec<f32> = (0..hc_dim).map(|k| (res[t * hc_dim + k] * inv_h[t * 4 + k / d]) * nw[k]).collect();
-        for r in 0..n_out {
-            let (v, a64) = dot64(&wdq[r * hc_dim..(r + 1) * hc_dim], &xn);
-            let got = s[t * 260 + r] as f64;
-            assert!((got - 0.25 * v).abs() <= 0.25 * gemv_tol(a64), "hc_down_split t{t} r{r}: {got} vs {}", 0.25 * v);
-        }
+    // Narrow row tiles give the bits of hc_down_prefill.
+    for tm in [8u32, 16] {
+        let li_n = c.zeros(n_tok * 260 * 4);
+        c.run(|cmd| c.k.hc_down_narrow(cmd, &resv, &nwv, &inv, &wd, &li_n, n_out as u32, &shape, n_tok as u32, tm).unwrap());
+        assert_bits_eq(&read_f32(&li_n, n_tok * 260), &b, &format!("hc_down_narrow tm{tm}"));
     }
-    for t in 0..n_tok {
-        for r in 0..n_out {
-            let (x, y) = (a[t * 260 + r] as f64, s[t * 260 + r] as f64);
-            assert!((x - y).abs() <= 2e-5 * scale_li(&a), "hc_down_split t{t} r{r}: {y} vs {x}");
-        }
-    }
-}
-
-fn scale_li(a: &[f32]) -> f64 {
-    a.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,11 +1339,12 @@ fn bench_prefill() {
             c.k.hc_down_prefill(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok).unwrap()
         });
         line("hc_down Q5K 260x8192", ms, 80.0, 2.0 * (260 * 8192 * tn) as f64);
-        let part = c.zeros(Qwen4QuantKernels::hc_down_split_bytes(&shape, n_tok));
-        let ms = bench_time(&c, 3, &|cmd| {
-            c.k.hc_down_split(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &part, &out, 260, &shape, n_tok).unwrap()
-        });
-        line("hc_down_split Q5K 260x8192", ms, 0.0, 2.0 * (260 * 8192 * tn) as f64);
+        for tm in [8u32, 16] {
+            let ms = bench_time(&c, 3, &|cmd| {
+                c.k.hc_down_narrow(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok, tm).unwrap()
+            });
+            line(&format!("hc_down_narrow{tm} Q5K"), ms, 0.0, 2.0 * (260 * 8192 * tn) as f64);
+        }
         let ms = bench_time(&c, 3, &|cmd| {
             c.k.hc_up_collapse_prefill(cmd, &res, &nw, &inv, &hc_li, &Q4Weight { view: wup.clone(), ty: QuantType::Q5K }, &out, 2048, &shape, n_tok).unwrap()
         });

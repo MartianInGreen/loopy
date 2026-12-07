@@ -69,6 +69,20 @@ const DEFAULT_PLAIN_MS_PER_TOK: f64 = 18.9;
 const AUTO_MIN_MTP_STEPS: usize = 12;
 /// Prefill MoE experts with at most this many (token, slot) pairs run the GEMV class.
 const DEFAULT_MOE_GV_MAX: u32 = 4;
+/// Prefill windows up to this many rows run hc_down with narrow row tiles (more threadgroups).
+/// Past about 200 rows the 32-row kernel has enough threadgroups and is faster.
+const DEFAULT_HC_NARROW_MAX: usize = 192;
+
+/// Row tile of the narrow prefill hc_down for a window of `n` rows (`LOOPY_QWEN4_HC_NARROW_TM`
+/// overrides it).
+fn hc_narrow_tm(n: usize) -> u32 {
+    match env_usize("LOOPY_QWEN4_HC_NARROW_TM", 0) {
+        8 => 8,
+        16 => 16,
+        _ if n <= 64 => 8,
+        _ => 16,
+    }
+}
 
 pub(crate) fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
@@ -457,6 +471,9 @@ pub struct MetalQwen4Engine {
     /// turns them off; the bits do not change).
     moe_t64: bool,
     moe_v1: bool,
+    /// Prefill windows up to this many rows run hc_down with 8- or 16-row tiles
+    /// (`LOOPY_QWEN4_HC_NARROW`, 0 = off; same bits as the 32-row kernel).
+    hc_narrow_max: usize,
 }
 
 impl MetalQwen4Engine {
@@ -562,6 +579,7 @@ impl MetalQwen4Engine {
             ) as u32,
             moe_t64: std::env::var("LOOPY_QWEN4_MOE_T64").map_or(true, |v| v.trim() != "0"),
             moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
+            hc_narrow_max: env_usize("LOOPY_QWEN4_HC_NARROW", DEFAULT_HC_NARROW_MAX),
         })
     }
 
@@ -725,8 +743,14 @@ impl MetalQwen4Engine {
                 let inv = rows(&s.inv, t0, n, 4);
                 self.q.hc_rms(cmd, &res, &inv, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
-                self.q.hc_down_prefill(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt)?;
-                self.step(cmd, 1, stage)?;
+                if n <= self.hc_narrow_max {
+                    let tm = hc_narrow_tm(n);
+                    self.q.hc_down_narrow(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, tm)?;
+                    self.step(cmd, 1, stage)?;
+                } else {
+                    self.q.hc_down_prefill(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt)?;
+                    self.step(cmd, 1, stage)?;
+                }
                 self.q.hc_up_collapse_prefill(cmd, &res, &hc.norm, &inv, &hc_li, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
                 self.step(cmd, 1, stage)?;
             }

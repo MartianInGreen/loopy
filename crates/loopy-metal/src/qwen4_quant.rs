@@ -1162,51 +1162,39 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
-    /// Bytes of the `part` scratch of `hc_down_split` for `n_tok` tokens.
-    pub fn hc_down_split_bytes(shape: &Q4HcShape, n_tok: u32) -> usize {
-        (shape.n_streams * n_tok * shape.hc_li_stride) as usize * 4
-    }
-
-    /// Prefill `hc_down` split by stream (4x the threadgroups of `hc_down_prefill`): per-stream
-    /// partial GEMMs into `part`, then a reduce into `hc_li`. Two dispatches with a barrier
-    /// between them, which this function encodes.
-    pub fn hc_down_split(
+    /// Prefill `hc_down` with row tiles of `tm` = 8 or 16 (2 or 4x the threadgroups of
+    /// `hc_down_prefill`, whose bits it reproduces).
+    pub fn hc_down_narrow(
         &self,
         cmd: &CommandBatch<'_>,
         res_hc: &BufferView,
         norm_w: &BufferView,
         inv: &BufferView,
         w_down: &Q4Weight,
-        part: &BufferView,
         hc_li: &BufferView,
         n_out: u32,
         shape: &Q4HcShape,
         n_tok: u32,
+        tm: u32,
     ) -> Result<(), MetalError> {
-        check_ty("hc_down_split", w_down.ty)?;
-        check_w("hc_down_split", &w_down.view, w_down.ty)?;
-        if part.len < Self::hc_down_split_bytes(shape, n_tok) {
-            return Err(invalid("hc_down_split: part scratch too small".into()));
+        check_ty("hc_down_narrow", w_down.ty)?;
+        check_w("hc_down_narrow", &w_down.view, w_down.ty)?;
+        if tm != 8 && tm != 16 {
+            return Err(invalid(format!("hc_down_narrow: tm={tm}")));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
         p.n_out = n_out;
         p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
-        self.bind(cmd, "q4q_hc_down_split", w_down.ty, w_down.ty, 1)?;
+        self.bind(cmd, "q4q_hc_down_narrow", w_down.ty, w_down.ty, tm)?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, res_hc);
         cmd.set_view(2, norm_w);
         cmd.set_view(3, inv);
-        cmd.set_view(4, part);
+        cmd.set_view(4, hc_li);
         cmd.set_bytes(5, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
-        cmd.set_threadgroup_memory(1, 4 * 2 * 32 * 32);
-        cmd.dispatch_threadgroups([n_out.div_ceil(32), n_tok.div_ceil(32), shape.n_streams], TPG);
-        cmd.memory_barrier_buffers();
-        self.bind(cmd, "q4q_hc_down_reduce", QuantType::F32, QuantType::F32, 1)?;
-        cmd.set_view(0, part);
-        cmd.set_view(1, hc_li);
-        cmd.set_bytes(2, &p);
-        cmd.dispatch_threadgroups([n_tok, 1, 1], TPG);
+        cmd.set_threadgroup_memory(1, 4 * (tm as usize * 32 + 32 * 32));
+        cmd.dispatch_threadgroups([n_out.div_ceil(tm), n_tok.div_ceil(32), 1], TPG);
         Ok(())
     }
 
