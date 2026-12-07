@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/loopy-gguf",
+    "crates/loopy-core",
+    "crates/loopy-metal",
+    "crates/loopy-cuda",
+    "crates/loopy-engine",
+    "crates/loopy-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+loopy-gguf = { path = "crates/loopy-gguf" }
+loopy-core = { path = "crates/loopy-core" }
+loopy-metal = { path = "crates/loopy-metal" }
+loopy-cuda = { path = "crates/loopy-cuda" }
+loopy-engine = { path = "crates/loopy-engine" }
+memmap2 = "0.9"
+half = "2.7"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

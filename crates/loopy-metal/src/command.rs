@@ -1,0 +1,340 @@
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::time::Instant;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLSize,
+};
+
+use crate::buffer::{BufferView, MetalBuffer};
+use crate::device::{MetalDevice, ResidencySet};
+use crate::error::MetalError;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommandTiming {
+    pub gpu_ms: f64,
+    pub kernel_ms: f64,
+    pub wall_ms: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StageStats {
+    pub gpu_ms: f64,
+    pub wall_ms: f64,
+    pub calls: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfileReport {
+    pub stages: BTreeMap<String, StageStats>,
+}
+
+impl ProfileReport {
+    pub fn total_gpu_ms(&self) -> f64 {
+        self.stages.values().map(|s| s.gpu_ms).sum()
+    }
+}
+
+pub struct CommandBatch<'a> {
+    device: &'a MetalDevice,
+    residency_set: Option<&'a ResidencySet>,
+    cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    start_instant: Instant,
+    profile_stages: bool,
+    concurrent: bool,
+    profile: ProfileReport,
+}
+
+impl<'a> CommandBatch<'a> {
+    pub fn begin(
+        device: &'a MetalDevice,
+        residency_set: Option<&'a ResidencySet>,
+        label: Option<&str>,
+    ) -> Result<Self, MetalError> {
+        Self::begin_with_mode(device, residency_set, label, false, false)
+    }
+
+    pub fn begin_profiled(
+        device: &'a MetalDevice,
+        residency_set: Option<&'a ResidencySet>,
+        label: Option<&str>,
+    ) -> Result<Self, MetalError> {
+        Self::begin_with_mode(device, residency_set, label, true, false)
+    }
+
+    /// Begin a command batch backed by a concurrent compute command encoder (`MTLDispatchType::Concurrent`).
+    /// Dispatches execute concurrently unless separated by `memory_barrier_buffers()`.
+    pub fn begin_concurrent(
+        device: &'a MetalDevice,
+        residency_set: Option<&'a ResidencySet>,
+        label: Option<&str>,
+    ) -> Result<Self, MetalError> {
+        Self::begin_with_mode(device, residency_set, label, false, true)
+    }
+
+    #[inline]
+    pub fn is_concurrent(&self) -> bool {
+        self.concurrent
+    }
+
+    fn begin_with_mode(
+        device: &'a MetalDevice,
+        residency_set: Option<&'a ResidencySet>,
+        label: Option<&str>,
+        profile_stages: bool,
+        concurrent: bool,
+    ) -> Result<Self, MetalError> {
+        let (cb, enc) = Self::new_cb_and_encoder(device, residency_set, label, concurrent)?;
+        Ok(Self {
+            device,
+            residency_set,
+            cb: Some(cb),
+            enc: Some(enc),
+            start_instant: Instant::now(),
+            profile_stages,
+            concurrent,
+            profile: ProfileReport::default(),
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn new_cb_and_encoder(
+        device: &MetalDevice,
+        residency_set: Option<&ResidencySet>,
+        label: Option<&str>,
+        concurrent: bool,
+    ) -> Result<
+        (
+            Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+            Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        ),
+        MetalError,
+    > {
+        let cb = device
+            .queue()
+            .commandBufferWithUnretainedReferences()
+            .or_else(|| device.queue().commandBuffer())
+            .ok_or(MetalError::CommandBufferCreation)?;
+        if let Some(l) = label {
+            let s = NSString::from_str(l);
+            cb.setLabel(Some(&s));
+        }
+        if let Some(rs) = residency_set {
+            cb.useResidencySet(rs.raw());
+        }
+        let enc = if concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or(MetalError::ComputeEncoderCreation)?;
+        Ok((cb, enc))
+    }
+
+    #[inline]
+    fn encoder(&self) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
+        self.enc.as_ref().expect("encoder active")
+    }
+
+    #[inline]
+    pub fn set_pipeline(&self, pso: &ProtocolObject<dyn MTLComputePipelineState>) {
+        self.encoder().setComputePipelineState(pso);
+    }
+
+    #[inline]
+    pub fn set_buffer(&self, index: usize, buffer: &MetalBuffer, offset: usize) {
+        unsafe {
+            self.encoder()
+                .setBuffer_offset_atIndex(Some(buffer.raw()), offset, index);
+        }
+    }
+
+    #[inline]
+    pub fn set_view(&self, index: usize, view: &BufferView) {
+        unsafe {
+            self.encoder()
+                .setBuffer_offset_atIndex(Some(view.buffer.raw()), view.offset, index);
+        }
+    }
+
+    #[inline]
+    pub fn set_null_buffer(&self, index: usize) {
+        unsafe {
+            self.encoder().setBuffer_offset_atIndex(None, 0, index);
+        }
+    }
+
+    #[inline]
+    pub fn set_bytes<T: Copy>(&self, index: usize, value: &T) {
+        let len = std::mem::size_of::<T>();
+        let ptr = NonNull::from(value).cast::<c_void>();
+        unsafe {
+            self.encoder().setBytes_length_atIndex(ptr, len, index);
+        }
+    }
+
+    #[inline]
+    pub fn set_threadgroup_memory(&self, index: usize, length_bytes: usize) {
+        unsafe {
+            self.encoder()
+                .setThreadgroupMemoryLength_atIndex(length_bytes, index);
+        }
+    }
+
+    #[inline]
+    pub fn dispatch_threadgroups(&self, grid: [u32; 3], threads_per_tg: [u32; 3]) {
+        let g = MTLSize {
+            width: grid[0] as usize,
+            height: grid[1] as usize,
+            depth: grid[2] as usize,
+        };
+        let t = MTLSize {
+            width: threads_per_tg[0] as usize,
+            height: threads_per_tg[1] as usize,
+            depth: threads_per_tg[2] as usize,
+        };
+        self.encoder()
+            .dispatchThreadgroups_threadsPerThreadgroup(g, t);
+    }
+
+    #[inline]
+    pub fn dispatch_indirect(
+        &self,
+        indirect_buffer: &MetalBuffer,
+        offset: usize,
+        threads_per_tg: [u32; 3],
+    ) {
+        let t = MTLSize {
+            width: threads_per_tg[0] as usize,
+            height: threads_per_tg[1] as usize,
+            depth: threads_per_tg[2] as usize,
+        };
+        unsafe {
+            self.encoder()
+                .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    indirect_buffer.raw(),
+                    offset,
+                    t,
+                );
+        }
+    }
+
+    /// Record a buffer-scope memory barrier when backed by a concurrent encoder; no-op on serial encoders.
+    #[inline]
+    pub fn memory_barrier_buffers(&self) {
+        if self.concurrent {
+            self.encoder()
+                .memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+    }
+
+    /// Record a stage timing boundary when profiling is enabled; zero-cost no-op otherwise.
+    pub fn end_stage(&mut self, stage_name: &str) -> Result<(), MetalError> {
+        if !self.profile_stages {
+            return Ok(());
+        }
+        let wall_t0 = self.start_instant;
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        if let Some(cb) = self.cb.take() {
+            cb.commit();
+            cb.waitUntilCompleted();
+            Self::check_cb_status(&cb)?;
+            let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()).max(0.0) * 1000.0;
+            let wall_ms = wall_t0.elapsed().as_secs_f64() * 1000.0;
+            let entry = self.profile.stages.entry(stage_name.to_string()).or_default();
+            entry.gpu_ms += gpu_ms;
+            entry.wall_ms += wall_ms;
+            entry.calls += 1;
+        }
+        let (cb, enc) = Self::new_cb_and_encoder(
+            self.device,
+            self.residency_set,
+            Some(stage_name),
+            self.concurrent,
+        )?;
+        self.cb = Some(cb);
+        self.enc = Some(enc);
+        self.start_instant = Instant::now();
+        Ok(())
+    }
+
+    fn check_cb_status(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
+        let st = cb.status();
+        if st != MTLCommandBufferStatus::Completed {
+            let msg = cb
+                .error()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| "unknown Metal command buffer error".to_string());
+            return Err(MetalError::CommandExecution {
+                status: st.0,
+                message: msg,
+            });
+        }
+        Ok(())
+    }
+
+    /// Submit the command batch asynchronously without blocking the CPU.
+    /// Call `PendingCommandBatch::wait()` later to await GPU completion and read timings.
+    pub fn commit_async(mut self) -> Result<PendingCommandBatch, MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.take().expect("command buffer active");
+        cb.commit();
+        Ok(PendingCommandBatch {
+            cb,
+            start_instant: self.start_instant,
+            profile: std::mem::take(&mut self.profile),
+        })
+    }
+
+    pub fn commit_and_wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
+        self.commit_async()?.wait()
+    }
+}
+
+impl Drop for CommandBatch<'_> {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+    }
+}
+
+/// In-flight Metal command buffer submitted via `CommandBatch::commit_async`.
+pub struct PendingCommandBatch {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    start_instant: Instant,
+    profile: ProfileReport,
+}
+
+impl PendingCommandBatch {
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.cb.status() == MTLCommandBufferStatus::Completed
+    }
+
+    pub fn wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
+        self.cb.waitUntilCompleted();
+        CommandBatch::check_cb_status(&self.cb)?;
+        let gpu_ms = (self.cb.GPUEndTime() - self.cb.GPUStartTime()).max(0.0) * 1000.0;
+        let kernel_ms = (self.cb.kernelEndTime() - self.cb.kernelStartTime()).max(0.0) * 1000.0;
+        let wall_ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        Ok((
+            CommandTiming {
+                gpu_ms,
+                kernel_ms,
+                wall_ms,
+            },
+            self.profile,
+        ))
+    }
+}

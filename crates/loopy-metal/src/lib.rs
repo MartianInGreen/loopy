@@ -1,0 +1,26 @@
+#![cfg(target_os = "macos")]
+
+pub mod buffer;
+pub mod command;
+pub mod device;
+pub mod error;
+pub mod kernels;
+pub mod pipeline;
+
+pub use buffer::{align_down, align_up, BufferView, MetalBuffer, MmapWeightBacking};
+pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, ProfileReport, StageStats};
+pub use device::{MetalDevice, ResidencySet};
+pub use error::MetalError;
+pub use kernels::{
+    ArgmaxAppendParams, ArgmaxStage2Params, AssistantPreProjParams, AssistantQNormRopeParams,
+    AssistantShortlistParams, AttnParams, BatchedAttnParams, BatchedQkNormRopeParams,
+    CopySliceParams, EmbedIndirectParams,
+    EmbedParams, IndirectDispatchArgs, LmHeadParams, LoopyKernels, MlpGateUpParams,
+    MoeGroupedParams, MoePlan, MoePrefillPlan, MoePrefillRouterParams, MoePrefillTile,
+    MoeReduceParams, MoeRouterParams, PackedLinearParams, PackedMoeGroupedParams,
+    PackedMoeQ4_0View, PackedQ4_0View, PackedQ6KView, PackedQkvParams, PrefillGemmParams,
+    QkNormRopeParams, QkvProjParams, QuantGemvParams, RmsNormAddResScaleParams, RmsNormParams,
+    ScaleAddResParams, LM_ARGMAX_ROWS_PER_TG, LM_PACKED_ROWS_PER_TG, MOE_MAX_EXPERTS,
+    MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
+};
+pub use pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};

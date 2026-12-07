@@ -1,0 +1,340 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use clap::Args;
+use loopy_core::{detect_architecture, ModelArch, SamplingParams, DEFAULT_SHORTLIST_SIZE};
+#[cfg(not(target_os = "macos"))]
+use loopy_engine::{CudaQwen4Engine, Qwen4Weights};
+use loopy_engine::{
+    AssistantWeights, Device, EngineConfig, Gemma4Assistant, Gemma4Engine, GenerateConfig,
+    LoadOptions, ModelWeights, SpecMode, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
+    MAX_ASSISTANT_DRAFT_LEN,
+};
+use loopy_gguf::{
+    format_gemma4_chat, format_qwen4_chat_with_options, ChatFormatOptions, ChatMessage, GgufFile,
+    Tokenizer,
+};
+
+use crate::SpecArg;
+
+/// Shared v2 runtime options across `run`, `serve`, and `bench`.
+#[derive(Debug, Clone, Args)]
+pub struct RuntimeOpts {
+    /// Disable automatic .loopy-pack aligned weight caching and read raw GGUF directly.
+    #[arg(long)]
+    pub no_pack: bool,
+
+    /// MTP draft confidence cutoff for early variable-length stop (0.0 disables cutoff).
+    #[arg(long, default_value_t = DEFAULT_MTP_DRAFT_CONF)]
+    pub draft_conf: f32,
+
+    /// Dynamic shortlist vocabulary size for fast MTP drafting (0 disables shortlist).
+    #[arg(long, default_value_t = DEFAULT_SHORTLIST_SIZE)]
+    pub draft_shortlist: usize,
+}
+
+impl Default for RuntimeOpts {
+    fn default() -> Self {
+        Self {
+            no_pack: false,
+            draft_conf: DEFAULT_MTP_DRAFT_CONF,
+            draft_shortlist: DEFAULT_SHORTLIST_SIZE,
+        }
+    }
+}
+
+/// Loaded Metal weights and tokenizer before engine initialization.
+pub struct LoadedWeights {
+    pub weights: ModelWeights,
+    pub tokenizer: Tokenizer,
+    pub load_ms: f64,
+}
+
+/// Opens `ModelWeights` (using `.loopy-pack` unless `no_pack` is set) and its `Tokenizer`.
+pub fn open_weights(model_path: &Path, no_pack: bool) -> anyhow::Result<LoadedWeights> {
+    let t0 = Instant::now();
+    let device = Device::system_default()?;
+    let weights = ModelWeights::open_with_options(
+        device,
+        model_path,
+        LoadOptions {
+            no_pack,
+            custom_pack_path: None,
+        },
+    )?;
+    let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(LoadedWeights {
+        weights,
+        tokenizer,
+        load_ms,
+    })
+}
+
+/// Loaded Metal inference runtime shared across `run`, `serve`, and `bench`.
+pub struct LoadedRuntime {
+    pub engine: Gemma4Engine,
+    pub assistant: Option<Gemma4Assistant>,
+    pub tokenizer: Tokenizer,
+    pub model_load_ms: f64,
+    pub runtime_opts: RuntimeOpts,
+}
+
+impl LoadedRuntime {
+    pub fn load(
+        model_path: &Path,
+        assistant_path: Option<&Path>,
+        fp16_acc: bool,
+        profile: bool,
+        opts: &RuntimeOpts,
+    ) -> anyhow::Result<Self> {
+        let t0 = Instant::now();
+        let lw = open_weights(model_path, opts.no_pack)?;
+        let device = lw.weights.device().clone();
+        let engine_cfg = EngineConfig {
+            fp16_acc,
+            profile,
+            ..EngineConfig::default()
+        };
+        let engine = Gemma4Engine::from_weights(lw.weights, engine_cfg)?;
+        let assistant = match assistant_path {
+            Some(path) => {
+                let aw = AssistantWeights::open(device, path)?;
+                let cache = Arc::clone(engine.pipeline_cache());
+                let mut asst = Gemma4Assistant::from_weights(
+                    aw,
+                    engine.model_config(),
+                    cache,
+                    fp16_acc,
+                )?;
+                if opts.draft_shortlist > 0 {
+                    let _ = asst.ensure_shortlist(engine.weights().gguf(), opts.draft_shortlist);
+                }
+                Some(asst)
+            }
+            None => None,
+        };
+        let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self {
+            engine,
+            assistant,
+            tokenizer: lw.tokenizer,
+            model_load_ms,
+            runtime_opts: opts.clone(),
+        })
+    }
+    /// Builds a `GenerateConfig` populated with this runtime's tokenizer stop IDs and draft options.
+    pub fn generate_config(
+        &self,
+        max_tokens: usize,
+        sampling: SamplingParams,
+        spec_mode: SpecMode,
+        auto_mtp_draft_len: usize,
+        prefix_cache: bool,
+    ) -> GenerateConfig {
+        GenerateConfig {
+            max_tokens,
+            sampling,
+            spec_mode,
+            auto_mtp_draft_len,
+            draft_conf: self.runtime_opts.draft_conf,
+            draft_shortlist: self.runtime_opts.draft_shortlist,
+            chunk_size: self.engine.engine_config().default_chunk_size,
+            stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
+            eos_token_id: Some(self.tokenizer.eos_token_id()),
+            prefix_cache,
+        }
+    }
+}
+
+/// Detects model architecture family from GGUF `general.architecture`.
+pub fn detect_model_arch(model_path: &Path) -> anyhow::Result<ModelArch> {
+    let gguf = GgufFile::open(model_path)?;
+    Ok(detect_architecture(&gguf)?)
+}
+
+/// Formats chat messages according to the detected model architecture.
+pub fn format_chat_for_arch(
+    arch: ModelArch,
+    messages: &[ChatMessage],
+    opts: ChatFormatOptions,
+) -> String {
+    match arch {
+        ModelArch::Gemma4 => format_gemma4_chat(messages, opts),
+        ModelArch::Qwen4 => format_qwen4_chat_with_options(messages, opts),
+    }
+}
+
+/// Loaded CUDA runtime for Qwen4-35B-A3B (`qwen4exp`), including built-in MTP if present.
+#[cfg(not(target_os = "macos"))]
+pub struct LoadedQwen4Runtime {
+    pub engine: CudaQwen4Engine,
+    pub tokenizer: Tokenizer,
+    pub model_load_ms: f64,
+    pub runtime_opts: RuntimeOpts,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LoadedQwen4Runtime {
+    pub fn load(model_path: &Path, fp16_acc: bool, profile: bool, opts: &RuntimeOpts) -> anyhow::Result<Self> {
+        let t0 = Instant::now();
+        let device = Device::system_default()?;
+        let weights = Arc::new(Qwen4Weights::load_from_gguf(device, model_path)?);
+        let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        let engine_cfg = EngineConfig {
+            fp16_acc,
+            profile,
+            ..EngineConfig::default()
+        };
+        let engine = CudaQwen4Engine::new(weights, engine_cfg)?;
+        let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self {
+            engine,
+            tokenizer,
+            model_load_ms,
+            runtime_opts: opts.clone(),
+        })
+    }
+
+    pub fn generate_config(
+        &self,
+        max_tokens: usize,
+        sampling: SamplingParams,
+        spec_mode: SpecMode,
+        auto_mtp_draft_len: usize,
+        prefix_cache: bool,
+    ) -> GenerateConfig {
+        GenerateConfig {
+            max_tokens,
+            sampling,
+            spec_mode,
+            auto_mtp_draft_len,
+            draft_conf: self.runtime_opts.draft_conf,
+            draft_shortlist: self.runtime_opts.draft_shortlist,
+            chunk_size: self.engine.config().default_chunk_size,
+            stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
+            eos_token_id: Some(self.tokenizer.eos_token_id()),
+            prefix_cache,
+        }
+    }
+}
+
+/// Default built-in MTP draft length for Qwen4-35B-A3B. The `blk.40` head is trained one step
+/// ahead: its first draft is accepted ~90% of the time, a chained second one ~45%, so on an
+/// RTX 5090 one draft token per verify beats K=2..7 on every bench prompt.
+pub const DEFAULT_QWEN4_MTP_DRAFT_LEN: usize = 1;
+
+/// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length,
+/// using architecture-appropriate default MTP draft depth (`1` for Qwen4, `6` for Gemma 4).
+pub fn resolve_spec_mode_for_arch(
+    arch: ModelArch,
+    spec: SpecArg,
+    draft_len: Option<usize>,
+    has_assistant: bool,
+) -> anyhow::Result<(SpecMode, usize)> {
+    let default_mtp_k = match arch {
+        ModelArch::Qwen4 => DEFAULT_QWEN4_MTP_DRAFT_LEN,
+        ModelArch::Gemma4 => DEFAULT_MTP_K_MAX,
+    };
+    match spec {
+        SpecArg::Off => Ok((SpecMode::Off, 0)),
+        SpecArg::Suffix => Ok((SpecMode::Suffix, draft_len.unwrap_or(4))),
+        SpecArg::Mtp => {
+            if !has_assistant {
+                anyhow::bail!(
+                    "--spec mtp requires --assistant <mtp.gguf> or a model with built-in MTP layers"
+                );
+            }
+            let k = draft_len
+                .unwrap_or(default_mtp_k)
+                .clamp(1, MAX_ASSISTANT_DRAFT_LEN);
+            Ok((SpecMode::Mtp { draft_len: k }, k))
+        }
+        SpecArg::Auto => {
+            let k = draft_len
+                .unwrap_or(default_mtp_k)
+                .clamp(1, MAX_ASSISTANT_DRAFT_LEN);
+            Ok((SpecMode::Auto, k))
+        }
+    }
+}
+
+/// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length.
+pub fn resolve_spec_mode(
+    spec: SpecArg,
+    draft_len: Option<usize>,
+    has_assistant: bool,
+) -> anyhow::Result<(SpecMode, usize)> {
+    resolve_spec_mode_for_arch(ModelArch::Gemma4, spec, draft_len, has_assistant)
+}
+
+/// Guards against SWA ring wrap-around when rolling back a prefix cache longer than `sliding_window + swa_slack`.
+pub fn prepare_prefix_cache_safe(engine: &mut Gemma4Engine, prompt_tokens: &[u32]) {
+    let kv_len = engine.kv_len();
+    let swa_window = engine.model_config().sliding_window;
+    let swa_slack = engine.engine_config().swa_slack;
+    if swa_window == 0 || kv_len <= swa_window + swa_slack {
+        return;
+    }
+    let cached = engine.cached_tokens();
+    let max_match = cached.len().min(kv_len).min(prompt_tokens.len());
+    let mut lcp = 0usize;
+    while lcp < max_match && cached[lcp] == prompt_tokens[lcp] {
+        lcp += 1;
+    }
+    if lcp == prompt_tokens.len() && lcp > 0 {
+        lcp -= 1;
+    }
+    if kv_len.saturating_sub(lcp) > swa_slack {
+        engine.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_spec_mode_validates_assistant() {
+        assert_eq!(
+            resolve_spec_mode(SpecArg::Off, None, false).unwrap(),
+            (SpecMode::Off, 0)
+        );
+        assert_eq!(
+            resolve_spec_mode(SpecArg::Suffix, Some(5), false).unwrap(),
+            (SpecMode::Suffix, 5)
+        );
+        assert!(resolve_spec_mode(SpecArg::Mtp, None, false).is_err());
+        assert_eq!(
+            resolve_spec_mode(SpecArg::Mtp, Some(4), true).unwrap(),
+            (SpecMode::Mtp { draft_len: 4 }, 4)
+        );
+        assert_eq!(
+            resolve_spec_mode(SpecArg::Mtp, None, true).unwrap(),
+            (
+                SpecMode::Mtp {
+                    draft_len: DEFAULT_MTP_K_MAX
+                },
+                DEFAULT_MTP_K_MAX
+            )
+        );
+        assert_eq!(
+            resolve_spec_mode(SpecArg::Auto, None, true).unwrap(),
+            (SpecMode::Auto, DEFAULT_MTP_K_MAX)
+        );
+        assert_eq!(
+            resolve_spec_mode_for_arch(ModelArch::Qwen4, SpecArg::Mtp, None, true).unwrap(),
+            (
+                SpecMode::Mtp {
+                    draft_len: DEFAULT_QWEN4_MTP_DRAFT_LEN
+                },
+                DEFAULT_QWEN4_MTP_DRAFT_LEN
+            )
+        );
+        assert_eq!(
+            resolve_spec_mode_for_arch(ModelArch::Qwen4, SpecArg::Auto, None, true).unwrap(),
+            (SpecMode::Auto, DEFAULT_QWEN4_MTP_DRAFT_LEN)
+        );
+    }
+}

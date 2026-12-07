@@ -1,0 +1,1462 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use half::f16;
+use memmap2::{Mmap, MmapMut};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GgufError, Result};
+use crate::gguf::GgufFile;
+use crate::quant::{dequantize_row_q4_0, dequantize_row_q6_k, GgmlType};
+
+pub const LOOPY_PACK_MAGIC: [u8; 4] = *b"LPK1";
+pub const LOOPY_PACK_VERSION: u32 = 1;
+pub const LOOPY_PACK_PAGE_ALIGN: usize = 16_384;
+pub const LOOPY_PACK_TENSOR_ALIGN: usize = 64;
+const HEADER_FIXED_BYTES: usize = 64;
+
+#[inline]
+const fn align_up(val: usize, align: usize) -> usize {
+    let rem = val % align;
+    if rem == 0 {
+        val
+    } else {
+        val + (align - rem)
+    }
+}
+
+/// Packing layout for a tensor (or fused MoE layer) inside `.loopy-pack` v1.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackedLayout {
+    /// 4-row tiled Q4_0 (`[n_rows/4, n_cols/32]`):
+    /// - `qs`: `row_tiles * n_blocks * 64` bytes (4 * `uint4` per tile, 16-byte aligned).
+    /// - `scales`: `row_tiles * n_blocks * 8` bytes (`half4` per tile).
+    LoopyQ4_0 {
+        n_rows: usize,
+        n_cols: usize,
+        row_tiles: usize,
+        n_blocks: usize,
+        qs_offset: usize,
+        qs_bytes: usize,
+        scales_offset: usize,
+        scales_bytes: usize,
+    },
+    /// Fused per-(layer, expert) MoE Q4_0 slab (`blk.{layer_idx}.moe_packed`):
+    /// Each expert `e` occupies `[base_offset + e * expert_slab_stride .. + expert_slab_stride]`.
+    /// Within each expert slab, all offsets are relative to the expert slab start and 16-byte aligned:
+    /// `gate_qs`, `up_qs`, `down_qs`, `gate_scales`, `up_scales`, `down_scales`.
+    LoopyMoeQ4_0 {
+        layer_idx: usize,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        base_offset: usize,
+        expert_slab_stride: usize,
+        gate_qs_off: usize,
+        up_qs_off: usize,
+        down_qs_off: usize,
+        gate_scales_off: usize,
+        up_scales_off: usize,
+        down_scales_off: usize,
+        gate_row_tiles: usize,
+        gate_n_blocks: usize,
+        down_row_tiles: usize,
+        down_n_blocks: usize,
+    },
+    /// 4-row tiled split Q6_K (`[n_rows/4, n_cols/256]`):
+    /// - `ql`: `[row_tiles, n_blocks, 4, 128]` bytes (128B aligned per row, 16B `uint4` bursts).
+    /// - `qh`: `[row_tiles, n_blocks, 4, 64]` bytes (64B aligned per row).
+    /// - `scales`: `[row_tiles, n_blocks, 4, 16]` bytes (16B aligned per row).
+    /// - `d`: `[row_tiles, n_blocks]` `half4` (`8` bytes per 4-row block).
+    LoopyQ6_K {
+        n_rows: usize,
+        n_cols: usize,
+        row_tiles: usize,
+        n_blocks: usize,
+        ql_offset: usize,
+        ql_bytes: usize,
+        qh_offset: usize,
+        qh_bytes: usize,
+        scales_offset: usize,
+        scales_bytes: usize,
+        d_offset: usize,
+        d_bytes: usize,
+    },
+    /// Router `ffn_gate_inp.weight` packed from `F32` to row-major `F16` (`[n_rows, n_cols]`).
+    RouterF16 {
+        n_rows: usize,
+        n_cols: usize,
+        offset: usize,
+        byte_size: usize,
+    },
+    /// Verbatim 64-byte-aligned tensor bytes for norms, scales, `rope_freqs`, or non-repacked quants.
+    Raw {
+        ggml_type: GgmlType,
+        dims: [u64; 4],
+        ndims: u32,
+        offset: usize,
+        byte_size: usize,
+    },
+}
+
+impl PackedLayout {
+    pub fn total_bytes(&self) -> usize {
+        match *self {
+            Self::LoopyQ4_0 {
+                qs_offset,
+                scales_offset,
+                scales_bytes,
+                ..
+            } => (scales_offset - qs_offset) + scales_bytes,
+            Self::LoopyMoeQ4_0 {
+                n_experts,
+                expert_slab_stride,
+                ..
+            } => n_experts * expert_slab_stride,
+            Self::LoopyQ6_K {
+                ql_offset,
+                d_offset,
+                d_bytes,
+                ..
+            } => (d_offset - ql_offset) + d_bytes,
+            Self::RouterF16 { byte_size, .. } | Self::Raw { byte_size, .. } => byte_size,
+        }
+    }
+
+    pub fn base_offset(&self) -> usize {
+        match *self {
+            Self::LoopyQ4_0 { qs_offset, .. } => qs_offset,
+            Self::LoopyMoeQ4_0 { base_offset, .. } => base_offset,
+            Self::LoopyQ6_K { ql_offset, .. } => ql_offset,
+            Self::RouterF16 { offset, .. } | Self::Raw { offset, .. } => offset,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackedEntry {
+    pub name: String,
+    pub layout: PackedLayout,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PackManifest {
+    version: u32,
+    source_file_len: usize,
+    source_fingerprint: String,
+    entries: Vec<PackedEntry>,
+}
+
+enum PackBacking {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl PackBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m.as_ref(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Zero-copy 16 KiB page-aligned `.loopy-pack` v1 repacked tensor store.
+pub struct LoopyPack {
+    backing: PackBacking,
+    data_offset: usize,
+    data_len: usize,
+    source_fingerprint: [u8; 16],
+    entries: Vec<PackedEntry>,
+    entry_index: HashMap<String, usize>,
+}
+
+impl LoopyPack {
+    /// Computes a deterministic 128-bit fingerprint from GGUF headers + tensor table + data head
+    /// in < 1 ms without reading the full multi-GB body.
+    pub fn fingerprint_gguf(gguf: &GgufFile) -> [u8; 16] {
+        let mut h0: u64 = 0xCBF2_9CE4_8422_2325;
+        let mut h1: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        let mix_bytes = |h0: &mut u64, h1: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h0 ^= b as u64;
+                *h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
+                *h1 = h1.rotate_left(7) ^ (b as u64);
+                *h1 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            }
+        };
+        let mix_u64 = |h0: &mut u64, h1: &mut u64, v: u64| {
+            mix_bytes(h0, h1, &v.to_le_bytes());
+        };
+
+        mix_bytes(&mut h0, &mut h1, b"LPK1_FINGERPRINT_V1");
+        mix_u64(&mut h0, &mut h1, gguf.file_len() as u64);
+        mix_u64(&mut h0, &mut h1, gguf.version() as u64);
+        mix_u64(&mut h0, &mut h1, gguf.alignment() as u64);
+        mix_u64(&mut h0, &mut h1, gguf.data_offset() as u64);
+        mix_u64(&mut h0, &mut h1, gguf.tensors().len() as u64);
+
+        for key in ["general.architecture", "general.name", "general.size_label"] {
+            if let Some(s) = gguf.get_str(key) {
+                mix_bytes(&mut h0, &mut h1, key.as_bytes());
+                mix_bytes(&mut h0, &mut h1, s.as_bytes());
+            }
+        }
+
+        for t in gguf.tensors() {
+            mix_bytes(&mut h0, &mut h1, t.name.as_bytes());
+            mix_u64(&mut h0, &mut h1, t.ndims as u64);
+            for d in t.dims {
+                mix_u64(&mut h0, &mut h1, d);
+            }
+            mix_u64(&mut h0, &mut h1, t.ggml_type as u32 as u64);
+            mix_u64(&mut h0, &mut h1, t.byte_offset);
+            mix_u64(&mut h0, &mut h1, t.byte_size as u64);
+        }
+
+        let head = gguf.gguf_data_slice();
+        let sample_len = head.len().min(4096);
+        mix_bytes(&mut h0, &mut h1, &head[..sample_len]);
+
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out
+    }
+
+    pub fn fingerprint_hex(fp: &[u8; 16]) -> String {
+        let mut s = String::with_capacity(32);
+        for &b in fp {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    pub fn default_cache_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("LOOPY_PACK_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache").join("loopy").join("packs");
+        }
+        std::env::temp_dir().join("loopy-packs")
+    }
+
+    pub fn default_cache_path(gguf: &GgufFile) -> PathBuf {
+        let fp = Self::fingerprint_gguf(gguf);
+        let hex = Self::fingerprint_hex(&fp);
+        Self::default_cache_dir().join(format!("{hex}.lpack"))
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let file = File::open(path)?;
+        // Safety: `.lpack` files are immutable once atomically renamed into place.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::parse(PackBacking::Mmap(mmap))
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::parse(PackBacking::Owned(bytes))
+    }
+
+    /// Opens an existing `.lpack` matching `gguf`'s fingerprint, or builds it atomically
+    /// in parallel using `std::thread::scope` if absent or stale.
+    /// Returns `(pack, path, was_built)`.
+    pub fn open_or_build(
+        gguf: &GgufFile,
+        custom_path: Option<&Path>,
+    ) -> Result<(Self, PathBuf, bool)> {
+        let path = custom_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Self::default_cache_path(gguf));
+        let expected_fp = Self::fingerprint_gguf(gguf);
+
+        if path.exists() {
+            if let Ok(pack) = Self::open(&path) {
+                if pack.source_fingerprint == expected_fp {
+                    return Ok((pack, path, false));
+                }
+            }
+        }
+
+        Self::build_to_path(gguf, &path)?;
+        let pack = Self::open(&path)?;
+        Ok((pack, path, true))
+    }
+
+    pub fn build_to_bytes(gguf: &GgufFile) -> Result<Vec<u8>> {
+        let plan = build_plan(gguf)?;
+        let total = plan.data_offset + plan.data_len;
+        let mut buf = vec![0u8; total];
+        write_header_and_manifest(&mut buf[..plan.data_offset], &plan)?;
+        execute_pack_jobs(gguf, &plan, &mut buf[plan.data_offset..]);
+        Ok(buf)
+    }
+
+    pub fn build_to_path(gguf: &GgufFile, out_path: impl AsRef<Path>) -> Result<()> {
+        let out_path = out_path.as_ref();
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let plan = build_plan(gguf)?;
+        let total = plan.data_offset + plan.data_len;
+        let tmp_path = out_path.with_extension(format!("lpack.tmp.{}", std::process::id()));
+
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.set_len(total as u64)?;
+            // Safety: `tmp_path` is exclusively created and sized for this process.
+            let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+            write_header_and_manifest(&mut mmap[..plan.data_offset], &plan)?;
+            execute_pack_jobs(gguf, &plan, &mut mmap[plan.data_offset..]);
+            mmap.flush()?;
+        }
+
+        fs::rename(&tmp_path, out_path)?;
+        Ok(())
+    }
+
+    fn parse(backing: PackBacking) -> Result<Self> {
+        let data = backing.as_slice();
+        if data.len() < HEADER_FIXED_BYTES {
+            return Err(GgufError::UnexpectedEof {
+                offset: 0,
+                need: HEADER_FIXED_BYTES,
+            });
+        }
+        if data[0..4] != LOOPY_PACK_MAGIC {
+            let mut magic = [0u8; 4];
+            magic.copy_from_slice(&data[0..4]);
+            return Err(GgufError::InvalidMagic(magic));
+        }
+        let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        if version != LOOPY_PACK_VERSION {
+            return Err(GgufError::UnsupportedVersion(version));
+        }
+        let page_align = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        if page_align == 0 || !page_align.is_power_of_two() {
+            return Err(GgufError::InvalidAlignment(page_align));
+        }
+        let mut source_fingerprint = [0u8; 16];
+        source_fingerprint.copy_from_slice(&data[16..32]);
+
+        let meta_len = u64::from_le_bytes(data[32..40].try_into().unwrap()) as usize;
+        let data_offset = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
+        let data_len = u64::from_le_bytes(data[48..56].try_into().unwrap()) as usize;
+
+        if HEADER_FIXED_BYTES + meta_len > data_offset || data_offset + data_len > data.len() {
+            return Err(GgufError::UnexpectedEof {
+                offset: HEADER_FIXED_BYTES,
+                need: meta_len,
+            });
+        }
+
+        let manifest_json =
+            std::str::from_utf8(&data[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + meta_len])?;
+        let manifest: PackManifest = serde_json::from_str(manifest_json)
+            .map_err(|e| GgufError::BufferSizeMismatch(format!("invalid lpack manifest: {e}")))?;
+
+        let mut entry_index = HashMap::with_capacity(manifest.entries.len());
+        for (idx, e) in manifest.entries.iter().enumerate() {
+            entry_index.insert(e.name.clone(), idx);
+        }
+
+        Ok(Self {
+            backing,
+            data_offset,
+            data_len,
+            source_fingerprint,
+            entries: manifest.entries,
+            entry_index,
+        })
+    }
+
+    pub fn data_offset(&self) -> usize {
+        self.data_offset
+    }
+
+    pub fn data_len(&self) -> usize {
+        self.data_len
+    }
+
+    pub fn file_len(&self) -> usize {
+        self.backing.as_slice().len()
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+
+    pub fn data_slice(&self) -> &[u8] {
+        &self.backing.as_slice()[self.data_offset..self.data_offset + self.data_len]
+    }
+
+    pub fn data_ptr(&self) -> *const u8 {
+        self.data_slice().as_ptr()
+    }
+
+    pub fn source_fingerprint(&self) -> [u8; 16] {
+        self.source_fingerprint
+    }
+
+    pub fn entries(&self) -> &[PackedEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&PackedEntry> {
+        self.entry_index.get(name).map(|&idx| &self.entries[idx])
+    }
+
+    pub fn moe_entry(&self, layer_idx: usize) -> Option<&PackedEntry> {
+        self.entry(&format!("blk.{layer_idx}.moe_packed"))
+    }
+
+    pub fn entry_bytes(&self, offset: usize, len: usize) -> &[u8] {
+        &self.data_slice()[offset..offset + len]
+    }
+
+    /// Reconstructs FP32 row-major `[n_rows, n_cols]` tensor values directly from packed layout
+    /// for bit-exact verification against raw GGUF dequantization.
+    pub fn dequantize_entry_to_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let entry = self
+            .entry(name)
+            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        let data = self.data_slice();
+        match entry.layout {
+            PackedLayout::LoopyQ4_0 {
+                n_rows,
+                n_cols,
+                row_tiles,
+                n_blocks,
+                qs_offset,
+                qs_bytes,
+                scales_offset,
+                scales_bytes,
+            } => {
+                let qs = &data[qs_offset..qs_offset + qs_bytes];
+                let scales = &data[scales_offset..scales_offset + scales_bytes];
+                Ok(dequantize_loopy_q4_0(
+                    n_rows, n_cols, row_tiles, n_blocks, qs, scales,
+                ))
+            }
+            PackedLayout::LoopyQ6_K {
+                n_rows,
+                n_cols,
+                row_tiles,
+                n_blocks,
+                ql_offset,
+                ql_bytes,
+                qh_offset,
+                qh_bytes,
+                scales_offset,
+                scales_bytes,
+                d_offset,
+                d_bytes,
+            } => Ok(dequantize_loopy_q6_k(
+                n_rows,
+                n_cols,
+                row_tiles,
+                n_blocks,
+                &data[ql_offset..ql_offset + ql_bytes],
+                &data[qh_offset..qh_offset + qh_bytes],
+                &data[scales_offset..scales_offset + scales_bytes],
+                &data[d_offset..d_offset + d_bytes],
+            )),
+            PackedLayout::RouterF16 {
+                n_rows,
+                n_cols,
+                offset,
+                byte_size,
+            } => {
+                let mut out = vec![0.0f32; n_rows * n_cols];
+                crate::quant::dequantize_row_f16(&data[offset..offset + byte_size], &mut out)?;
+                Ok(out)
+            }
+            PackedLayout::Raw {
+                ggml_type,
+                dims,
+                offset,
+                byte_size,
+                ..
+            } => {
+                let n_elems = (dims[0] * dims[1] * dims[2] * dims[3]) as usize;
+                crate::quant::dequantize_tensor_to_f32(
+                    ggml_type,
+                    &data[offset..offset + byte_size],
+                    n_elems,
+                )
+            }
+            PackedLayout::LoopyMoeQ4_0 { .. } => Err(GgufError::BufferSizeMismatch(
+                "use dequantize_moe_expert for LoopyMoeQ4_0 entries".into(),
+            )),
+        }
+    }
+
+    /// Reconstructs `(gate, up, down)` FP32 weights for one expert from a `LoopyMoeQ4_0` slab.
+    pub fn dequantize_moe_expert(
+        &self,
+        layer_idx: usize,
+        expert: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let name = format!("blk.{layer_idx}.moe_packed");
+        let entry = self
+            .entry(&name)
+            .ok_or_else(|| GgufError::MissingTensor(name.clone()))?;
+        let PackedLayout::LoopyMoeQ4_0 {
+            n_experts,
+            hidden_size,
+            moe_ff,
+            base_offset,
+            expert_slab_stride,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+            ..
+        } = entry.layout
+        else {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "{name} is not LoopyMoeQ4_0"
+            )));
+        };
+
+        if expert >= n_experts {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "expert {expert} >= n_experts {n_experts}"
+            )));
+        }
+
+        let slab = &self.data_slice()
+            [base_offset + expert * expert_slab_stride..base_offset + (expert + 1) * expert_slab_stride];
+        let g_qs_bytes = gate_row_tiles * gate_n_blocks * 64;
+        let g_sc_bytes = gate_row_tiles * gate_n_blocks * 8;
+        let d_qs_bytes = down_row_tiles * down_n_blocks * 64;
+        let d_sc_bytes = down_row_tiles * down_n_blocks * 8;
+
+        let gate = dequantize_loopy_q4_0(
+            moe_ff,
+            hidden_size,
+            gate_row_tiles,
+            gate_n_blocks,
+            &slab[gate_qs_off..gate_qs_off + g_qs_bytes],
+            &slab[gate_scales_off..gate_scales_off + g_sc_bytes],
+        );
+        let up = dequantize_loopy_q4_0(
+            moe_ff,
+            hidden_size,
+            gate_row_tiles,
+            gate_n_blocks,
+            &slab[up_qs_off..up_qs_off + g_qs_bytes],
+            &slab[up_scales_off..up_scales_off + g_sc_bytes],
+        );
+        let down = dequantize_loopy_q4_0(
+            hidden_size,
+            moe_ff,
+            down_row_tiles,
+            down_n_blocks,
+            &slab[down_qs_off..down_qs_off + d_qs_bytes],
+            &slab[down_scales_off..down_scales_off + d_sc_bytes],
+        );
+        Ok((gate, up, down))
+    }
+}
+
+fn dequantize_loopy_q4_0(
+    n_rows: usize,
+    n_cols: usize,
+    row_tiles: usize,
+    n_blocks: usize,
+    qs: &[u8],
+    scales: &[u8],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_rows * n_cols];
+    let mut raw_blk = [0u8; 18];
+    let mut tmp = [0.0f32; 32];
+    for tile_r in 0..row_tiles {
+        for blk in 0..n_blocks {
+            let sc_off = (tile_r * n_blocks + blk) * 8;
+            let qs_base = (tile_r * n_blocks + blk) * 64;
+            for sub in 0..4 {
+                let row = tile_r * 4 + sub;
+                if row >= n_rows {
+                    continue;
+                }
+                raw_blk[0] = scales[sc_off + sub * 2];
+                raw_blk[1] = scales[sc_off + sub * 2 + 1];
+                raw_blk[2..18].copy_from_slice(&qs[qs_base + sub * 16..qs_base + (sub + 1) * 16]);
+                dequantize_row_q4_0(&raw_blk, &mut tmp).expect("valid 32-elem Q4_0 block");
+                let dst_off = row * n_cols + blk * 32;
+                out[dst_off..dst_off + 32].copy_from_slice(&tmp);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_loopy_q6_k(
+    n_rows: usize,
+    n_cols: usize,
+    row_tiles: usize,
+    n_blocks: usize,
+    ql: &[u8],
+    qh: &[u8],
+    scales: &[u8],
+    d_tiles: &[u8],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_rows * n_cols];
+    let mut raw_blk = [0u8; 210];
+    let mut tmp = [0.0f32; 256];
+    for tile_r in 0..row_tiles {
+        for blk in 0..n_blocks {
+            let tb = tile_r * n_blocks + blk;
+            let d_off = tb * 8;
+            for sub in 0..4 {
+                let row = tile_r * 4 + sub;
+                if row >= n_rows {
+                    continue;
+                }
+                let r_idx = tb * 4 + sub;
+                raw_blk[0..128].copy_from_slice(&ql[r_idx * 128..(r_idx + 1) * 128]);
+                raw_blk[128..192].copy_from_slice(&qh[r_idx * 64..(r_idx + 1) * 64]);
+                raw_blk[192..208].copy_from_slice(&scales[r_idx * 16..(r_idx + 1) * 16]);
+                raw_blk[208] = d_tiles[d_off + sub * 2];
+                raw_blk[209] = d_tiles[d_off + sub * 2 + 1];
+                dequantize_row_q6_k(&raw_blk, &mut tmp).expect("valid 256-elem Q6_K block");
+                let dst_off = row * n_cols + blk * 256;
+                out[dst_off..dst_off + 256].copy_from_slice(&tmp);
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Planning & Parallel Repacking
+// ============================================================================
+
+struct PackPlan {
+    source_file_len: usize,
+    source_fingerprint: [u8; 16],
+    n_entries: usize,
+    manifest_bytes: Vec<u8>,
+    data_offset: usize,
+    data_len: usize,
+    jobs: Vec<PlannedJob>,
+}
+
+struct PlannedJob {
+    range_start: usize,
+    range_end: usize,
+    kind: JobKind,
+}
+
+enum JobKind {
+    CopyRaw {
+        src_offset: usize,
+        byte_size: usize,
+    },
+    RouterF16 {
+        src_offset: usize,
+        n_elems: usize,
+    },
+    Q4_0Range {
+        src_offset: usize,
+        n_rows: usize,
+        n_blocks: usize,
+        tile_start: usize,
+        tile_count: usize,
+        qs_rel: usize,
+        scales_rel: usize,
+    },
+    Q6kPlaneChunk {
+        src_offset: usize,
+        n_rows: usize,
+        n_blocks: usize,
+        tile_start: usize,
+        tile_count: usize,
+        plane: Q6kPlane,
+    },
+    MoeExpert {
+        gate_up_fused_offset: Option<usize>,
+        gate_split_offset: Option<usize>,
+        up_split_offset: Option<usize>,
+        down_offset: usize,
+        expert: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        gate_qs_off: usize,
+        up_qs_off: usize,
+        down_qs_off: usize,
+        gate_scales_off: usize,
+        up_scales_off: usize,
+        down_scales_off: usize,
+        gate_row_tiles: usize,
+        gate_n_blocks: usize,
+        down_row_tiles: usize,
+        down_n_blocks: usize,
+    },
+}
+
+#[derive(Copy, Clone)]
+enum Q6kPlane {
+    Ql,
+    Qh,
+    Scales,
+    D,
+}
+
+struct MoeLayerSources {
+    gate_up_fused: Option<String>,
+    gate_split: Option<String>,
+    up_split: Option<String>,
+    down: Option<String>,
+}
+
+fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (idx_str, suffix) = rest.split_once('.')?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((idx, suffix))
+}
+
+fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
+    let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
+    for t in gguf.tensors() {
+        if let Some((layer_idx, suffix)) = parse_blk_layer_suffix(&t.name) {
+            let entry = moe_map.entry(layer_idx).or_insert_with(|| MoeLayerSources {
+                gate_up_fused: None,
+                gate_split: None,
+                up_split: None,
+                down: None,
+            });
+            match suffix {
+                "ffn_gate_up_exps.weight" => entry.gate_up_fused = Some(t.name.clone()),
+                "ffn_gate_exps.weight" => entry.gate_split = Some(t.name.clone()),
+                "ffn_up_exps.weight" => entry.up_split = Some(t.name.clone()),
+                "ffn_down_exps.weight" => entry.down = Some(t.name.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    let mut consumed_moe_tensors = HashSet::new();
+    let mut packable_moe_layers: HashMap<usize, MoeLayerSources> = HashMap::new();
+    for (layer_idx, src) in moe_map {
+        let Some(ref down_name) = src.down else {
+            continue;
+        };
+        let down_info = gguf.require_tensor(down_name)?;
+        if down_info.ggml_type != GgmlType::Q4_0 || down_info.ndims != 3 {
+            continue;
+        }
+        if let Some(ref gu_name) = src.gate_up_fused {
+            let gu_info = gguf.require_tensor(gu_name)?;
+            if gu_info.ggml_type == GgmlType::Q4_0 && gu_info.ndims == 3 {
+                consumed_moe_tensors.insert(gu_name.clone());
+                consumed_moe_tensors.insert(down_name.clone());
+                packable_moe_layers.insert(layer_idx, src);
+            }
+        } else if let (Some(ref g_name), Some(ref u_name)) = (&src.gate_split, &src.up_split) {
+            let g_info = gguf.require_tensor(g_name)?;
+            let u_info = gguf.require_tensor(u_name)?;
+            if g_info.ggml_type == GgmlType::Q4_0
+                && u_info.ggml_type == GgmlType::Q4_0
+                && g_info.ndims == 3
+                && u_info.ndims == 3
+            {
+                consumed_moe_tensors.insert(g_name.clone());
+                consumed_moe_tensors.insert(u_name.clone());
+                consumed_moe_tensors.insert(down_name.clone());
+                packable_moe_layers.insert(layer_idx, src);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+    let mut emitted_moe_layers = HashSet::new();
+
+    for t in gguf.tensors() {
+        if consumed_moe_tensors.contains(&t.name) {
+            let (layer_idx, _) = parse_blk_layer_suffix(&t.name).unwrap();
+            if emitted_moe_layers.insert(layer_idx) {
+                let src = &packable_moe_layers[&layer_idx];
+                let down_info = gguf.require_tensor(src.down.as_ref().unwrap())?;
+                let moe_ff = down_info.dims[0] as usize;
+                let hidden_size = down_info.dims[1] as usize;
+                let n_experts = down_info.dims[2] as usize;
+
+                let gate_row_tiles = moe_ff.div_ceil(4);
+                let gate_n_blocks = hidden_size / 32;
+                let down_row_tiles = hidden_size.div_ceil(4);
+                let down_n_blocks = moe_ff / 32;
+
+                let g_qs_bytes = gate_row_tiles * gate_n_blocks * 64;
+                let d_qs_bytes = down_row_tiles * down_n_blocks * 64;
+                let g_sc_bytes = gate_row_tiles * gate_n_blocks * 8;
+                let d_sc_bytes = down_row_tiles * down_n_blocks * 8;
+
+                let gate_qs_off = 0usize;
+                let up_qs_off = align_up(gate_qs_off + g_qs_bytes, 16);
+                let down_qs_off = align_up(up_qs_off + g_qs_bytes, 16);
+                let gate_scales_off = align_up(down_qs_off + d_qs_bytes, 16);
+                let up_scales_off = align_up(gate_scales_off + g_sc_bytes, 16);
+                let down_scales_off = align_up(up_scales_off + g_sc_bytes, 16);
+                let expert_slab_stride = align_up(down_scales_off + d_sc_bytes, LOOPY_PACK_TENSOR_ALIGN);
+
+                cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+                let base_offset = cur_off;
+
+                let gu_fused_off = src
+                    .gate_up_fused
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+                let g_split_off = src
+                    .gate_split
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+                let u_split_off = src
+                    .up_split
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+                let down_off = down_info.byte_offset as usize;
+
+                for expert in 0..n_experts {
+                    let s = base_offset + expert * expert_slab_stride;
+                    jobs.push(PlannedJob {
+                        range_start: s,
+                        range_end: s + expert_slab_stride,
+                        kind: JobKind::MoeExpert {
+                            gate_up_fused_offset: gu_fused_off,
+                            gate_split_offset: g_split_off,
+                            up_split_offset: u_split_off,
+                            down_offset: down_off,
+                            expert,
+                            hidden_size,
+                            moe_ff,
+                            gate_qs_off,
+                            up_qs_off,
+                            down_qs_off,
+                            gate_scales_off,
+                            up_scales_off,
+                            down_scales_off,
+                            gate_row_tiles,
+                            gate_n_blocks,
+                            down_row_tiles,
+                            down_n_blocks,
+                        },
+                    });
+                }
+
+                entries.push(PackedEntry {
+                    name: format!("blk.{layer_idx}.moe_packed"),
+                    layout: PackedLayout::LoopyMoeQ4_0 {
+                        layer_idx,
+                        n_experts,
+                        hidden_size,
+                        moe_ff,
+                        base_offset,
+                        expert_slab_stride,
+                        gate_qs_off,
+                        up_qs_off,
+                        down_qs_off,
+                        gate_scales_off,
+                        up_scales_off,
+                        down_scales_off,
+                        gate_row_tiles,
+                        gate_n_blocks,
+                        down_row_tiles,
+                        down_n_blocks,
+                    },
+                });
+                cur_off = base_offset + n_experts * expert_slab_stride;
+            }
+            continue;
+        }
+
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+
+        // Router F32 -> F16
+        if t.name.ends_with(".ffn_gate_inp.weight")
+            && t.ggml_type == GgmlType::F32
+            && t.ndims == 2
+        {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let n_elems = n_rows * n_cols;
+            let byte_size = n_elems * 2;
+            let offset = cur_off;
+            jobs.push(PlannedJob {
+                range_start: offset,
+                range_end: offset + byte_size,
+                kind: JobKind::RouterF16 {
+                    src_offset: t.byte_offset as usize,
+                    n_elems,
+                },
+            });
+            entries.push(PackedEntry {
+                name: t.name.clone(),
+                layout: PackedLayout::RouterF16 {
+                    n_rows,
+                    n_cols,
+                    offset,
+                    byte_size,
+                },
+            });
+            cur_off = offset + byte_size;
+            continue;
+        }
+
+        // Q6_K -> LoopyQ6_K (4-row split planes)
+        if t.ggml_type == GgmlType::Q6_K && t.ndims == 2 {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let row_tiles = n_rows.div_ceil(4);
+            let n_blocks = n_cols / 256;
+
+            let ql_offset = cur_off;
+            let ql_bytes = row_tiles * n_blocks * 4 * 128;
+            let qh_offset = align_up(ql_offset + ql_bytes, LOOPY_PACK_TENSOR_ALIGN);
+            let qh_bytes = row_tiles * n_blocks * 4 * 64;
+            let scales_offset = align_up(qh_offset + qh_bytes, LOOPY_PACK_TENSOR_ALIGN);
+            let scales_bytes = row_tiles * n_blocks * 4 * 16;
+            let d_offset = align_up(scales_offset + scales_bytes, LOOPY_PACK_TENSOR_ALIGN);
+            let d_bytes = row_tiles * n_blocks * 8;
+
+            let chunk_tiles = 2048usize;
+            for (plane, plane_off, tile_stride) in [
+                (Q6kPlane::Ql, ql_offset, n_blocks * 4 * 128),
+                (Q6kPlane::Qh, qh_offset, n_blocks * 4 * 64),
+                (Q6kPlane::Scales, scales_offset, n_blocks * 4 * 16),
+                (Q6kPlane::D, d_offset, n_blocks * 8),
+            ] {
+                let mut ts = 0usize;
+                while ts < row_tiles {
+                    let tc = (row_tiles - ts).min(chunk_tiles);
+                    let rs = plane_off + ts * tile_stride;
+                    let re = rs + tc * tile_stride;
+                    jobs.push(PlannedJob {
+                        range_start: rs,
+                        range_end: re,
+                        kind: JobKind::Q6kPlaneChunk {
+                            src_offset: t.byte_offset as usize,
+                            n_rows,
+                            n_blocks,
+                            tile_start: ts,
+                            tile_count: tc,
+                            plane,
+                        },
+                    });
+                    ts += tc;
+                }
+            }
+
+            entries.push(PackedEntry {
+                name: t.name.clone(),
+                layout: PackedLayout::LoopyQ6_K {
+                    n_rows,
+                    n_cols,
+                    row_tiles,
+                    n_blocks,
+                    ql_offset,
+                    ql_bytes,
+                    qh_offset,
+                    qh_bytes,
+                    scales_offset,
+                    scales_bytes,
+                    d_offset,
+                    d_bytes,
+                },
+            });
+            cur_off = d_offset + d_bytes;
+            continue;
+        }
+
+        // Dense/LM 2D Q4_0 -> LoopyQ4_0
+        if t.ggml_type == GgmlType::Q4_0 && t.ndims == 2 {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let row_tiles = n_rows.div_ceil(4);
+            let n_blocks = n_cols / 32;
+
+            let qs_offset = cur_off;
+            let qs_bytes = row_tiles * n_blocks * 64;
+            let scales_offset = align_up(qs_offset + qs_bytes, LOOPY_PACK_TENSOR_ALIGN);
+            let scales_bytes = row_tiles * n_blocks * 8;
+
+            let chunk_tiles = 2048usize;
+            let mut ts = 0usize;
+            while ts < row_tiles {
+                let tc = (row_tiles - ts).min(chunk_tiles);
+                let qs_start = qs_offset + ts * n_blocks * 64;
+                let qs_end = qs_start + tc * n_blocks * 64;
+                jobs.push(PlannedJob {
+                    range_start: qs_start,
+                    range_end: qs_end,
+                    kind: JobKind::Q4_0Range {
+                        src_offset: t.byte_offset as usize,
+                        n_rows,
+                        n_blocks,
+                        tile_start: ts,
+                        tile_count: tc,
+                        qs_rel: 0,
+                        scales_rel: usize::MAX, // qs only
+                    },
+                });
+                let sc_start = scales_offset + ts * n_blocks * 8;
+                let sc_end = sc_start + tc * n_blocks * 8;
+                jobs.push(PlannedJob {
+                    range_start: sc_start,
+                    range_end: sc_end,
+                    kind: JobKind::Q4_0Range {
+                        src_offset: t.byte_offset as usize,
+                        n_rows,
+                        n_blocks,
+                        tile_start: ts,
+                        tile_count: tc,
+                        qs_rel: usize::MAX, // scales only
+                        scales_rel: 0,
+                    },
+                });
+                ts += tc;
+            }
+
+            entries.push(PackedEntry {
+                name: t.name.clone(),
+                layout: PackedLayout::LoopyQ4_0 {
+                    n_rows,
+                    n_cols,
+                    row_tiles,
+                    n_blocks,
+                    qs_offset,
+                    qs_bytes,
+                    scales_offset,
+                    scales_bytes,
+                },
+            });
+            cur_off = scales_offset + scales_bytes;
+            continue;
+        }
+
+        // Everything else stored verbatim 64-byte aligned
+        let offset = cur_off;
+        jobs.push(PlannedJob {
+            range_start: offset,
+            range_end: offset + t.byte_size,
+            kind: JobKind::CopyRaw {
+                src_offset: t.byte_offset as usize,
+                byte_size: t.byte_size,
+            },
+        });
+        entries.push(PackedEntry {
+            name: t.name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type: t.ggml_type,
+                dims: t.dims,
+                ndims: t.ndims,
+                offset,
+                byte_size: t.byte_size,
+            },
+        });
+        cur_off = offset + t.byte_size;
+    }
+
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+    let source_fingerprint = LoopyPack::fingerprint_gguf(gguf);
+    let n_entries = entries.len();
+    let manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len: gguf.file_len(),
+        source_fingerprint: LoopyPack::fingerprint_hex(&source_fingerprint),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| GgufError::BufferSizeMismatch(format!("failed to serialize lpack manifest: {e}")))?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+
+    jobs.sort_by_key(|j| j.range_start);
+
+    Ok(PackPlan {
+        source_file_len: gguf.file_len(),
+        source_fingerprint,
+        n_entries,
+        manifest_bytes,
+        data_offset,
+        data_len,
+        jobs,
+    })
+}
+
+fn write_header_and_manifest(header_area: &mut [u8], plan: &PackPlan) -> Result<()> {
+    header_area.fill(0);
+    header_area[0..4].copy_from_slice(&LOOPY_PACK_MAGIC);
+    header_area[4..8].copy_from_slice(&LOOPY_PACK_VERSION.to_le_bytes());
+    header_area[8..12].copy_from_slice(&(LOOPY_PACK_PAGE_ALIGN as u32).to_le_bytes());
+    header_area[12..16].copy_from_slice(&(plan.n_entries as u32).to_le_bytes());
+    header_area[16..32].copy_from_slice(&plan.source_fingerprint);
+    header_area[32..40].copy_from_slice(&(plan.manifest_bytes.len() as u64).to_le_bytes());
+    header_area[40..48].copy_from_slice(&(plan.data_offset as u64).to_le_bytes());
+    header_area[48..56].copy_from_slice(&(plan.data_len as u64).to_le_bytes());
+    header_area[56..64].copy_from_slice(&(plan.source_file_len as u64).to_le_bytes());
+    header_area[HEADER_FIXED_BYTES..HEADER_FIXED_BYTES + plan.manifest_bytes.len()]
+        .copy_from_slice(&plan.manifest_bytes);
+    Ok(())
+}
+
+fn execute_pack_jobs(gguf: &GgufFile, plan: &PackPlan, data_out: &mut [u8]) {
+    let gguf_data = gguf.gguf_data_slice();
+
+    // Split `data_out` into disjoint mutable slices matching the sorted job ranges.
+    let mut work: Vec<(&JobKind, &mut [u8])> = Vec::with_capacity(plan.jobs.len());
+    let mut tail = data_out;
+    let mut cursor = 0usize;
+    for job in &plan.jobs {
+        if job.range_start > cursor {
+            let (pad, rest) = tail.split_at_mut(job.range_start - cursor);
+            pad.fill(0);
+            tail = rest;
+        }
+        let len = job.range_end - job.range_start;
+        let (slice, rest) = tail.split_at_mut(len);
+        tail = rest;
+        cursor = job.range_end;
+        work.push((&job.kind, slice));
+    }
+    if !tail.is_empty() {
+        tail.fill(0);
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+
+    if work.len() <= 4 || n_threads == 1 {
+        for (kind, dst) in work {
+            run_job(gguf_data, kind, dst);
+        }
+        return;
+    }
+
+    let queue = Mutex::new(work);
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            s.spawn(|| loop {
+                let item = {
+                    let mut guard = queue.lock().expect("pack job queue poisoned");
+                    guard.pop()
+                };
+                let Some((kind, dst)) = item else {
+                    break;
+                };
+                run_job(gguf_data, kind, dst);
+            });
+        }
+    });
+}
+
+fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
+    match *kind {
+        JobKind::CopyRaw {
+            src_offset,
+            byte_size,
+        } => {
+            dst.copy_from_slice(&gguf_data[src_offset..src_offset + byte_size]);
+        }
+        JobKind::RouterF16 {
+            src_offset,
+            n_elems,
+        } => {
+            let src = &gguf_data[src_offset..src_offset + n_elems * 4];
+            for i in 0..n_elems {
+                let f = f32::from_le_bytes([
+                    src[i * 4],
+                    src[i * 4 + 1],
+                    src[i * 4 + 2],
+                    src[i * 4 + 3],
+                ]);
+                let h = f16::from_f32(f).to_le_bytes();
+                dst[i * 2] = h[0];
+                dst[i * 2 + 1] = h[1];
+            }
+        }
+        JobKind::Q4_0Range {
+            src_offset,
+            n_rows,
+            n_blocks,
+            tile_start,
+            tile_count,
+            qs_rel,
+            scales_rel,
+        } => {
+            let row_bytes = n_blocks * 18;
+            let src = &gguf_data[src_offset..src_offset + n_rows * row_bytes];
+            if qs_rel == 0 {
+                pack_q4_0_qs_range(src, n_rows, n_blocks, tile_start, tile_count, dst);
+            } else {
+                debug_assert_eq!(scales_rel, 0);
+                pack_q4_0_scales_range(src, n_rows, n_blocks, tile_start, tile_count, dst);
+            }
+        }
+        JobKind::Q6kPlaneChunk {
+            src_offset,
+            n_rows,
+            n_blocks,
+            tile_start,
+            tile_count,
+            plane,
+        } => {
+            let row_bytes = n_blocks * 210;
+            let src = &gguf_data[src_offset..src_offset + n_rows * row_bytes];
+            pack_q6_k_plane_chunk(src, n_rows, n_blocks, tile_start, tile_count, plane, dst);
+        }
+        JobKind::MoeExpert {
+            gate_up_fused_offset,
+            gate_split_offset,
+            up_split_offset,
+            down_offset,
+            expert,
+            hidden_size,
+            moe_ff,
+            gate_qs_off,
+            up_qs_off,
+            down_qs_off,
+            gate_scales_off,
+            up_scales_off,
+            down_scales_off,
+            gate_row_tiles,
+            gate_n_blocks,
+            down_row_tiles,
+            down_n_blocks,
+        } => {
+            dst.fill(0);
+            let g_row_bytes = gate_n_blocks * 18;
+            let g_mat_bytes = moe_ff * g_row_bytes;
+
+            let (gate_src, up_src) = if let Some(gu_off) = gate_up_fused_offset {
+                let gu_stride = 2 * g_mat_bytes;
+                let base = gu_off + expert * gu_stride;
+                (
+                    &gguf_data[base..base + g_mat_bytes],
+                    &gguf_data[base + g_mat_bytes..base + gu_stride],
+                )
+            } else {
+                let g_off = gate_split_offset.expect("gate_split_offset") + expert * g_mat_bytes;
+                let u_off = up_split_offset.expect("up_split_offset") + expert * g_mat_bytes;
+                (
+                    &gguf_data[g_off..g_off + g_mat_bytes],
+                    &gguf_data[u_off..u_off + g_mat_bytes],
+                )
+            };
+
+            let d_row_bytes = down_n_blocks * 18;
+            let d_mat_bytes = hidden_size * d_row_bytes;
+            let d_base = down_offset + expert * d_mat_bytes;
+            let down_src = &gguf_data[d_base..d_base + d_mat_bytes];
+
+            let g_qs_bytes = gate_row_tiles * gate_n_blocks * 64;
+            let g_sc_bytes = gate_row_tiles * gate_n_blocks * 8;
+            let d_qs_bytes = down_row_tiles * down_n_blocks * 64;
+            let d_sc_bytes = down_row_tiles * down_n_blocks * 8;
+
+            pack_q4_0_qs_range(
+                gate_src,
+                moe_ff,
+                gate_n_blocks,
+                0,
+                gate_row_tiles,
+                &mut dst[gate_qs_off..gate_qs_off + g_qs_bytes],
+            );
+            pack_q4_0_qs_range(
+                up_src,
+                moe_ff,
+                gate_n_blocks,
+                0,
+                gate_row_tiles,
+                &mut dst[up_qs_off..up_qs_off + g_qs_bytes],
+            );
+            pack_q4_0_qs_range(
+                down_src,
+                hidden_size,
+                down_n_blocks,
+                0,
+                down_row_tiles,
+                &mut dst[down_qs_off..down_qs_off + d_qs_bytes],
+            );
+
+            pack_q4_0_scales_range(
+                gate_src,
+                moe_ff,
+                gate_n_blocks,
+                0,
+                gate_row_tiles,
+                &mut dst[gate_scales_off..gate_scales_off + g_sc_bytes],
+            );
+            pack_q4_0_scales_range(
+                up_src,
+                moe_ff,
+                gate_n_blocks,
+                0,
+                gate_row_tiles,
+                &mut dst[up_scales_off..up_scales_off + g_sc_bytes],
+            );
+            pack_q4_0_scales_range(
+                down_src,
+                hidden_size,
+                down_n_blocks,
+                0,
+                down_row_tiles,
+                &mut dst[down_scales_off..down_scales_off + d_sc_bytes],
+            );
+        }
+    }
+}
+
+fn pack_q4_0_qs_range(
+    src: &[u8],
+    n_rows: usize,
+    n_blocks: usize,
+    tile_start: usize,
+    tile_count: usize,
+    dst: &mut [u8],
+) {
+    let row_bytes = n_blocks * 18;
+    for t_rel in 0..tile_count {
+        let tile_r = tile_start + t_rel;
+        for blk in 0..n_blocks {
+            let dst_base = (t_rel * n_blocks + blk) * 64;
+            for sub in 0..4 {
+                let row = tile_r * 4 + sub;
+                let dst_slice = &mut dst[dst_base + sub * 16..dst_base + (sub + 1) * 16];
+                if row < n_rows {
+                    let src_off = row * row_bytes + blk * 18 + 2;
+                    dst_slice.copy_from_slice(&src[src_off..src_off + 16]);
+                } else {
+                    dst_slice.fill(0);
+                }
+            }
+        }
+    }
+}
+
+fn pack_q4_0_scales_range(
+    src: &[u8],
+    n_rows: usize,
+    n_blocks: usize,
+    tile_start: usize,
+    tile_count: usize,
+    dst: &mut [u8],
+) {
+    let row_bytes = n_blocks * 18;
+    for t_rel in 0..tile_count {
+        let tile_r = tile_start + t_rel;
+        for blk in 0..n_blocks {
+            let dst_off = (t_rel * n_blocks + blk) * 8;
+            for sub in 0..4 {
+                let row = tile_r * 4 + sub;
+                if row < n_rows {
+                    let src_off = row * row_bytes + blk * 18;
+                    dst[dst_off + sub * 2] = src[src_off];
+                    dst[dst_off + sub * 2 + 1] = src[src_off + 1];
+                } else {
+                    dst[dst_off + sub * 2] = 0;
+                    dst[dst_off + sub * 2 + 1] = 0;
+                }
+            }
+        }
+    }
+}
+
+fn pack_q6_k_plane_chunk(
+    src: &[u8],
+    n_rows: usize,
+    n_blocks: usize,
+    tile_start: usize,
+    tile_count: usize,
+    plane: Q6kPlane,
+    dst: &mut [u8],
+) {
+    let row_bytes = n_blocks * 210;
+    for t_rel in 0..tile_count {
+        let tile_r = tile_start + t_rel;
+        for blk in 0..n_blocks {
+            let tb_rel = t_rel * n_blocks + blk;
+            match plane {
+                Q6kPlane::Ql => {
+                    for sub in 0..4 {
+                        let row = tile_r * 4 + sub;
+                        let out = &mut dst[(tb_rel * 4 + sub) * 128..(tb_rel * 4 + sub + 1) * 128];
+                        if row < n_rows {
+                            let s = row * row_bytes + blk * 210;
+                            out.copy_from_slice(&src[s..s + 128]);
+                        } else {
+                            out.fill(0);
+                        }
+                    }
+                }
+                Q6kPlane::Qh => {
+                    for sub in 0..4 {
+                        let row = tile_r * 4 + sub;
+                        let out = &mut dst[(tb_rel * 4 + sub) * 64..(tb_rel * 4 + sub + 1) * 64];
+                        if row < n_rows {
+                            let s = row * row_bytes + blk * 210 + 128;
+                            out.copy_from_slice(&src[s..s + 64]);
+                        } else {
+                            out.fill(0);
+                        }
+                    }
+                }
+                Q6kPlane::Scales => {
+                    for sub in 0..4 {
+                        let row = tile_r * 4 + sub;
+                        let out = &mut dst[(tb_rel * 4 + sub) * 16..(tb_rel * 4 + sub + 1) * 16];
+                        if row < n_rows {
+                            let s = row * row_bytes + blk * 210 + 192;
+                            out.copy_from_slice(&src[s..s + 16]);
+                        } else {
+                            out.fill(0);
+                        }
+                    }
+                }
+                Q6kPlane::D => {
+                    let out_off = tb_rel * 8;
+                    for sub in 0..4 {
+                        let row = tile_r * 4 + sub;
+                        if row < n_rows {
+                            let s = row * row_bytes + blk * 210 + 208;
+                            dst[out_off + sub * 2] = src[s];
+                            dst[out_off + sub * 2 + 1] = src[s + 1];
+                        } else {
+                            dst[out_off + sub * 2] = 0;
+                            dst[out_off + sub * 2 + 1] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

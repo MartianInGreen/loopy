@@ -1,0 +1,58 @@
+pub mod error;
+pub mod profiler;
+pub mod speculative;
+
+#[cfg(target_os = "macos")]
+pub mod assistant;
+#[cfg(target_os = "macos")]
+pub mod batch;
+#[cfg(target_os = "macos")]
+pub mod gemma4;
+#[cfg(target_os = "macos")]
+pub mod kv_cache;
+#[cfg(target_os = "macos")]
+pub mod weights;
+
+#[cfg(not(target_os = "macos"))]
+pub mod cuda;
+
+#[cfg(target_os = "macos")]
+pub type Device = loopy_metal::MetalDevice;
+#[cfg(not(target_os = "macos"))]
+pub type Device = loopy_cuda::CudaDevice;
+
+#[cfg(target_os = "macos")]
+pub use assistant::{
+    Gemma4Assistant, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX, MAX_ASSISTANT_DRAFT_LEN,
+};
+#[cfg(target_os = "macos")]
+pub use batch::{
+    BatchEngineConfig, BatchGemma4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput,
+    MAX_BATCH_SEQS,
+};
+#[cfg(target_os = "macos")]
+pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
+#[cfg(target_os = "macos")]
+pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
+#[cfg(target_os = "macos")]
+pub use weights::{
+    AssistantLayerWeights, AssistantWeights, LoadOptions, MainLayerWeights, ModelWeights,
+    MoeGateUpWeight, MoeLayerWeights, PackedMoeQ4_0Parts, PackedQ4_0Parts, PackedQ6KParts,
+    PleGlobalWeights, PleLayerWeights, QuantWeight,
+};
+
+#[cfg(not(target_os = "macos"))]
+pub use cuda::{
+    AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchQwen4Engine, BatchRunStats,
+    BatchStepOutput, BatchStreamOutput, BatchedKvCache, CudaQwen4Engine, EngineConfig,
+    ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, KvCache, LoadOptions, ModelWeights,
+    PrefillOutput, Qwen4Weights, SamplingMode, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
+    DEFAULT_SWA_SLACK, MAX_ASSISTANT_DRAFT_LEN, MAX_BATCH_SEQS,
+};
+
+pub use error::{EngineError, Result};
+pub use profiler::{EngineProfile, StageProfile};
+pub use speculative::{
+    generate_with_callback, GenerateConfig, GenerationOutput, SpecMode, SpecStats,
+    SpeculativeSession, StepTokens, StopReason,
+};
