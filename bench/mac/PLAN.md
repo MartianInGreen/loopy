@@ -51,3 +51,33 @@ Three of the four are near-ties. long_context diverges at a 0.95-logit margin, w
 ### 2026-12-07 02:35 UTC: existing loopy-metal tests on the paravirtual GPU
 
 `cargo test -p loopy-metal --release`: 18 passed, 1 failed, 1 ignored (bench). The failure is `test_mmap_nocopy_and_residency_set`: `newResidencySetWithDescriptor` returns an error on the "Apple Paravirtual device". The Gemma engine calls `new_residency_set` with `?` in `gemma4.rs`, `assistant.rs`, `batch.rs` and `kv_cache.rs`, so it would fail to load on this box. Not fixed (Gemma code). The Qwen4 contract makes residency sets optional. Every compute kernel test passed, including simdgroup matrix prefill, flash attention, MoE and LM-head argmax.
+
+### 2026-12-07 03:38 UTC: Qwen4 quant kernels on the paravirtual GPU
+
+`cargo test -p loopy-metal --release --test qwen4_quant_test`: 16 passed (bench and real-tensor tests run with `LOOPY_Q4Q_BENCH=1` and `LOOPY_QWEN4_GGUF` set). Real-tensor GEMV worst |err| / sum|w*x| is 1.9e-7 (Q5_K up); every other type is under 3e-8. Verify forms (T = 2..16) match T = 1 bit for bit, and grouped MoE matches per-token MoE bit for bit.
+
+Decode, T = 1, serial encoder, so each time includes about 4-5 us of launch gap:
+
+| kernel | shape | us | GB/s |
+| --- | --- | ---: | ---: |
+| gemv_multi qkvz + ba | Q6_K 12288x2048 | 97.5 | 212.7 |
+| gemv_multi q + k + v + idx_k | Q6_K + BF16 | 75.8 | 211.2 |
+| gemv ssm_out | Q6_K 2048x4096 | 40.7 | 169.0 |
+| gemv shexp gate | Q6_K 512x2048 | 17.5 | 49.1 |
+| gemv router | F32 256x2048 | 14.7 | 143.0 |
+| gemv MTP eh_proj | Q4_K 2048x4096 | 49.6 | 95.2 |
+| hc_down | Q5_K 260x8192 | 27.3 | 53.6 |
+| hc_up_collapse | Q5_K 8192x256 | 29.3 | 49.2 |
+| moe_gate_up | IQ2_XS + Q6_K shared | 65.8 | 99.8 |
+| moe_gate_up | IQ2_S + Q6_K shared | 68.8 | 103.2 |
+| moe_down_combine | IQ2_S + Q6_K shared | 50.9 | 69.6 |
+| moe_down_combine | IQ3_XXS + Q6_K shared | 51.2 | 79.5 |
+| lm_head_argmax | Q6_K 248320x2048 | 1766.7 | 236.1 |
+
+Verify, T = 16: qkvz 483 us, q + k + v 441 us, ssm_out 308 us, hc_down 294 us, hc_up 285 us, grouped gate_up 767 us (IQ2_XS) and 787 us (IQ2_S), grouped down 436 us (IQ2_S) and 409 us (IQ3_XXS). LM head is 2.92 ms at T = 4 and 8.43 ms at T = 16.
+
+Prefill GEMM, T = 512: Q6_K 12288x2048 in 6.8 ms (3791 GFLOP/s), Q5_K 8192x256 in 0.69 ms (3108 GFLOP/s).
+
+Verdict: the big decode matrices hit the bandwidth ceiling. The small HC and MoE kernels sit at 50-100 GB/s. They are latency bound, and two costs show up: every HC threadgroup recomputes inv_rms, and every IQ threadgroup copies its grid into threadgroup memory. Verify is bound by L1 loads of x, not by weight bandwidth.
+
+What helped: keeping 2 or 4 decoded rows in named locals so x loads once per token per block. That took qkvz T = 16 from 654 to 483 us, grouped gate_up T = 16 from 1058 to 767 us, and LM head T = 4 from 3.69 to 2.92 ms. What did not: hc_down with 1 row per half (30 -> 49 us at T = 1), and an array `w[R]` version of the same reorder, which spilled and got slower at T = 16. hc_up with one column per half is faster at T = 1 but went from about 215 to 285 us at T = 16. Next idea is simdgroup MMA for both decode and verify, which keeps the bitwise identity.
