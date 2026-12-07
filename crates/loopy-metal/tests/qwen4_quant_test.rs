@@ -421,6 +421,24 @@ fn hc_down_and_up_collapse() {
             (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d))
         };
         let (li16, cur16) = run(t_max, &res);
+        // The inverse-RMS handoff (hc_down_inv -> hc_up_collapse_inv) gives the same bits, for
+        // every token-group size.
+        for n_tok in [1usize, 2, 3, 4, 8, 16] {
+            let resv = c.f32s(&res[..n_tok * hc_dim]);
+            let (hc_li, cur, inv) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16));
+            c.run(|cmd| {
+                let wd = Q4Weight { view: wdv.clone(), ty };
+                c.k.hc_down_inv(cmd, &resv, &nwv, &wd, &hc_li, n_out as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
+                cmd.memory_barrier_buffers();
+                let wu = Q4Weight { view: wuv.clone(), ty };
+                c.k.hc_up_collapse_inv(cmd, &resv, &nwv, &hc_li, &wu, &cur, d as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
+            });
+            let (li_n, cur_n) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
+            for t in 0..n_tok {
+                assert_bits_eq(&li_n[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("hc_down_inv {ty:?} T{n_tok} t{t}"));
+                assert_bits_eq(&cur_n[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("hc_up_inv {ty:?} T{n_tok} t{t}"));
+            }
+        }
         for t in [0usize, 4, 15] {
             let (li1, cur1) = run(1, &res[t * hc_dim..(t + 1) * hc_dim]);
             assert_bits_eq(&li16[t * 260..t * 260 + n_out], &li1[..n_out], &format!("hc_down {ty:?} T16 t{t}"));

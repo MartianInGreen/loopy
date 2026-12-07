@@ -165,3 +165,82 @@ fn taps_match_cpu_reference() {
         assert!(worst.0 < 1e-3, "{label}: tap {} rel {:.3e}", worst.1, worst.0);
     }
 }
+
+/// Timing of the speculative building blocks: n-token windows (verify) and MTP drafts.
+#[test]
+fn spec_block_timing() {
+    let Some(w) = weights() else { return };
+    let toks = prompt_tokens("short_qa");
+    std::env::set_var("LOOPY_QWEN4_PREFILL_CHUNK", "512");
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let pf = e.prefill_with_mtp(&toks, SamplingMode::Greedy, true).unwrap();
+    let mut cur = pf.next_token_id;
+    for n in [1usize, 2, 3, 4, 8, 16, 1] {
+        let mut ms = Vec::new();
+        for _ in 0..6 {
+            let win: Vec<u32> = std::iter::once(cur).chain(std::iter::repeat(cur).take(n - 1)).collect();
+            let t = std::time::Instant::now();
+            let out = e.forward_window(&win, SamplingMode::Greedy).unwrap();
+            ms.push((t.elapsed().as_secs_f64() * 1000.0, out.gpu_ms));
+            cur = out.token_ids[0];
+        }
+        ms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("window n={n:2}: wall {:.2} ms, gpu {:.2} ms (median of 6)", ms[3].0, ms[3].1);
+    }
+    for k in [1usize, 2, 3, 4] {
+        let mut v = Vec::new();
+        for _ in 0..6 {
+            let t = std::time::Instant::now();
+            let d = e.draft_mtp_greedy(cur, k).unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(d.len(), k);
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        println!("draft k={k}: wall {:.2} ms (median of 6)", v[3]);
+    }
+}
+
+/// Per-stage GPU time of 1..4-token windows (`LOOPY_QWEN4_PROFILE=1` must be set).
+#[test]
+fn window_stage_profile() {
+    let Some(w) = weights() else { return };
+    let toks = prompt_tokens("short_qa");
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let pf = e.prefill(&toks, SamplingMode::Greedy).unwrap();
+    let cur = pf.next_token_id;
+    let ns: Vec<usize> = std::env::var("LOOPY_WIN_NS").unwrap_or("1,2".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    for n in ns {
+        e.reset_profile();
+        for _ in 0..8 {
+            let win = vec![cur; n];
+            e.forward_window(&win, SamplingMode::Greedy).unwrap();
+        }
+        println!("== n={n} (8 windows)\n{}", e.profile_table());
+    }
+}
+
+/// Prefill wall time by prompt length (synthetic tokens), median of 3. With
+/// `LOOPY_QWEN4_PROFILE=1` it prints the per-stage table of the last run of each length instead.
+#[test]
+fn prefill_length_timing() {
+    let Some(w) = weights() else { return };
+    let mut e = MetalQwen4Engine::new(w.clone(), EngineConfig::default()).unwrap();
+    let ns: Vec<usize> = std::env::var("LOOPY_PF_NS").unwrap_or("16,32,64,128,512".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let base = prompt_tokens("long_context");
+    e.prefill(&base[..64], SamplingMode::Greedy).unwrap();
+    for n in ns {
+        let toks: Vec<u32> = base.iter().cycle().take(n).copied().collect();
+        let mut ms = Vec::new();
+        for _ in 0..3 {
+            e.reset_profile();
+            let t = std::time::Instant::now();
+            e.prefill(&toks, SamplingMode::Greedy).unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(|a, b| a.total_cmp(b));
+        println!("prefill n={n:5}: {:.1} ms, {:.0} tok/s", ms[1], n as f64 / ms[1] * 1000.0);
+        if std::env::var("LOOPY_QWEN4_PROFILE").is_ok_and(|v| v == "1") {
+            println!("{}", e.profile_table());
+        }
+    }
+}

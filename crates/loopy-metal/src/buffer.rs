@@ -180,6 +180,30 @@ impl BufferView {
     }
 }
 
+/// Page-cache hint for a read-only file mapping.
+#[derive(Clone, Copy, Debug)]
+pub enum MmapAdvice {
+    /// Start reading the range in the background (`MADV_WILLNEED`).
+    WillNeed,
+    /// Random access: no readahead around faults (`MADV_RANDOM`).
+    Random,
+}
+
+/// `madvise` on the pages covering `ptr..ptr + len`. Advice only: errors are ignored.
+///
+/// # Safety
+/// The range must lie inside one live mapping.
+pub unsafe fn mmap_advise(ptr: *const u8, len: usize, advice: MmapAdvice) {
+    let page = 16384usize;
+    let start = align_down(ptr as usize, page);
+    let end = align_up(ptr as usize + len, page);
+    let adv = match advice {
+        MmapAdvice::WillNeed => libc::MADV_WILLNEED,
+        MmapAdvice::Random => libc::MADV_RANDOM,
+    };
+    let _ = libc::madvise(start as *mut libc::c_void, end - start, adv);
+}
+
 /// Zero-copy page-aligned `mmap` backing manager that handles files both smaller and larger than
 /// `device.maxBufferLength()`.
 #[derive(Debug)]

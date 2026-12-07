@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::Instant;
 
 use clap::Args;
 use loopy_core::{ModelArch, SamplingParams};
-#[cfg(not(target_os = "macos"))]
 use loopy_engine::{BatchQwen4Engine, Device, Qwen4Weights};
 use loopy_engine::{
     generate_with_callback, BatchEngineConfig, BatchGemma4Engine, EngineConfig, GenerateConfig,
@@ -687,14 +685,8 @@ fn execute_qwen4_bench(
 ) -> anyhow::Result<()> {
     let run_single = !args.skip_synthetic || !args.skip_prompts;
     let run_batches = !args.batch.is_empty();
-    #[cfg(target_os = "macos")]
-    if run_batches {
-        anyhow::bail!("Qwen4 batched decode (--batch) is not implemented on Metal yet");
-    }
-
     let mut synthetic = BTreeMap::new();
     let mut prompt_results = Vec::new();
-    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut batches = BTreeMap::new();
     let mut model_load_ms = 0.0f64;
     let mut resolved_spec_mode = SpecMode::Off;
@@ -753,6 +745,10 @@ fn execute_qwen4_bench(
             for n in [128usize, 512, 2048] {
                 if n <= ctx_len && synthetic_case_enabled(&format!("pp{n}")) {
                     let tokens = synthetic_tokens(n, vocab, seed_tok);
+                    if bench_warm_pass() {
+                        rt.engine.reset()?;
+                        rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
+                    }
                     rt.engine.reset()?;
                     let prof = profile_range_enabled();
                     if prof {
@@ -924,6 +920,11 @@ fn execute_qwen4_bench(
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(1)
                         .max(1);
+                    // `LOOPY_BENCH_WARM=1` runs each prompt once untimed first, so the PLE rows of
+                    // its tokens and the expert pages it routes to are in the page cache.
+                    if bench_warm_pass() {
+                        rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?;
+                    }
                     let mut runs = Vec::with_capacity(reps);
                     for _ in 0..reps {
                         runs.push(rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?);
@@ -978,8 +979,9 @@ fn execute_qwen4_bench(
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     if run_batches {
+        // The single-stream runtime above must be gone before the batch engine maps the weights
+        // again (16 GB of RAM holds one copy).
         let t_load = Instant::now();
         let device = Device::system_default()?;
         let weights = Arc::new(Qwen4Weights::load_from_gguf(device, &args.model)?);
@@ -1063,9 +1065,7 @@ fn execute_qwen4_bench(
                 slot_ids.push(p.entry.id.clone());
             }
 
-            #[cfg(not(target_os = "macos"))]
             let prof = profile_range_enabled();
-            #[cfg(not(target_os = "macos"))]
             if prof {
                 qwen4_profiler_range(true);
             }
@@ -1078,7 +1078,6 @@ fn execute_qwen4_bench(
                 prefill_chunk,
             )?;
             let total_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            #[cfg(not(target_os = "macos"))]
             if prof {
                 qwen4_profiler_range(false);
             }
@@ -1485,4 +1484,13 @@ mod tests {
         assert!((row["ref_gap"].as_f64().unwrap() - 0.1).abs() < 1e-9);
         assert_eq!(row["ref_near_ties"], 1);
     }
+}
+
+/// `LOOPY_BENCH_WARM=1`: every timed Metal Qwen4 prefill and prompt runs once untimed first. The
+/// PLE table (10.7 GiB) is read from the SSD through mmap, and on a 16 GiB machine its pages and
+/// the expert pages evict each other, so without this the first process after a different
+/// workload measures page faults.
+#[cfg(target_os = "macos")]
+fn bench_warm_pass() -> bool {
+    std::env::var("LOOPY_BENCH_WARM").is_ok_and(|v| v.trim() == "1")
 }

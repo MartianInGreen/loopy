@@ -9,9 +9,9 @@
 //     The host picks `ks` from the matrix shape only, never from the token count.
 //   * Lane partials are reduced with a fixed xor butterfly over 16 lanes, then the `ks` half
 //     partials are added in half order through threadgroup memory.
-//   * Tokens are processed in groups of NT (1 for decode, Q4Q_NT for verify). Every token runs
-//     the same per-lane instruction sequence, so token t of a T-token call is bitwise equal to a
-//     1-token call on the same input.
+//   * Tokens are processed in groups of NT (1 for decode; 2, 4 or Q4Q_NT for verify, picked by
+//     the n_tok function constant). Every token runs the same per-lane instruction sequence, so
+//     token t of a T-token call is bitwise equal to a 1-token call on the same input.
 // All multiply-adds that matter are written as explicit fma() or as separate statements, and the
 // suite compiles with MTLMathModeSafe, so nothing is contracted behind our back.
 
@@ -25,6 +25,8 @@
 #define Q4T_IQ2S  22u
 #define Q4T_BF16  30u
 
+// Rows per half of hc_down (host: HC_DOWN_R). Per-row arithmetic does not depend on it.
+#define Q4Q_HCD_R 4u
 // Token group of the n-token kernels (function constant n_tok != 1).
 #define Q4Q_NT 8u
 // Max tokens in a GPU MoE decode/verify plan.
@@ -1024,6 +1026,8 @@ kernel void q4q_gemv_multi(
     q4q_load_grid(m.ty, grid, tid, 128u);
 #define Q4Q_GEMV_CALL(Q)                                                                         \
     if (FC_N_TOK == 1u) q4q_gemv_body<Q, 1u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
+    else if (FC_N_TOK == 2u) q4q_gemv_body<Q, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
+    else if (FC_N_TOK == 4u) q4q_gemv_body<Q, 4u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
     else q4q_gemv_body<Q, Q4Q_NT>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part);
     if (m.ty == FC_QUANT_TYPE) {
         Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_GEMV_CALL)
@@ -1051,7 +1055,7 @@ struct Q4qHcParams {
     uint out_stride;     // cur stride for hc_up_collapse
     float eps;
     float scale;         // 1 / n_streams
-    uint _pad0;
+    uint inv_buf;        // 1: hc_down also writes inv_rms [T][4], hc_up_collapse reads it
     uint _pad1;
     uint _pad2;
 };
@@ -1084,10 +1088,10 @@ inline void q4q_hc_inv_group(
 template <uint QT, uint NT>
 inline void q4q_hc_down_body(
     device const uchar* w, device const float* res, device const float* nw, device float* hc_li,
-    constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
+    device float* inv_out, constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
     threadgroup const uint* grid, threadgroup float* part, threadgroup float* inv)
 {
-    const uint R = 4u;
+    const uint R = Q4Q_HCD_R;
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint ks = p.ks;
@@ -1103,6 +1107,9 @@ inline void q4q_hc_down_body(
         uint nt = min(NT, p.n_tok - t0);
         q4q_hc_inv_group(res, p, t0, nt, sgid, lane, inv);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (p.inv_buf != 0u && tg == 0u && lane == 0u) {
+            for (uint t = 0u; t < nt; ++t) inv_out[(t0 + t) * 4u + sgid] = inv[t * 4u + sgid];
+        }
         Q4qXsNorm<NT> xs;
         xs.res = res;
         xs.nw = nw;
@@ -1132,6 +1139,7 @@ kernel void q4q_hc_down(
     device const float* nw [[buffer(2)]],
     device float* hc_li [[buffer(3)]],
     constant Q4qHcParams& p [[buffer(4)]],
+    device float* inv_out [[buffer(5)]],
     threadgroup uint* grid [[threadgroup(0)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -1142,8 +1150,10 @@ kernel void q4q_hc_down(
     threadgroup float inv[Q4Q_NT * 4u];
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
 #define Q4Q_HCD_CALL(Q)                                                                      \
-    if (FC_N_TOK == 1u) q4q_hc_down_body<Q, 1u>(w, res, nw, hc_li, p, tg, sgid, lane, grid, part, inv); \
-    else q4q_hc_down_body<Q, Q4Q_NT>(w, res, nw, hc_li, p, tg, sgid, lane, grid, part, inv);
+    if (FC_N_TOK == 1u) q4q_hc_down_body<Q, 1u>(w, res, nw, hc_li, inv_out, p, tg, sgid, lane, grid, part, inv); \
+    else if (FC_N_TOK == 2u) q4q_hc_down_body<Q, 2u>(w, res, nw, hc_li, inv_out, p, tg, sgid, lane, grid, part, inv); \
+    else if (FC_N_TOK == 4u) q4q_hc_down_body<Q, 4u>(w, res, nw, hc_li, inv_out, p, tg, sgid, lane, grid, part, inv); \
+    else q4q_hc_down_body<Q, Q4Q_NT>(w, res, nw, hc_li, inv_out, p, tg, sgid, lane, grid, part, inv);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCD_CALL)
 #undef Q4Q_HCD_CALL
 }
@@ -1152,7 +1162,7 @@ kernel void q4q_hc_down(
 template <uint QT, uint NT>
 inline void q4q_hc_up_body(
     device const uchar* w, device const float* res, device const float* nw,
-    device const float* hc_li, device float* cur,
+    device const float* hc_li, device float* cur, device const float* inv_in,
     constant Q4qHcParams& p, uint tg, uint tid, uint sgid, uint lane,
     threadgroup const uint* grid, threadgroup float* inv, threadgroup float* lo)
 {
@@ -1170,7 +1180,12 @@ inline void q4q_hc_up_body(
     uint nblk = p.n_lr >> 8;
     for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
         uint nt = min(NT, p.n_tok - t0);
-        q4q_hc_inv_group(res, p, t0, nt, sgid, lane, inv);
+        if (p.inv_buf != 0u) {
+            // Same values hc_down computed with q4q_hc_inv_group on the same res_hc.
+            if (tid < nt * 4u) inv[tid] = inv_in[t0 * 4u + tid];
+        } else {
+            q4q_hc_inv_group(res, p, t0, nt, sgid, lane, inv);
+        }
         for (uint t = 0u; t < nt; ++t) {
             for (uint i = tid; i < p.n_lr; i += 128u) {
                 lo[t * p.n_lr + i] = q4q_silu(hc_li[(t0 + t) * p.hc_li_stride + i]);
@@ -1213,6 +1228,7 @@ kernel void q4q_hc_up_collapse(
     device const float* hc_li [[buffer(3)]],
     device float* cur [[buffer(4)]],
     constant Q4qHcParams& p [[buffer(5)]],
+    device const float* inv_in [[buffer(6)]],
     threadgroup uint* grid [[threadgroup(0)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -1223,8 +1239,10 @@ kernel void q4q_hc_up_collapse(
     threadgroup float lo[Q4Q_NT * 256u];
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
 #define Q4Q_HCU_CALL(Q)                                                                                   \
-    if (FC_N_TOK == 1u) q4q_hc_up_body<Q, 1u>(w, res, nw, hc_li, cur, p, tg, tid, sgid, lane, grid, inv, lo); \
-    else q4q_hc_up_body<Q, Q4Q_NT>(w, res, nw, hc_li, cur, p, tg, tid, sgid, lane, grid, inv, lo);
+    if (FC_N_TOK == 1u) q4q_hc_up_body<Q, 1u>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo); \
+    else if (FC_N_TOK == 2u) q4q_hc_up_body<Q, 2u>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo); \
+    else if (FC_N_TOK == 4u) q4q_hc_up_body<Q, 4u>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo); \
+    else q4q_hc_up_body<Q, Q4Q_NT>(w, res, nw, hc_li, cur, inv_in, p, tg, tid, sgid, lane, grid, inv, lo);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCU_CALL)
 #undef Q4Q_HCU_CALL
 }
@@ -1763,6 +1781,8 @@ kernel void q4q_lm_head_argmax_s1(
     q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
 #define Q4Q_LM_CALL(Q)                                                                       \
     if (FC_N_TOK == 1u) q4q_lm_s1_body<Q, 1u>(w, x, part_out, p, tg, tid, sgid, lane, grid, vals); \
+    else if (FC_N_TOK == 2u) q4q_lm_s1_body<Q, 2u>(w, x, part_out, p, tg, tid, sgid, lane, grid, vals); \
+    else if (FC_N_TOK == 4u) q4q_lm_s1_body<Q, 4u>(w, x, part_out, p, tg, tid, sgid, lane, grid, vals); \
     else q4q_lm_s1_body<Q, Q4Q_NT>(w, x, part_out, p, tg, tid, sgid, lane, grid, vals);
     Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_LM_CALL)
 #undef Q4Q_LM_CALL

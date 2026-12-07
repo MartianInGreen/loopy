@@ -86,7 +86,9 @@ pub struct Q4qHcParams {
     pub out_stride: u32,
     pub eps: f32,
     pub scale: f32,
-    pub _pad: [u32; 3],
+    /// 1: `hc_down` also writes the grouped inverse RMS `[T][4]`, `hc_up_collapse` reads it.
+    pub inv_buf: u32,
+    pub _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -337,11 +339,14 @@ const HC_DOWN_R: u32 = 4;
 /// Output columns per threadgroup of `hc_up_collapse` (one per half).
 const HC_UP_COLS_PER_TG: u32 = 8;
 
+/// Function constant `n_tok` of the token-group kernels: the token group NT (1, 2, 4 or 8), so a
+/// 2-token verify window does not pay for 8-token groups. Every NT gives the same per-token bits.
 fn n_tok_key(n_tok: u32) -> u32 {
-    if n_tok == 1 {
-        1
-    } else {
-        2
+    match n_tok {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        _ => 8,
     }
 }
 
@@ -385,7 +390,7 @@ impl Qwen4QuantKernels {
     /// Compile every pipeline variant this model needs (optional warm-up).
     pub fn warm_up(&self) -> Result<(), MetalError> {
         use QuantType::*;
-        for nk in [1, 2] {
+        for nk in [1, 2, 4, 8] {
             for (a, b) in [(Q6K, Q6K), (Q6K, BF16), (Q4K, Q4K), (Q5K, Q5K), (F32, F32), (BF16, BF16)] {
                 self.cache.get_pipeline(self.key("q4q_gemv_multi", a, b, nk))?;
             }
@@ -540,6 +545,23 @@ impl Qwen4QuantKernels {
         shape: &Q4HcShape,
         n_tok: u32,
     ) -> Result<(), MetalError> {
+        self.hc_down_inv(cmd, res_hc, norm_w, w_down, hc_li, n_out, shape, n_tok, None)
+    }
+
+    /// `hc_down` that also writes the grouped inverse RMS of each token (`inv_out [T][4]` f32),
+    /// so `hc_up_collapse_inv` on the same `res_hc` can skip recomputing it.
+    pub fn hc_down_inv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        w_down: &Q4Weight,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        inv_out: Option<&BufferView>,
+    ) -> Result<(), MetalError> {
         check_ty("hc_down", w_down.ty)?;
         check_w("hc_down", &w_down.view, w_down.ty)?;
         check_x("hc_down", res_hc, 4)?;
@@ -557,7 +579,14 @@ impl Qwen4QuantKernels {
         cmd.set_view(1, res_hc);
         cmd.set_view(2, norm_w);
         cmd.set_view(3, hc_li);
+        p.inv_buf = inv_out.is_some() as u32;
+        if let Some(v) = inv_out {
+            if v.len < n_tok as usize * 16 {
+                return Err(invalid(format!("hc_down inv_out: {} bytes < n_tok * 16", v.len)));
+            }
+        }
         cmd.set_bytes(4, &p);
+        cmd.set_view(5, inv_out.unwrap_or(hc_li));
         cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
         cmd.dispatch_threadgroups([n_out.div_ceil(rows_per_tg), 1, 1], TPG);
         Ok(())
@@ -575,6 +604,23 @@ impl Qwen4QuantKernels {
         cur_stride: u32,
         shape: &Q4HcShape,
         n_tok: u32,
+    ) -> Result<(), MetalError> {
+        self.hc_up_collapse_inv(cmd, res_hc, norm_w, hc_li, w_up, cur, cur_stride, shape, n_tok, None)
+    }
+
+    /// `hc_up_collapse` that reads the inverse RMS `hc_down_inv` wrote (`inv_in [T][4]`).
+    pub fn hc_up_collapse_inv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        hc_li: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        inv_in: Option<&BufferView>,
     ) -> Result<(), MetalError> {
         check_ty("hc_up_collapse", w_up.ty)?;
         check_w("hc_up_collapse", &w_up.view, w_up.ty)?;
@@ -595,7 +641,14 @@ impl Qwen4QuantKernels {
         cmd.set_view(2, norm_w);
         cmd.set_view(3, hc_li);
         cmd.set_view(4, cur);
+        p.inv_buf = inv_in.is_some() as u32;
+        if let Some(v) = inv_in {
+            if v.len < n_tok as usize * 16 {
+                return Err(invalid(format!("hc_up_collapse inv_in: {} bytes < n_tok * 16", v.len)));
+            }
+        }
         cmd.set_bytes(5, &p);
+        cmd.set_view(6, inv_in.unwrap_or(hc_li));
         cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
         cmd.dispatch_threadgroups([shape.d / HC_UP_COLS_PER_TG, 1, 1], TPG);
         Ok(())

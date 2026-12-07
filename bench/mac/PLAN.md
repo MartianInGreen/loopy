@@ -184,3 +184,93 @@ Leaving GDN out made the token slower, probably because the garbage inputs downs
 Prefill profile for long_context (3029 tokens, one command buffer per stage via `LOOPY_QWEN4_PROFILE=1`, so only the shares are meaningful): moe_gate_up 22%, moe_down 12%, hc_attn 12%, gdn_proj (qkvz GEMM) 12%, qsa_attn 7%, hc_ffn 6%, gdn 4%, ssm_out 4.5%.
 
 Verdict: correct (2 of 4 prompts match the f64 reference for all 128 tokens, and the other 2 diverge at near-ties) and already ahead of llama.cpp on decode. It is still far from 3x. The bandwidth floor of 2.26 GB at 200 GB/s is 11.3 ms, or 88 tok/s, so tg128 >= 131 needs MTP on top of faster HC and MoE kernels.
+
+### 2026-12-07 05:05 UTC: MTP speculation, batching and prefill chunk size
+
+New code: MTP drafting with the built-in `blk.40` head, verify windows with GDN rollback, `--spec mtp|auto|suffix` on Metal, and `BatchQwen4Engine` (`crates/loopy-engine/src/qwen4_batch.rs`) for `--batch 8,16` with continuous batching. Job scripts: `bench/mac/jobs/qwen4_spec_parity.sh` (prompt suite per spec mode, token diff against `--spec off`, llama.cpp and the f64 reference), `qwen4_batch_parity.sh` (every batch slot against the single-stream run of its prompt), `qwen4_pp_sweep.sh` (prefill chunk sweep) and `qwen4_compare.sh` (the full comparison, detached).
+
+How MTP works here. MTP KV position p holds the pair (trunk hidden state at p, token p+1). Prefill fills pairs 0..N-2 in the same command buffers as the trunk. A draft step runs at position seq_len-1 from the saved trunk row and the current token, and k drafts chain on the GPU through a small token buffer, all in one command buffer. Verify runs the k+1 tokens as a `T = k+1` window of the decode kernels, which give token t the same bits as a 1-token call. GDN conv and SSM states live in A/B arenas: verify reads arena `parity` and writes `1 - parity`. When verify rejects a draft, the next command buffer replays the kept rows from the old arena (the qkvz/ba rows of windows up to 16 are saved per GDN layer) before anything else, and rewrites the MTP KV of the accepted positions with the trunk rows. There is no CPU readback inside a step. The draft LM head scans the first 49152 vocabulary rows (`LOOPY_QWEN4_DRAFT_VOCAB`, 0 = all); verify always uses the full head, so the shortlist can change speed but never output.
+
+Parity. On all 4 prompts, every spec mode emits exactly the tokens of `--spec off`, in every run since the first one (`spec_v1` to `spec_v4`: off, mtp1, mtp2, mtp3, auto). First divergence of `--spec off` (unchanged by this work):
+
+| Prompt | vs f64 reference | vs llama.cpp |
+| --- | --- | --- |
+| short_qa | match 128/128 | 92 |
+| code_refactor | 0 (near-tie, see 04:10) | 0 |
+| long_context | match 128/128 | 113 |
+| story_gen | 107 (near-tie) | 11 |
+
+The first MTP build was slower than plain decode (mtp1: 46.4 / 47.7 / 44.4 / 35.7 tok/s against off at 53.3 / 52.9 / 50.1 / 53.0) even at 87 to 94% acceptance. Timing a window of n identical tokens at short context (`spec_block_timing` in `crates/loopy-engine/tests/qwen4_metal_tests.rs`, wall ms, median of 6) showed why: a 2-token verify cost twice a decode token, while a 1-token draft cost only 1.4 ms.
+
+| Change | n=1 | n=2 | n=3 | n=4 | n=8 | n=16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| start: every n > 1 used 8-token groups and the grouped MoE plan | 19.09 | 42.19 | 49.94 | 47.98 | 70.39 | 129.53 |
+| token groups of 2 and 4 (`n_tok` function constant 1/2/4/8) | 18.94 | 30.28 | 40.62 | 42.49 | 70.17 | 129.60 |
+| per-token MoE kernels for windows up to 4 rows | 18.93 | 27.48 | 38.65 | 43.06 | 70.44 | 129.88 |
+| default per-token MoE up to 3 rows, hc_down hands its inverse RMS to hc_up_collapse | 18.73 | 26.43 | 37.50 | 41.19 | 67.06 | 121.68 |
+| tried: hc_down with 2 rows per half (130 threadgroups instead of 65); reverted | 18.86 | 27.50 | 38.70 | 43.60 | 69.82 | 126.20 |
+
+All of these keep token t of a T-token call bitwise equal to a 1-token call: the token group size only changes how many tokens share one weight decode, the per-token MoE path is the decode path, and the inverse RMS that hc_up_collapse now reads is the value hc_down computed with the same function on the same `res_hc`. `hc_down_and_up_collapse` in `qwen4_quant_test.rs` checks the handoff bit for bit at T = 1, 2, 3, 4, 8 and 16, and the quant suite passes 16/16. Draft cost: k=1 1.4 ms, k=2 2.4, k=3 3.5, k=4 4.5.
+
+Draft length sweep after these changes (decode tok/s, short_qa / code_refactor / long_context / story_gen; mean accepted tokens per step in brackets):
+
+| Mode | Decode tok/s | Accepted per step |
+| --- | --- | --- |
+| off | 53.3 / 52.5 / 50.1 / 53.0 | 1 |
+| mtp, k=1 | 63.9 / 66.0 / 60.3 / 48.2 | 1.87 / 1.94 / 1.88 / 1.48 |
+| mtp, k=2 | 47.4 / 59.6 / 47.9 / 38.9 | 2.10 / 2.54 / 2.19 / 1.70 |
+| mtp, k=3 (`spec_v2`, before the RMS handoff) | 38.8 / 49.0 / 40.5 / 32.9 | 2.14 / 2.65 / 2.27 / 1.70 |
+| auto (k=1) | 65.2 / 66.7 / 61.2 / 53.5 | 1.87 / 1.94 / 1.88 / 1.50 |
+
+k=1 is the default (`DEFAULT_QWEN4_MTP_DRAFT_LEN`). A 3- or 4-token window costs 2x to 2.2x a decode token, and acceptance of the second and third draft falls fast, so longer drafts lose. `--spec auto` runs MTP for 12 steps, then falls back to the pipelined plain decode when MTP is slower per token than plain decode (18.9 ms, refreshed after 16 plain tokens). That is what happens on story_gen, where only 48% of drafts are accepted.
+
+Verdict: MTP k=1 is 20 to 25% faster than plain decode on 3 of the 4 prompts, and auto never loses. It is far from the THEORY.md target, because a 2-token window costs 1.41x a decode token where the bytes say 1.12x (2.53 GB against 2.26 GB).
+
+Batching. A batch step is one window over one row per active slot: projections, HC, router, MoE and the head run once over all rows with the same `T = n` kernels as verify, while GDN, PLE fusion and attention run per slot on its own state. Slots update their SSM state in place (no rollback without speculation), and each slot's KV is sized at admission. Every slot of batch 8 and batch 16 emits the tokens of the single-stream `--spec off` run of its prompt (8/8 and 16/16). Batch 8: aggregate decode 99.1 tok/s, end-to-end generation 35.2 tok/s, 18.9 s of prefill. Batch 16: 104.5, 37.3, 35.5 s. Peak RSS 1.9 / 2.3 GiB (weights are no-copy mmap). Prefill dominates end to end: it runs one slot at a time, and the two long_context prompts per 8 slots take about 14 of the 19 s.
+
+Prefill chunk size (`qwen4_pp_sweep.sh`, medians of 3 processes):
+
+| Chunk | pp128 | pp512 | pp2048 |
+| ---: | ---: | ---: | ---: |
+| 512 | 348.0 | 454.9 | 450.3 |
+| 1024 | 348.3 | 455.2 | 482.2 |
+| 2048 | 348.2 | 454.6 | 506.2 |
+
+The single-stream default is now 2048. Prompt-suite prefill went from 363 to 414 tok/s on code_refactor and from 395 to 439 on long_context, and all 4 prompts emit the same tokens with chunks of 512 and 2048. The scratch is about 0.3 MB per token, so at 2048 batch 16 failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory` under the 14 GiB wired limit. The batch engine therefore keeps 1024-token chunks (`LOOPY_QWEN4_BATCH_PREFILL_CHUNK`), and its slots still match single-stream output on every prompt.
+
+Short prompts are the weak spot of prefill: 32 tokens take 225 ms and 128 take 473 ms (`prefill_length_timing`). The stage profile at 32 tokens puts 50% in the MoE prefill GEMMs. Each expert gets 1 or 2 rows, but the GEMM still dequantizes 32-row tiles into threadgroup memory, at about 27 us per expert and layer against about 12 us for the decode GEMV path.
+
+### 2026-12-07 06:00 UTC: first full comparison against llama.cpp
+
+`bench/compare.py` has a Mac mode now. `--llama-stored-json` and `--llama-stored-batch N=PATH` take the llama.cpp side from the stored baselines in `bench/results/mac` instead of running llama.cpp, so the rounds only run loopy. `--batch-parity-ref single` checks every batch slot against the same engine's single-stream greedy output, because Greedy Parity against llama.cpp cannot pass on this model: llama.cpp leaves the f64 reference on every prompt, and loopy tracks the reference longer on 3 of 4. The job is `bench/mac/jobs/qwen4_compare.sh` (detached, under the GPU lock, 5 rounds). Results: `bench/results/mac/comparison_qwen4_mac.{md,json}`.
+
+The first 5-round run (`comparison_qwen4_mac_nowarm.{md,json}`) measured the page cache more than the engine: pp512 252.8, pp2048 208.1 and tg128 49.1 tok/s, against 455 / 506 / 53 in back-to-back runs. Running the exact synthetic command twice in a row gave pp2048 208.9 and then 506.0. Prompt runs showed the same pattern: the first process after a different workload was slow (long_context prefill 251 to 283 tok/s in some rounds, 438 in others). The cause is memory. The VM has 16 GiB, the GPU weights are 11.8 GiB of file-backed mmap pages, and the PLE table is another 10.7 GiB of the same file that gathers read at random. Each workload faults in its own PLE rows and pushes out expert pages that the next workload needs, and the GPU then faults those back from the SSD.
+
+Three changes came out of this:
+- The PLE gather is multi-threaded for 8 or more tokens (up to 8 threads, each token still computed by one thread, so the values are unchanged). A cold gather is bound by page faults, and this keeps several reads in flight.
+- The PLE table range gets `MADV_RANDOM`, so a fault does not read ahead into neighbouring rows nobody asked for.
+- `LOOPY_BENCH_WARM=1` (set by `qwen4_compare.sh`) runs every timed Metal Qwen4 prefill and prompt once untimed first. The comparison then measures the engine with its pages resident, which is also how the llama.cpp numbers were taken (llama-bench warm-up, server warm-up, repeated runs).
+
+I also tried `MADV_WILLNEED` on the weight chunks at load. The next prompt run got slower (short_qa prefill 106 tok/s against 123), so I dropped it.
+
+Warm comparison, 5 rounds, medians (tok/s):
+
+| Case | llama.cpp | loopy | ratio |
+| --- | ---: | ---: | ---: |
+| pp128 | 268.8 | 348.1 | 1.29x |
+| pp512 | 315.0 | 455.7 | 1.45x |
+| pp2048 | 474.3 | 506.2 | 1.07x |
+| tg128 | 43.6 | 49.4 | 1.13x |
+| tg256 | 43.5 | 53.9 | 1.24x |
+| prompt decode, off (short_qa / code_refactor / long_context / story_gen) | 43.6 / 44.3 / 43.4 / 43.4 (llama:none) | 53.9 / 53.1 / 50.4 / 53.6 | 1.16x to 1.24x |
+| prompt decode, MTP | 46.5 / 51.3 / 48.1 / 35.5 (llama:draft-mtp) | 65.2 / 66.5 / 61.1 / 51.5 | 1.27x to 1.45x |
+| prompt decode, auto | | 65.2 / 66.6 / 61.1 / 53.3 | 1.23x to 1.50x vs llama:none |
+| batch 8 aggregate decode | 79.1 | 99.1 | 1.25x |
+| batch 8 end-to-end generation | 37.7 | 36.8 | 0.97x |
+| batch 16 aggregate decode | 3.6 (llama.cpp thrashes at ctx 65536) | 103.9 | |
+
+Parity in this run: every loopy mode matches the f64 reference for all 128 tokens on short_qa and long_context, diverges at the near-tie at 107 on story_gen, and at token 0 on code_refactor (the prefill near-tie from 04:10). llama.cpp matches the reference on no prompt. All 40 batch-8 slots and all 80 batch-16 slots match loopy's single-stream output.
+
+tg128 (49.4) still trails tg256 (53.9) inside the full synthetic process, where it runs right after pp2048. It reaches 53.4 when it runs alone, so something left over from the pp2048 run costs about 200 ms. I have not found what yet.
+
+Verdict: loopy is ahead of llama.cpp on every single-stream number on this box, by 1.07x (pp2048) to 1.50x (auto decode on code_refactor), and it is more accurate. It is not 3x. Batch end-to-end ties llama.cpp because prefill runs one slot at a time. Decode reaches 121 GB/s, 61% of the 200 GB/s THEORY.md ceiling (88.7 tok/s), and MTP k=1 reaches 61 to 67 tok/s, where THEORY.md expects about 120 at 80% acceptance. The gap is the verify window: 2 tokens cost 1.41x one token, where the bytes say 1.12x.

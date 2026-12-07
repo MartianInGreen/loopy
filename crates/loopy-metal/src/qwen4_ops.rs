@@ -1136,6 +1136,10 @@ pub fn qwen4_rope_inv_freq(rope_dim: usize, theta: f32) -> Vec<f32> {
 /// dequantizes the 16 selected 128-wide rows of `per_layer_token_embd.weight` straight from the
 /// GGUF mmap into a `[T][2048]` f32 destination (head h at `h * 128`). The table never goes to
 /// the GPU. Same rows and values as `PleHasher::gather_ple_rows_f32`.
+/// Gathers of at least this many tokens use several threads.
+const PLE_PAR_MIN_TOK: usize = 8;
+const PLE_MAX_THREADS: usize = 8;
+
 pub struct Qwen4PleGather {
     gguf: Arc<GgufFile>,
     hasher: PleHasher,
@@ -1175,6 +1179,14 @@ impl Qwen4PleGather {
             }
             None => None,
         };
+        // Gathers hit random rows, so readahead around a fault only pulls in pages nobody reads
+        // and pushes weight pages out of the page cache.
+        let n_bytes = n_rows as usize * row_bytes;
+        let data = gguf.gguf_data_slice();
+        if table_offset + n_bytes <= data.len() {
+            // Safety: the range is inside the GGUF mapping, which `gguf` keeps alive.
+            unsafe { crate::mmap_advise(data.as_ptr().add(table_offset), n_bytes, crate::MmapAdvice::Random) };
+        }
         Ok(Self {
             gguf,
             hasher,
@@ -1205,7 +1217,6 @@ impl Qwen4PleGather {
         out: &mut [f32],
     ) -> Result<(), MetalError> {
         let dim = self.output_dim();
-        let hd = self.hasher.head_dim();
         if out.len() < n_tok * dim {
             return Err(invalid(format!("PLE gather: out has {} floats, needs {}", out.len(), n_tok * dim)));
         }
@@ -1216,19 +1227,46 @@ impl Qwen4PleGather {
                 token_history.len()
             )));
         }
-        let data = self.gguf.gguf_data_slice();
         let n_heads = self.hasher.n_heads();
-        let mut rows = [0u64; 64];
-        let rows = &mut rows[..n_heads];
-        for t in 0..n_tok {
+        let mut rows = vec![0u64; n_tok * n_heads];
+        for (t, tok_rows) in rows.chunks_mut(n_heads).enumerate() {
             self.hasher
-                .hash_position(token_history, start_pos + t, rows)
+                .hash_position(token_history, start_pos + t, tok_rows)
                 .map_err(|e| invalid(format!("PLE hash: {e}")))?;
-            let tok_out = &mut out[t * dim..(t + 1) * dim];
-            for (h, &row) in rows.iter().enumerate() {
-                if row >= self.n_rows {
-                    return Err(invalid(format!("PLE row {row} >= table rows {}", self.n_rows)));
-                }
+            if let Some(&row) = tok_rows.iter().find(|&&r| r >= self.n_rows) {
+                return Err(invalid(format!("PLE row {row} >= table rows {}", self.n_rows)));
+            }
+        }
+        // The rows are random 4 KiB pages of a 10.7 GiB table that mostly sits on the SSD, so a
+        // cold gather is page-fault bound. Several threads keep several reads in flight; every
+        // token is still computed by exactly one thread, so the values do not change.
+        let out = &mut out[..n_tok * dim];
+        let threads = if n_tok >= PLE_PAR_MIN_TOK {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(PLE_MAX_THREADS).min(n_tok)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            return self.gather_rows(&rows, out);
+        }
+        let per = n_tok.div_ceil(threads);
+        std::thread::scope(|sc| {
+            let jobs: Vec<_> = out
+                .chunks_mut(per * dim)
+                .zip(rows.chunks(per * n_heads))
+                .map(|(o, r)| sc.spawn(move || self.gather_rows(r, o)))
+                .collect();
+            jobs.into_iter().try_for_each(|j| j.join().unwrap_or_else(|_| Err(invalid("PLE gather thread panicked".into()))))
+        })
+    }
+
+    /// Dequantizes the hashed `rows` (`n_heads` per token) into `out` (`output_dim()` per token).
+    fn gather_rows(&self, rows: &[u64], out: &mut [f32]) -> Result<(), MetalError> {
+        let data = self.gguf.gguf_data_slice();
+        let hd = self.hasher.head_dim();
+        let n_heads = self.hasher.n_heads();
+        for (tok_rows, tok_out) in rows.chunks(n_heads).zip(out.chunks_mut(self.output_dim())) {
+            for (h, &row) in tok_rows.iter().enumerate() {
                 let off = self.table_offset + row as usize * self.row_bytes;
                 dequantize_row(self.ty, &data[off..off + self.row_bytes], &mut tok_out[h * hd..(h + 1) * hd])
                     .map_err(|e| invalid(format!("PLE dequant: {e}")))?;

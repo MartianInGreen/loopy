@@ -11,7 +11,7 @@ pub mod qwen4_ops;
 /// Qwen4 weight kernels (agent QUANT). See docs/qwen4_metal_port.md.
 pub mod qwen4_quant;
 
-pub use buffer::{align_down, align_up, BufferView, MetalBuffer, MmapWeightBacking};
+pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, MmapAdvice, MmapWeightBacking};
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, ProfileReport, StageStats};
 pub use device::{MetalDevice, ResidencySet};
 pub use error::MetalError;

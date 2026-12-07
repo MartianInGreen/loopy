@@ -385,6 +385,7 @@ def run_single_stream_suite(
     skip_prompts: bool,
     loopy_only: bool,
     baseline_refs: dict[str, dict[str, Any]],
+    llama_stored: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     has_assistant = assistant_path is not None and assistant_path.exists()
     prompt_ids = [p["id"] for p in prompts]
@@ -435,6 +436,27 @@ def run_single_stream_suite(
             }
         )
 
+    if llama_stored is not None:
+        # Stored llama.cpp runs (Mac mode): every recorded sample counts as one llama round.
+        if not skip_synthetic:
+            for key, row in (llama_stored.get("synthetic") or {}).items():
+                n = int(row.get("n_prompt", 0)) + int(row.get("n_gen", 0))
+                for tps in row.get("samples_tok_s") or [row.get("tok_per_sec", 0.0)]:
+                    record_synthetic("llama", {key: {"tok_per_sec": tps, "wall_ms": 1000.0 * n / max(tps, 1e-9)}})
+        stored_rows: dict[str, list[dict[str, Any]]] = {}
+        if not skip_prompts:
+            for mode in llama_modes:
+                runs = (((llama_stored.get("modes") or {}).get(mode) or {}).get("runs_by_length") or {}).get(str(max_tokens)) or []
+                rows = []
+                for row in runs:
+                    row = dict(row)
+                    if not isinstance(row.get("prompt_token_ids"), list):
+                        row["prompt_token_ids"] = (baseline_refs.get(row.get("id"), {}) or {}).get("prompt_token_ids", [])
+                    record_prompt_run(f"llama:{mode}", row)
+                    rows.append(row)
+                stored_rows[f"llama:{mode}"] = rows
+        raw_rounds.append({"round": 0, "order": "stored_llama", "prompts": stored_rows})
+
     for r in range(1, rounds + 1):
         print(f"\n=== [{suite_name}] Interleaved Round {r}/{rounds} ===", file=sys.stderr)
         round_rec: dict[str, Any] = {
@@ -442,7 +464,7 @@ def run_single_stream_suite(
             "order": "llama_first" if r % 2 == 1 else "loopy_first",
         }
         engines = ["llama", "loopy"] if r % 2 == 1 else ["loopy", "llama"]
-        if loopy_only:
+        if loopy_only or llama_stored is not None:
             engines = ["loopy"]
 
         if not skip_synthetic:
@@ -472,7 +494,7 @@ def run_single_stream_suite(
                     round_rec["loopy_synthetic"] = o_syn
 
         if not skip_prompts:
-            l_items = [("llama", m) for m in llama_modes]
+            l_items = [("llama", m) for m in llama_modes] if llama_stored is None else []
             o_items = [("loopy", s) for s in loopy_specs]
             schedule: list[tuple[str, str]] = []
             max_len = max(len(l_items), len(o_items))
@@ -627,6 +649,7 @@ def run_batch_suite(
     loopy_only: bool,
     baseline_refs: dict[str, dict[str, Any]],
     fallback_refs: dict[str, list[int]] | None = None,
+    llama_stored: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     samples: dict[str, list[dict[str, Any]]] = {}
     raw_rounds: list[dict[str, Any]] = []
@@ -637,11 +660,14 @@ def run_batch_suite(
     # 3029-token long_context prompt ran out of room after about 43 generated tokens, so llama.cpp
     # generated fewer tokens than loopy and Ollama in the same batch.
     ctx_total = batch_size * ctx_size
+    if llama_stored is not None:
+        for run in llama_stored.get("runs") or []:
+            samples.setdefault(llama_label, []).append(run)
 
     for r in range(1, rounds + 1):
         print(f"\n=== [batch={batch_size}] Interleaved Round {r}/{rounds} ===", file=sys.stderr)
         engines = ["llama", "loopy"] if r % 2 == 1 else ["loopy", "llama"]
-        if loopy_only:
+        if loopy_only or llama_stored is not None:
             engines = ["loopy"]
         round_rec: dict[str, Any] = {"round": r, "order": engines}
 
@@ -830,6 +856,57 @@ def append_prompts_md(lines: list[str], title: str, prompt_table: dict[str, Any]
     lines.append("")
 
 
+def single_stream_refs(summary: dict[str, Any], label: str) -> dict[str, list[int]]:
+    """Token ids of the first round that has single-stream rows for `label`."""
+    for rnd in summary.get("raw_rounds") or []:
+        rows = (rnd.get("prompts") or {}).get(label) or []
+        refs = {r["id"]: [int(t) for t in r.get("token_ids") or []] for r in rows if r.get("id")}
+        if refs:
+            return refs
+    return {}
+
+
+def rescore_batch_parity_single(summary: dict[str, Any]) -> None:
+    """Slot parity against each engine's own single-stream greedy output: loopy slots against
+    `loopy:off`, llama.cpp slots against `llama:none`. Used when llama.cpp itself is not the
+    parity target (Mac mode, where it diverges from the f64 reference)."""
+    refs = {"loopy": single_stream_refs(summary, "loopy:off"), "llama": single_stream_refs(summary, "llama:none")}
+    max_tokens = int(summary.get("max_tokens") or 128)
+    for batch in summary.get("batches") or ([summary["batch"]] if summary.get("batch") else []):
+        all_ok = True
+        for label, st in (batch.get("modes") or {}).items():
+            ref_map = refs.get(label.split(":", 1)[0]) or {}
+            passed = total = 0
+            first_fail = None
+            for rnd in batch.get("raw_rounds") or []:
+                entry = rnd.get(label)
+                if not entry:
+                    continue
+                for stream in entry.get("streams", []):
+                    pid = stream.get("prompt_id")
+                    ref_ids = ref_map.get(pid, [])[:max_tokens]
+                    if not ref_ids:
+                        continue
+                    got = [int(t) for t in (stream.get("token_ids") or [])]
+                    total += 1
+                    p = check_token_parity(got, ref_ids[: len(got)] if len(ref_ids) >= len(got) else ref_ids)
+                    if p["exact_match"]:
+                        passed += 1
+                    elif first_fail is None:
+                        first_fail = {"slot": stream.get("slot"), "prompt_id": pid, **p}
+            st["slot_parity"] = {
+                "reference": "own single-stream greedy",
+                "passed_slots": passed,
+                "total_slots": total,
+                "all_pass": total > 0 and passed == total,
+                "first_failure": first_fail,
+            }
+            if label.startswith("loopy:") and not st["slot_parity"]["all_pass"]:
+                all_ok = False
+        batch["all_loopy_batch_parity_pass"] = all_ok
+    summary["batch_parity_reference"] = "single"
+
+
 def build_markdown_report(summary: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append("# loopy vs llama.cpp Benchmark Comparison")
@@ -879,6 +956,12 @@ def build_markdown_report(summary: dict[str, Any]) -> str:
         bsz = batch["batch_size"]
         lines.append(f"## Concurrent Batch-{bsz} Throughput (Median Across Interleaved Rounds)")
         lines.append("")
+        if summary.get("batch_parity_reference") == "single":
+            lines.append(
+                "Slot parity compares every slot with the same engine's single-stream greedy output "
+                "(`loopy:off`, `llama:none`)."
+            )
+            lines.append("")
         lines.append(
             "| Engine | Slots | Total Wall (ms) | Aggregate Decode (tok/s) | E2E Gen (tok/s) | Aggregate Total (tok/s) | Per-Stream Decode (tok/s) | Mean TTFT (ms) | Eff GB/s | Peak RSS (GB) | Slot Parity |"
         )
@@ -954,6 +1037,8 @@ def rescore(args: argparse.Namespace) -> int:
         print("no usable precision reference; nothing to rescore", file=sys.stderr)
         return 1
     attach_precision_reference(summary, ref, args.near_tie)
+    if args.batch_parity_ref == "single":
+        rescore_batch_parity_single(summary)
     out_json = args.rescore.with_suffix(".rescored.json")
     out_md = args.rescore.with_suffix(".rescored.md")
     md_text = build_markdown_report(summary)
@@ -1051,6 +1136,13 @@ def main() -> int:
         help="Reference margin (logits) below which a divergence counts as a near-tie",
     )
     parser.add_argument(
+        "--batch-parity-ref",
+        choices=["baseline", "single"],
+        default="baseline",
+        help="Batch slot parity reference: the llama.cpp baseline greedy tokens (default) or each "
+        "engine's own single-stream greedy output (single)",
+    )
+    parser.add_argument(
         "--rescore",
         type=Path,
         default=None,
@@ -1062,6 +1154,19 @@ def main() -> int:
     parser.add_argument("--skip-batch", action="store_true")
     parser.add_argument("--skip-q2", action="store_true")
     parser.add_argument("--loopy-only", action="store_true")
+    parser.add_argument(
+        "--llama-stored-json",
+        type=Path,
+        default=None,
+        help="Use stored llama.cpp single-stream runs (synthetic, modes) from this baseline JSON "
+        "instead of running llama.cpp (Mac mode); it also serves as --baseline-json",
+    )
+    parser.add_argument(
+        "--llama-stored-batch",
+        nargs="+",
+        default=[],
+        help="Stored llama.cpp batch runs as N=PATH (e.g. 8=bench/results/mac/llama_..._batch8_ctx4096.json)",
+    )
     parser.add_argument(
         "--out-md",
         type=Path,
@@ -1109,7 +1214,19 @@ def main() -> int:
     has_assistant = assistant_path is not None and assistant_path.exists()
     has_mtp = has_assistant or builtin_mtp
 
+    llama_stored = None
+    if args.llama_stored_json is not None:
+        with open(args.llama_stored_json, "r", encoding="utf-8") as f:
+            llama_stored = json.load(f)
+    llama_stored_batch: dict[int, dict[str, Any]] = {}
+    for item in args.llama_stored_batch:
+        n_s, path_s = item.split("=", 1)
+        with open(path_s, "r", encoding="utf-8") as f:
+            llama_stored_batch[int(n_s)] = json.load(f)
+
     baseline_json_path: Path | None = args.baseline_json
+    if baseline_json_path is None and args.llama_stored_json is not None:
+        baseline_json_path = args.llama_stored_json
     if baseline_json_path is None and is_gemma_model:
         baseline_json_path = REPO_ROOT / "bench/results/llama_baseline.json"
 
@@ -1126,6 +1243,9 @@ def main() -> int:
         if args.loopy_only:
             return []
         out = []
+        if llama_stored is not None:
+            stored_modes = set((llama_stored.get("modes") or {}).keys())
+            return [m for m in parse_csv_or_list(raw) if m in stored_modes]
         for m in parse_csv_or_list(raw):
             if m in ("draft-mtp", "mtp") and not has_mtp:
                 print("WARNING: assistant GGUF missing and --builtin-mtp not set; skipping llama draft-mtp", file=sys.stderr)
@@ -1181,6 +1301,7 @@ def main() -> int:
         skip_prompts=args.skip_prompts,
         loopy_only=args.loopy_only,
         baseline_refs=baseline_refs,
+        llama_stored=llama_stored,
     )
 
     # Extract live single-stream reference tokens (llama:none preferred, else loopy:off)
@@ -1214,6 +1335,7 @@ def main() -> int:
                 loopy_only=args.loopy_only,
                 baseline_refs=baseline_refs,
                 fallback_refs=live_single_refs,
+                llama_stored=llama_stored_batch.get(batch_size),
             )
         )
 
@@ -1276,6 +1398,14 @@ def main() -> int:
     attach_precision_reference(
         summary, load_precision_reference(args.precision_reference, args.model), args.near_tie
     )
+    if args.batch_parity_ref == "single" and batch_results:
+        rescore_batch_parity_single(summary)
+        batch_ok = all(b["all_loopy_batch_parity_pass"] for b in batch_results)
+        all_parity_ok = main_res["all_loopy_greedy_parity_pass"] and batch_ok and (
+            q2_res is None or q2_res["all_loopy_greedy_parity_pass"]
+        )
+        summary["all_q4_greedy_parity_pass"] = main_res["all_loopy_greedy_parity_pass"] and batch_ok
+        summary["all_loopy_greedy_parity_pass"] = all_parity_ok
 
     md_text = build_markdown_report(summary)
     args.out_md.parent.mkdir(parents=True, exist_ok=True)
