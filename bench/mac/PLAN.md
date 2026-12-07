@@ -570,3 +570,54 @@ Interference check, one binary, each track's knobs switched off as the control:
 The decode control turns off `LOOPY_QWEN4_HC_XN` and `LOOPY_Q4_GRIDC`, the prefill control sets `LOOPY_QWEN4_MOE_V1=1 LOOPY_Q4Q_GEMM_TILE=0 LOOPY_QWEN4_HC_NARROW=0`. Both tracks' gains carry over unchanged. The one number that moved is MTP on code_refactor, 63.8 against 70.4 in the decode branch. That is not interference: the prefill branch changed code_refactor's tokens (it now matches f64 for all 128), and MTP accepts 1.75 tokens per step on the new text against 1.94 on the old. Both controls show the same 1.75.
 
 Batch on the merged tree (CLI, `merge_gates_batch`): batch 8 aggregate decode 101.5 tok/s, end-to-end generation 40.8, prefill 15.1 s, decode 10.0 s. Batch 16: 114.0, 39.8, 33.6 s, 17.8 s.
+
+### 2026-12-07 09:35 UTC: batch climb, round 1
+
+Targets: batch 8 aggregate decode of 237 tok/s (3x llama.cpp's 79.1) and end-to-end generation well above llama.cpp's 37.7 tok/s at batch 8 and 16, with every slot still emitting its single-stream tokens.
+
+Starting point on the merged tree. `batch_step_bench` (new, one decode step over all slots after prefill, 24 steps): batch 8 step 73.8 ms GPU (107.7 tok/s), batch 16 126 ms GPU and 135 ms wall. CLI (`merge_gates_batch`): batch 8 aggregate decode 101.5 tok/s, end-to-end 40.8, prefill 15.1 s; batch 16 114.0, 39.8, 33.6 s.
+
+Class bench over the 40 trunk layers, GPU ms (`LOOPY_CB_CLASSES`, barriers on):
+
+| Rows | HC (hcx) | projections | out + HcCombine | router | MoE grouped | MoE per token | lm head |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 15.1 | 10.1 | 7.8 | 2.2 | 25.8 | 25.7 | 4.5 |
+| 16 | 25.2 | 19.3 | 12.9 | 3.3 | 43.6 | | 8.6 |
+
+Nearly everything scales with the row count. A batch step is compute bound in the per-lane f32 FMA kernels, not bound by weight reads. The kernels have to stay the decode kernels (same per-lane order, same butterfly) or slots stop matching single-stream, so MMA tiles are out. Each experiment below is checked for identical bits by the kernel suites and the batch parity job.
+
+Experiments, one at a time:
+
+| Change | Measure | Before | After | Verdict |
+| --- | --- | ---: | ---: | --- |
+| Grouped MoE token group sized to each expert's entry count, IQ grid from constant memory (`LOOPY_Q4_GROUPED_FIT`) | MoE grouped, 8 / 16 rows | 25.8 / 43.6 | 21.2 / 38.9 | accepted (d6c01d6) |
+| Per-lane epilogue on gemv_multi with HcCombine, hc_down_xn, hc_up_xn (`LOOPY_Q4_PAR_EPI`) | out / HC, 8 rows | 7.8 / 15.2 | 6.1 / 14.6 | accepted, windows of 8+ rows only (c655a60) |
+| Same epilogue on plain projections | projections, 8 rows | 10.1 | 11.1 | rejected: slower |
+| Same epilogue on grouped MoE gate/up | MoE grouped | | slower | rejected |
+| hc_down_xn rows per half 1 / 2 / 4 (`LOOPY_QWEN4_HC_XN_BIG`) | HC, 8 rows; 16 rows | 15.1; 25.2 | 13.8 / 16.7; 22.6 / 29.4 | 2 accepted (fcdc5bb) |
+| Per-token MoE kernels for batch windows (`LOOPY_QWEN4_MOE_TOKEN_MAX=16`) | MoE, 8 rows | 21.2 grouped | 25.7 | rejected: slower than grouped once grouped fits |
+| IQ grids as float4 rows plus sign-mask tables in constant memory | MoE per token 1 row; grouped 8 rows | 4.27; 21.25 | 11.67; 58.4 | rejected: same bits, 2.7x slower (constant reads with divergent indices serialize) |
+| PLE rows of a batch step gathered on up to 8 threads (`LOOPY_QWEN4_PAR_GATHER`) | CPU before submit | | | accepted (6b72596), measured only inside the combined A/B below |
+
+Combined, `batch_step_bench` A/B in one binary (`batch_ab.sh`, A = every knob above off, A B A): batch 8 step 74.5 to 66.0 ms GPU, 106.8 to 120.1 tok/s, token hash 1add4d0679699fa2 on both sides. Batch 16 with the bench prompts (two long_context slots per 8) did not move, 126.9 against 126.85 ms. Batch 16 on short prompts only (short_qa, story_gen, code_refactor): 118.7 to 114.3 ms, 133.9 to 139.1 tok/s, hash bcac079f109b95dd on both sides. Class bench at 8 rows with everything on: HC 12.9, out 6.6, MoE grouped 21.3.
+
+Identical-prompt prefill sharing (ec7401f, `LOOPY_QWEN4_BATCH_SHARE`). When an admitted prompt equals one already prefilled in the same admission round, the slot gets a byte copy of the donor slot's recurrent state, attention caches, history and position. The bench feeds each of its 4 prompts to 2 slots at batch 8 and to 4 at batch 16, so this is a best case for it. A server with distinct prompts gets none of it. I report both numbers.
+
+CLI on the final tree (`bg1`, same binary, spec off, 128 tokens per slot):
+
+| Run | batch 8 decode | batch 8 e2e | batch 8 prefill | batch 16 decode | batch 16 e2e | batch 16 prefill | slots matching |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| all knobs off | 100.7 | 37.4 | 17.3 s | 112.3 | 40.5 | 32.5 s | 8/8, 16/16 |
+| kernels on, no sharing | 111.8 | 37.9 | 18.0 s | 112.1 | 40.7 | 32.1 s | 8/8, 16/16 |
+| default (sharing on) | 112.6 | 61.5 | 7.6 s | 115.0 | 79.7 | 8.0 s | 8/8, 16/16 |
+| llama.cpp | 79.1 | 37.7 | | | | | |
+
+Mean TTFT with sharing: 2.4 s at both sizes, against 4.7 and 6.9 s without. The CLI batch 8 decode figure is noisy: two later runs of the same binary and settings gave 112.8 and 101.0 (decode 9.0 against 10.1 s), so the step A/B above is the number to trust for the kernels.
+
+No regressions elsewhere (`bg1`): `dec_tg` tg128 alternating 5 runs, control (every knob off) 55.4 / 55.4 / 55.7 / 56.0 after a cold first run, default 55.6 / 55.3 / 55.4 / 55.4 / 55.6. `pp_ab` pp40 296.4 to 295.7, pp128 487.4 to 486.7 (3 and 4 runs). Neither path reaches the changed code at its defaults except short exact prefills, and those keep their bits.
+
+Gates on the final tree: `qwen4_quant_test` 19/19, `qwen4_ops_test` 15/15. off, mtp1 and auto give the same tokens on all 4 prompts, f64 agreement unchanged (short_qa 92, code_refactor 128, long_context 128, story_gen 107). MTP decode 68.1 / 61.9 / 63.8 / 51.3 tok/s, auto 69.1 / 64.0 / 64.9 / 54.8, in line with the merge. Batch 8 and 16 slots match single-stream in every run above.
+
+Rejected: batch prefill chunk 2048 (`LOOPY_QWEN4_BATCH_PREFILL_CHUNK=2048`, `ch_b1` and `ch_b2`). Both runs failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory` before batch 8 finished. The weights take 11.8 GiB of the 14 GiB wired limit, and the 2048-token scratch (about 0.3 MB per token) plus 8 slots' caches does not fit. The two 1024 controls gave batch 8 prefill 19.1 and 19.7 s.
+
+Where batch 8 stands: 120 tok/s on the step bench, 112 in the CLI, 1.4x llama.cpp's 79.1 and half the 237 target. At 66 ms a step does about 48 GFLOP of weight FMAs (about 3B active parameters times 8 rows), roughly 0.7 TFLOPS. The GEMV-style kernels spend most of it on x loads and per-lane FMAs, and they cannot become MMA tiles without changing the summation order away from single-stream. End-to-end without sharing is 37.9 at batch 8, the same as llama.cpp, because prefill (18 s for 7366 prompt tokens, 409 tok/s) is two thirds of the run.
