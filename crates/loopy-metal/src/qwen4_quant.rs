@@ -378,6 +378,18 @@ fn gemm_tile_override() -> Option<u32> {
     *V.get_or_init(|| std::env::var("LOOPY_Q4Q_GEMM_TILE").ok().and_then(|v| v.trim().parse().ok()))
 }
 
+/// Prefill GEMM tile for a matrix of `rows` outputs over `n_tok` tokens (`LOOPY_Q4Q_GEMM_TILE`
+/// overrides it). Wide token tiles only pay off when the row tiles alone fill the GPU.
+fn gemm_auto_tile(rows: u32, n_tok: u32) -> u32 {
+    if rows < 1024 || n_tok <= 32 {
+        0
+    } else if n_tok >= 128 {
+        5
+    } else {
+        3
+    }
+}
+
 /// Rows per half of `hc_down`.
 const HC_DOWN_R: u32 = 4;
 /// Output columns per threadgroup of `hc_up_collapse` (one per half).
@@ -1067,7 +1079,7 @@ impl Qwen4QuantKernels {
         n_tok: u32,
         epi: &Q4Epilogue,
     ) -> Result<(), MetalError> {
-        let tile = gemm_tile_override().unwrap_or(0);
+        let tile = gemm_tile_override().unwrap_or_else(|| gemm_auto_tile(mat.rows, n_tok));
         self.gemm_prefill_tiled(cmd, mat, x, x_stride, n_tok, epi, tile)
     }
 

@@ -310,3 +310,19 @@ Gates (`bench/mac/jobs/prefill_gates.sh moe2_gates`): both kernel suites pass, i
 - short_qa now diverges at 92, where the reference margin is 0.097 (rank 1, a near-tie).
 
 Teacher-forced agreement (`loopy reference --teacher-force`, f64, those two prompts): base 128 + 127, MoE v2 127 + 128. The total does not drop, and the one remaining miss is a near-tie instead of a 1.26-logit error. Accepted with gv = 4.
+
+### 2026-12-07 07:14 UTC: dense prefill GEMM tile by shape
+
+`gemm_prefill` now picks the `q4q_gemm_pf` tile from the matrix: 32 rows x 128 tokens with 256 threads when rows >= 1024 and the window has 128+ rows, 32 x 64 with 128 threads for 33 to 127 rows, and the original 32 x 32 kernel for small matrices (ba, router, indexer k) and windows of 32 or fewer. Every tile gives the bits of the original kernel (`gemm_prefill_tiles_bitwise`), so tokens cannot change. `LOOPY_Q4Q_GEMM_TILE=<n>` forces one tile. qkvz at T = 512 goes from 6.8 to 6.0 ms (3.8 to 4.3 TFLOPS).
+
+Engine A/B (`tile_ab`, A forces tile 0, both sides with the split hc_down off, tok/s):
+
+| Case | A median (6) | B median (5) | B/A |
+| --- | ---: | ---: | ---: |
+| pp40 | 267.7 | 272.9 | 1.019 |
+| pp128 | 450.4 | 465.7 | 1.034 |
+| pp512 | 518.3 | 540.2 | 1.042 |
+| pp2048 | 521.4 | 535.6 | 1.027 |
+
+Every B run beats its neighbouring A runs. Accepted.
+
