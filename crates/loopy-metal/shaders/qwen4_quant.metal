@@ -2502,23 +2502,24 @@ kernel void q4q_moe_prefill_down(
 // on it, see below) and sorts every expert into one class by its pair count c (the shared
 // expert, e = 256, has c = n_tok):
 //   c <= gv_max:  GEMV class, the decode core over groups of Q4Q_NT pairs (one list entry);
-//   otherwise:    floor(c / 32) MMA tiles of 32 pairs, and the remainder r goes to one more
-//                 tile of 32 (r > 16), of 16 (8 < r <= 16) or of 8 (0 < r <= 8).
+//   otherwise:    with use64, floor(c / 64) MMA tiles of 64 pairs (one more if c % 64 > 48;
+//                 routed experts only), then on what is left floor(r / 32) tiles of 32, and the
+//                 remainder goes to one more tile of 32 (> 16), of 16 (9..16) or of 8 (1..8).
 // Every MMA tile width uses the same K order (q4q_gemm_loop_g), so a pair's result does not
 // depend on its tile or its position in it; the GEMV class is per expert. The plan also writes
-// the indirect dispatch arguments of the 8 kernels that follow (gate_up and down x 4 classes).
+// the indirect dispatch arguments of the 10 kernels that follow (gate_up and down x 5 classes).
 // Layout (u32): [0] n_tok, [1] n_pairs, [4 + e] count, [4 + 257 + e] pair offset,
-//   [Q4Q_P2_ARGS + 4 * i] indirect args (x, y, z) of kernel i: 0..3 gate_up gemv/32/16/8,
-//   4..7 down gemv/32/16/8, [Q4Q_P2_NT + c] tiles of class c (c = 0 gemv, 1 = 32, 2 = 16, 3 = 8),
-//   [Q4Q_P2_PAIRS + i] pair entries, then the lists: gemv experts [257], tiles32 [max32][2],
-//   tiles16 [257][2], tiles8 [257][2] with max32 = p.max32.
+//   [Q4Q_P2_ARGS + 4 * i] indirect args (x, y, z) of kernel i: 0..4 gate_up gemv/32/16/8/64,
+//   5..9 down gemv/32/16/8/64, [Q4Q_P2_NT + c] tiles of class c (c = 0 gemv, 1 = 32, 2 = 16,
+//   3 = 8, 4 = 64), [Q4Q_P2_PAIRS + i] pair entries, then the lists: gemv experts [257],
+//   tiles32 [max32][2], tiles16 [257][2], tiles8 [257][2], tiles64 [max32][2], max32 = p.max32.
 // ============================================================================
 
 #define Q4Q_P2_CNT 4u
 #define Q4Q_P2_OFF (4u + 257u)
 #define Q4Q_P2_ARGS (4u + 514u)
-#define Q4Q_P2_NT (Q4Q_P2_ARGS + 32u)
-#define Q4Q_P2_PAIRS (Q4Q_P2_NT + 4u)
+#define Q4Q_P2_NT (Q4Q_P2_ARGS + 40u)
+#define Q4Q_P2_PAIRS (Q4Q_P2_NT + 8u)
 
 struct Q4qPlan2Params {
     uint n_tok;
@@ -2529,7 +2530,35 @@ struct Q4qPlan2Params {
     uint gu_x_mma;
     uint dn_x_gv;  // grid x of the down kernels (gemv: d / 16, mma: d / 32)
     uint dn_x_mma;
+    uint use64;    // routed experts with 49+ pairs left take tiles of 64
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
+
+// Tiles of each class for an expert with c pairs: n[0] gemv, n[1] 32, n[2] 16, n[3] 8, n[4] 64.
+inline void q4q_p2_split(uint c, bool routed, constant Q4qPlan2Params& p, thread uint* n) {
+    for (uint i = 0u; i < 5u; ++i) n[i] = 0u;
+    if (c == 0u) return;
+    if (c <= p.gv_max) {
+        n[0] = 1u;
+        return;
+    }
+    uint r = c;
+    if (p.use64 != 0u && routed) {
+        n[4] = r / 64u;
+        r = r % 64u;
+        if (r > 48u) {
+            n[4] += 1u;
+            r = 0u;
+        }
+    }
+    n[1] = r / 32u;
+    r = r % 32u;
+    if (r > 16u) n[1] += 1u;
+    else if (r > 8u) n[2] = 1u;
+    else if (r > 0u) n[3] = 1u;
+}
 
 inline uint q4q_p2_list(uint n_tok, uint c, uint max32) {
     uint base = Q4Q_P2_PAIRS + n_tok * 9u;
@@ -2538,6 +2567,8 @@ inline uint q4q_p2_list(uint n_tok, uint c, uint max32) {
     if (c == 1u) return base;
     base += 2u * max32;
     if (c == 2u) return base;
+    base += 2u * 257u;
+    if (c == 3u) return base;
     return base + 2u * 257u;
 }
 
@@ -2550,8 +2581,7 @@ kernel void q4q_moe_plan2(
     threadgroup atomic_uint cnt[257];
     threadgroup atomic_uint cursor[257];
     threadgroup uint off[257];
-    threadgroup uint toff[4][257];
-    threadgroup uint ntiles[4];
+    threadgroup uint toff[5][257];
     uint n_pairs = p.n_tok * p.top_k;
     for (uint e = tid; e < 257u; e += 1024u) {
         atomic_store_explicit(&cnt[e], e == 256u ? p.n_tok : 0u, memory_order_relaxed);
@@ -2564,32 +2594,23 @@ kernel void q4q_moe_plan2(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint o = 0u;
-        uint nt[4] = {0u, 0u, 0u, 0u};
+        uint nt[5] = {0u, 0u, 0u, 0u, 0u};
         for (uint e = 0u; e < 257u; ++e) {
             uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
             off[e] = o;
             o += c;
-            uint n32 = 0u, n16 = 0u, n8 = 0u, ngv = 0u;
-            if (c > 0u && c <= p.gv_max) {
-                ngv = 1u;
-            } else if (c > 0u) {
-                n32 = c / 32u;
-                uint r = c % 32u;
-                if (r > 16u) n32 += 1u;
-                else if (r > 8u) n16 = 1u;
-                else if (r > 0u) n8 = 1u;
+            uint n[5];
+            q4q_p2_split(c, e < 256u, p, n);
+            for (uint k = 0u; k < 5u; ++k) {
+                toff[k][e] = nt[k];
+                nt[k] += n[k];
             }
-            toff[0][e] = nt[0]; nt[0] += ngv;
-            toff[1][e] = nt[1]; nt[1] += n32;
-            toff[2][e] = nt[2]; nt[2] += n16;
-            toff[3][e] = nt[3]; nt[3] += n8;
         }
-        for (uint c = 0u; c < 4u; ++c) ntiles[c] = nt[c];
         plan[0] = p.n_tok;
         plan[1] = n_pairs;
         plan[2] = 0u;
         plan[3] = 0u;
-        for (uint c = 0u; c < 4u; ++c) {
+        for (uint c = 0u; c < 5u; ++c) {
             plan[Q4Q_P2_NT + c] = nt[c];
             uint gx = c == 0u ? p.gu_x_gv : p.gu_x_mma;
             uint dx = c == 0u ? p.dn_x_gv : p.dn_x_mma;
@@ -2597,10 +2618,10 @@ kernel void q4q_moe_plan2(
             plan[Q4Q_P2_ARGS + 4u * c + 1u] = nt[c];
             plan[Q4Q_P2_ARGS + 4u * c + 2u] = 1u;
             plan[Q4Q_P2_ARGS + 4u * c + 3u] = 0u;
-            plan[Q4Q_P2_ARGS + 16u + 4u * c + 0u] = nt[c] > 0u ? dx : 0u;
-            plan[Q4Q_P2_ARGS + 16u + 4u * c + 1u] = nt[c];
-            plan[Q4Q_P2_ARGS + 16u + 4u * c + 2u] = 1u;
-            plan[Q4Q_P2_ARGS + 16u + 4u * c + 3u] = 0u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 0u] = nt[c] > 0u ? dx : 0u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 1u] = nt[c];
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 2u] = 1u;
+            plan[Q4Q_P2_ARGS + 20u + 4u * c + 3u] = 0u;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2616,27 +2637,33 @@ kernel void q4q_moe_plan2(
         plan[Q4Q_P2_CNT + e] = atomic_load_explicit(&cnt[e], memory_order_relaxed);
         plan[Q4Q_P2_OFF + e] = off[e];
         uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-        if (c == 0u) continue;
-        if (c <= p.gv_max) {
+        uint n[5];
+        q4q_p2_split(c, e < 256u, p, n);
+        if (n[0] != 0u) {
             plan[q4q_p2_list(p.n_tok, 0u, p.max32) + toff[0][e]] = e;
             continue;
         }
-        uint n32 = c / 32u;
-        uint r = c % 32u;
-        if (r > 16u) { n32 += 1u; r = 0u; }
-        device uint* l32 = plan + q4q_p2_list(p.n_tok, 1u, p.max32);
-        for (uint i = 0u; i < n32; ++i) {
-            l32[2u * (toff[1][e] + i)] = e;
-            l32[2u * (toff[1][e] + i) + 1u] = off[e] + 32u * i;
+        uint start = off[e];
+        device uint* l64 = plan + q4q_p2_list(p.n_tok, 4u, p.max32);
+        for (uint i = 0u; i < n[4]; ++i) {
+            l64[2u * (toff[4][e] + i)] = e;
+            l64[2u * (toff[4][e] + i) + 1u] = start + 64u * i;
         }
-        if (r > 8u) {
+        start += 64u * n[4];
+        device uint* l32 = plan + q4q_p2_list(p.n_tok, 1u, p.max32);
+        for (uint i = 0u; i < n[1]; ++i) {
+            l32[2u * (toff[1][e] + i)] = e;
+            l32[2u * (toff[1][e] + i) + 1u] = start + 32u * i;
+        }
+        start += 32u * n[1];
+        if (n[2] != 0u) {
             device uint* l16 = plan + q4q_p2_list(p.n_tok, 2u, p.max32);
             l16[2u * toff[2][e]] = e;
-            l16[2u * toff[2][e] + 1u] = off[e] + 32u * n32;
-        } else if (r > 0u) {
+            l16[2u * toff[2][e] + 1u] = start;
+        } else if (n[3] != 0u) {
             device uint* l8 = plan + q4q_p2_list(p.n_tok, 3u, p.max32);
             l8[2u * toff[3][e]] = e;
-            l8[2u * toff[3][e] + 1u] = off[e] + 32u * n32;
+            l8[2u * toff[3][e] + 1u] = start;
         }
     }
 }
@@ -2740,7 +2767,8 @@ inline void q4q_moe2_gu_tile(
     }
 }
 
-// Indirect grid (ff / 32, tiles of the class), 128 threads. FC_N_TOK = tile width 32, 16 or 8.
+// Indirect grid (ff / 32, tiles of the class), 128 threads (256 for width 64). FC_N_TOK = tile
+// width 64, 32, 16 or 8.
 kernel void q4q_moe2_gate_up(
     device const uchar* wg [[buffer(0)]],
     device const uchar* wu [[buffer(1)]],
@@ -2760,7 +2788,10 @@ kernel void q4q_moe2_gate_up(
     uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup float tmp[4];
-    if (FC_N_TOK == 32u) {
+    if (FC_N_TOK == 64u) {
+        // Routed experts only (the shared expert never takes this class), 256 threads.
+        q4q_moe2_gu_tile<64u, 2u, 4u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 4u, tgp, tid, sgid, lane, grid, tile, tmp);
+    } else if (FC_N_TOK == 32u) {
         q4q_moe2_gu_tile<32u, 2u, 2u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 1u, tgp, tid, sgid, lane, grid, tile, tmp);
     } else if (FC_N_TOK == 16u) {
         q4q_moe2_gu_tile<16u, 4u, 1u>(wg, wu, shg, shu, sh_inp, cur, plan, inter, sh_gate, pp, 2u, tgp, tid, sgid, lane, grid, tile, tmp);
@@ -2823,7 +2854,7 @@ inline void q4q_moe2_dn_tile(
     }
 }
 
-// Indirect grid (d / 32, tiles of the class), 128 threads. FC_N_TOK = tile width 32, 16 or 8.
+// Indirect grid (d / 32, tiles of the class), 128 threads. FC_N_TOK = tile width 64, 32, 16 or 8.
 kernel void q4q_moe2_down(
     device const uchar* wd [[buffer(0)]],
     device const uchar* shd [[buffer(1)]],
@@ -2837,7 +2868,9 @@ kernel void q4q_moe2_down(
     uint tid [[thread_index_in_threadgroup]],
     uint sgid [[simdgroup_index_in_threadgroup]])
 {
-    if (FC_N_TOK == 32u) {
+    if (FC_N_TOK == 64u) {
+        q4q_moe2_dn_tile<64u, 2u, 2u>(wd, shd, inter, plan, ys, pp, 4u, tgp, tid, sgid, grid, tile);
+    } else if (FC_N_TOK == 32u) {
         q4q_moe2_dn_tile<32u, 2u, 2u>(wd, shd, inter, plan, ys, pp, 1u, tgp, tid, sgid, grid, tile);
     } else if (FC_N_TOK == 16u) {
         q4q_moe2_dn_tile<16u, 4u, 1u>(wd, shd, inter, plan, ys, pp, 2u, tgp, tid, sgid, grid, tile);

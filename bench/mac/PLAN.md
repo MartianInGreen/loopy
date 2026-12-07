@@ -360,3 +360,17 @@ Engine A/B (`gvnt_ab`, A = `LOOPY_QWEN4_MOE_GV_NT=8`, both with 64-pair tiles of
 | pp512 | 536.1 | 548.4 | 1.023 (A noisy: 472 to 547) |
 
 Small, but every B run beats both neighbouring A runs on pp40 and pp128, with spreads under 1 tok/s. Same bits, so no parity change. Accepted.
+
+### 2026-12-07 07:35 UTC: 64-pair MoE tiles
+
+Routed experts with at least 49 pairs left now take MMA tiles of 64 pairs (`q4q_moe2_gate_up` with 256 threads and 2 x 4 simdgroups, `q4q_moe2_down` with 128 threads), then the 32/16/8 classes take the rest. The shared expert stays on 32-pair tiles. The plan grew a fifth class and two more indirect argument triples. Same K order, so the same bits: `moe2_prefill_matches_v1` now also runs T = 600 (hot experts with 200+ pairs) and checks 64-pair tiles on and off bitwise against v1. Kernel time at T = 2048 (uniform routing, 64 pairs per expert): IQ2_S gate_up 28.4 to 23.8 ms, IQ2_XS gate_up 24.2 to 22.5 ms; down is about even.
+
+Engine A/B (A = `LOOPY_QWEN4_MOE_T64=0`, B = on, tok/s):
+
+| Run | Case | A median (6) | B median (5) | B/A |
+| --- | --- | ---: | ---: | ---: |
+| `t64_ab` | pp512 | 548.2 | 561.5 | 1.024 |
+| `t64_ab` | pp2048 | 534.4 | 548.4 | 1.026 (first pair noisy) |
+| `t64b_ab` (repeat) | pp2048 | 535.7 | 551.4 | 1.029 |
+
+In the repeat every B run beats both neighbouring A runs. Accepted.

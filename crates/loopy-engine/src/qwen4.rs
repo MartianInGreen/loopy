@@ -453,6 +453,9 @@ pub struct MetalQwen4Engine {
     /// Token group cap of the GEMV class (`LOOPY_QWEN4_MOE_GV_NT`, default the smallest that holds
     /// `moe_gv_max`; every value gives the same bits).
     moe_gv_nt: u32,
+    /// Prefill MoE: routed experts with 49+ pairs take 64-pair tiles (`LOOPY_QWEN4_MOE_T64=0`
+    /// turns them off; the bits do not change).
+    moe_t64: bool,
     moe_v1: bool,
 }
 
@@ -557,6 +560,7 @@ impl MetalQwen4Engine {
                 "LOOPY_QWEN4_MOE_GV_NT",
                 Qwen4QuantKernels::moe2_gv_nt(env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32) as usize,
             ) as u32,
+            moe_t64: std::env::var("LOOPY_QWEN4_MOE_T64").map_or(true, |v| v.trim() != "0"),
             moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
         })
     }
@@ -1069,7 +1073,7 @@ impl MetalQwen4Engine {
                 } else {
                     // The plan sizes the 8 indirect dispatches that follow; the 4 of each stage
                     // write disjoint rows and run without a barrier between them.
-                    self.q.moe2_plan(cmd, m, &ids, &s.pf_plan2, nt, self.moe_gv_max)?;
+                    self.q.moe2_plan(cmd, m, &ids, &s.pf_plan2, nt, self.moe_gv_max, self.moe_t64)?;
                     self.step(cmd, 1, "moe_plan")?;
                     self.q.moe2_gate_up(cmd, m, &cur, d as u32, &s.pf_plan2, &inter, &sh_gate, nt, self.moe_gv_nt)?;
                     self.step(cmd, 4, "moe_gate_up")?;

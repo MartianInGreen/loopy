@@ -148,6 +148,8 @@ pub struct Q4qPlan2Params {
     pub gu_x_mma: u32,
     pub dn_x_gv: u32,
     pub dn_x_mma: u32,
+    pub use64: u32,
+    pub _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -1363,12 +1365,12 @@ impl Qwen4QuantKernels {
     /// u32 words of a v2 MoE prefill plan (`moe2_plan`).
     pub fn moe2_plan_words(n_tok: u32, top_k: u32) -> usize {
         let n = n_tok as usize;
-        (4 + 514 + 32 + 4) + n * 9 + 257 + 2 * Self::moe2_max32(n_tok, top_k) as usize + 4 * 257
+        (4 + 514 + 40 + 8) + n * 9 + 257 + 4 * Self::moe2_max32(n_tok, top_k) as usize + 4 * 257
     }
 
     /// v2 MoE prefill plan (1 dispatch, 1 threadgroup): pair lists per expert, per-expert tile
     /// classes and the indirect arguments of `moe2_gate_up` / `moe2_down`. Experts with at most
-    /// `gv_max` pairs take the GEMV class.
+    /// `gv_max` pairs take the GEMV class; with `use64`, routed experts take 64-pair tiles first.
     pub fn moe2_plan(
         &self,
         cmd: &CommandBatch<'_>,
@@ -1377,6 +1379,7 @@ impl Qwen4QuantKernels {
         plan: &BufferView,
         n_tok: u32,
         gv_max: u32,
+        use64: bool,
     ) -> Result<(), MetalError> {
         if n_tok == 0 || w.top_k > 8 {
             return Err(invalid(format!("moe2_plan: n_tok={n_tok} top_k={}", w.top_k)));
@@ -1393,6 +1396,8 @@ impl Qwen4QuantKernels {
             gu_x_mma: w.ff / 32,
             dn_x_gv: w.d / 16,
             dn_x_mma: w.d / 32,
+            use64: use64 as u32,
+            _pad: [0; 3],
         };
         self.bind(cmd, "q4q_moe_plan2", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, topk_ids);
@@ -1408,13 +1413,13 @@ impl Qwen4QuantKernels {
         n_tok_key(gv_max.max(1))
     }
 
-    /// Byte offset in the plan of the indirect arguments of v2 kernel `i` (0..3 gate_up, 4..7 down).
+    /// Byte offset in the plan of the indirect arguments of v2 kernel `i` (0..4 gate_up, 5..9 down).
     fn moe2_args(plan: &BufferView, i: usize) -> usize {
         plan.offset + (4 + 514 + 4 * i) * 4
     }
 
-    /// v2 gate/up over a `moe2_plan`: 4 indirect dispatches (GEMV class, then MMA tiles of 32,
-    /// 16 and 8 pairs) that write disjoint rows, so they need no barrier between them.
+    /// v2 gate/up over a `moe2_plan`: 5 indirect dispatches (GEMV class, then MMA tiles of 32,
+    /// 16, 8 and 64 pairs) that write disjoint rows, so they need no barrier between them.
     pub fn moe2_gate_up(
         &self,
         cmd: &CommandBatch<'_>,
@@ -1429,7 +1434,7 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         check_x("moe2_gate_up", cur, cur_stride)?;
         let p = Q4qMoe2Params { m: Self::moe_params(w, cur_stride, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
-        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
+        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8), (4, 64)] {
             if tn == 0 {
                 self.bind(cmd, "q4q_moe2_gate_up_gemv", w.gu_ty, w.sh_ty, n_tok_key(gv_nt))?;
             } else {
@@ -1440,7 +1445,8 @@ impl Qwen4QuantKernels {
             cmd.set_view(6, plan);
             cmd.set_bytes(9, &p);
             cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty).max(grid_bytes(w.sh_ty)));
-            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, i), TPG);
+            let tpg = if tn == 64 { [256, 1, 1] } else { TPG };
+            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, i), tpg);
         }
         Ok(())
     }
@@ -1458,7 +1464,7 @@ impl Qwen4QuantKernels {
         gv_nt: u32,
     ) -> Result<(), MetalError> {
         let p = Q4qMoe2Params { m: Self::moe_params(w, 0, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
-        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
+        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8), (4, 64)] {
             if tn == 0 {
                 self.bind(cmd, "q4q_moe2_down_gemv", w.down_ty, w.sh_ty, n_tok_key(gv_nt))?;
             } else {
@@ -1472,7 +1478,7 @@ impl Qwen4QuantKernels {
             cmd.set_view(4, ys);
             cmd.set_bytes(5, &p);
             cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty).max(grid_bytes(w.sh_ty)));
-            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, 4 + i), TPG);
+            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, 5 + i), TPG);
         }
         Ok(())
     }

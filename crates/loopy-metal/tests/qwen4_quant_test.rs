@@ -914,7 +914,7 @@ fn moe2_prefill_matches_v1() {
         let case = MoeCase::new(gu, dn, QuantType::Q6K, 512, 256, 960);
         let w = case.weights(&c);
         let (d, ff) = (case.d, case.ff);
-        for n_tok in [5usize, 40, 150] {
+        for n_tok in [5usize, 40, 150, 600] {
             let cur = Rng::new(961).vec(n_tok * d, 1.0);
             let (ids, tw) = rand_topk(n_tok, 962);
             let (curv, idv, twv) = (c.f32s(&cur), c.u32s(&ids), c.f32s(&tw));
@@ -922,7 +922,7 @@ fn moe2_prefill_matches_v1() {
             let res0 = Rng::new(963).vec(n_tok * 4 * d, 1.0);
             let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
             let nt = n_tok as u32;
-            let run = |v2: Option<(u32, u32)>| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let run = |v2: Option<(u32, u32, bool)>| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
                 let inter = c.zeros(n_tok * 9 * ff * 4);
                 let shg = c.zeros(n_tok.next_multiple_of(4) * 4);
                 let ys = c.zeros(n_tok * 9 * d * 4);
@@ -940,10 +940,10 @@ fn moe2_prefill_matches_v1() {
                             c.k.moe_combine(cmd, &w, &ys, &twv, &shg, &resv, &hc_li, &shape, nt).unwrap();
                         });
                     }
-                    Some((gv, gv_nt)) => {
+                    Some((gv, gv_nt, t64)) => {
                         let plan = c.zeros(Qwen4QuantKernels::moe2_plan_words(nt, 8) * 4);
                         c.run(|cmd| {
-                            c.k.moe2_plan(cmd, &w, &idv, &plan, nt, gv).unwrap();
+                            c.k.moe2_plan(cmd, &w, &idv, &plan, nt, gv, t64).unwrap();
                             cmd.memory_barrier_buffers();
                             c.k.moe2_gate_up(cmd, &w, &curv, d as u32, &plan, &inter, &shg, nt, gv_nt).unwrap();
                             cmd.memory_barrier_buffers();
@@ -956,15 +956,18 @@ fn moe2_prefill_matches_v1() {
                 (read_f32(&inter, n_tok * 9 * ff), read_f32(&shg, n_tok), read_f32(&resv, n_tok * 4 * d))
             };
             let v1 = run(None);
-            let mma = run(Some((0, 1)));
             let name = format!("moe2 {gu:?}/{dn:?} T{n_tok}");
-            assert_bits_eq(&mma.0, &v1.0, &format!("{name} inter (MMA only)"));
-            assert_bits_eq(&mma.2, &v1.2, &format!("{name} res (MMA only)"));
+            for t64 in [false, true] {
+                let mma = run(Some((0, 1, t64)));
+                assert_bits_eq(&mma.0, &v1.0, &format!("{name} inter (MMA only, t64 {t64})"));
+                assert_bits_eq(&mma.1, &v1.1, &format!("{name} sh_gate (MMA only, t64 {t64})"));
+                assert_bits_eq(&mma.2, &v1.2, &format!("{name} res (MMA only, t64 {t64})"));
+            }
             for gv in [3u32, 8, 1000] {
-                let g = run(Some((gv, Qwen4QuantKernels::moe2_gv_nt(gv))));
+                let g = run(Some((gv, Qwen4QuantKernels::moe2_gv_nt(gv), true)));
                 // The token group cap of the GEMV class never changes the bits.
                 for cap in [1u32, 2, 4, 8] {
-                    let h = run(Some((gv, cap)));
+                    let h = run(Some((gv, cap, true)));
                     assert_bits_eq(&h.0, &g.0, &format!("{name} gv{gv} cap{cap} inter"));
                     assert_bits_eq(&h.2, &g.2, &format!("{name} gv{gv} cap{cap} res"));
                 }
@@ -1383,10 +1386,11 @@ fn bench_prefill() {
             let plan2 = c.zeros(Qwen4QuantKernels::moe2_plan_words(n_tok, 8) * 4);
             let gvs: Vec<u32> = std::env::var("LOOPY_PF_GV").unwrap_or("0,4,8".into()).split(',').map(|x| x.parse().unwrap()).collect();
             for &gv in &gvs {
+                let t64 = std::env::var("LOOPY_PF_T64").map_or(true, |v| v != "0");
                 let gv_nt = std::env::var("LOOPY_PF_GV_NT").ok().and_then(|v| v.parse().ok()).unwrap_or(Qwen4QuantKernels::moe2_gv_nt(gv));
-                let ms = bench_time(&c, 3, &|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv).unwrap());
+                let ms = bench_time(&c, 3, &|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv, t64).unwrap());
                 line(&format!("moe2_plan gv{gv}"), ms, 0.0, 0.0);
-                c.run(|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv).unwrap());
+                c.run(|cmd| c.k.moe2_plan(cmd, w, &idv, &plan2, n_tok, gv, t64).unwrap());
                 let ms = bench_time(&c, 3, &|cmd| c.k.moe2_gate_up(cmd, w, &x, 2048, &plan2, &inter, &shg, n_tok, gv_nt).unwrap());
                 line(&format!("moe2_gate_up {:?} gv{gv}", w.gu_ty), ms, 0.0, f_gu);
                 let ms = bench_time(&c, 3, &|cmd| c.k.moe2_down(cmd, w, &inter, &plan2, &ys, n_tok, gv_nt).unwrap());
