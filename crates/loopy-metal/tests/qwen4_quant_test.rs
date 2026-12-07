@@ -817,6 +817,12 @@ fn check_moe(case: &MoeCase, seed: u64) {
         assert_bits_eq(&v.inter, &per_tok.inter, &format!("{vn} inter"));
         assert_bits_eq(&v.sh_gate, &per_tok.sh_gate, &format!("{vn} sh_gate"));
         assert_bits_eq(&v.res, &per_tok.res, &format!("{vn} res"));
+        // A 2-token window (variants specific to 2-token pipelines).
+        let v2 = run_moe_k(&c, &k, &w, &cur[..2 * d], &ids[..16], &tw[..16], &res0[..8 * d], &hc_li[..2 * 260], 2, false);
+        let ff = w.ff as usize;
+        assert_bits_eq(&v2.inter[..18 * ff], &per_tok.inter[..18 * ff], &format!("{vn} T2 inter"));
+        assert_bits_eq(&v2.sh_gate[..2], &per_tok.sh_gate[..2], &format!("{vn} T2 sh_gate"));
+        assert_bits_eq(&v2.res[..8 * d], &per_tok.res[..8 * d], &format!("{vn} T2 res"));
     }
 }
 
