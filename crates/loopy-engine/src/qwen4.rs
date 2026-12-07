@@ -486,6 +486,9 @@ pub struct MetalQwen4Engine {
     /// Prefill windows up to this many rows run hc_down with 8- or 16-row tiles
     /// (`LOOPY_QWEN4_HC_NARROW`, 0 = off; same bits as the 32-row kernel).
     hc_narrow_max: usize,
+    /// Batch steps gather the PLE rows of their slots on several threads
+    /// (`LOOPY_QWEN4_PAR_GATHER=0`: one at a time).
+    par_gather: bool,
 }
 
 impl MetalQwen4Engine {
@@ -594,6 +597,7 @@ impl MetalQwen4Engine {
             moe_t64: std::env::var("LOOPY_QWEN4_MOE_T64").map_or(true, |v| v.trim() != "0"),
             moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
             hc_narrow_max: env_usize("LOOPY_QWEN4_HC_NARROW", DEFAULT_HC_NARROW_MAX),
+            par_gather: std::env::var("LOOPY_QWEN4_PAR_GATHER").map_or(true, |v| v.trim() != "0"),
         })
     }
 
@@ -1430,6 +1434,48 @@ impl MetalQwen4Engine {
         Ok(())
     }
 
+    /// `push_tokens_and_gather` for one token of each `(seq, token)` item into row `i`, with the
+    /// PLE gathers of the rows spread over threads (a cold gather is page-fault bound). Each row is
+    /// gathered by one thread, so the values are the same as one at a time.
+    fn push_and_gather_rows(&mut self, items: &[(usize, u32)]) -> Result<()> {
+        for &(seq, tok) in items {
+            self.seqs[seq].history.push(tok);
+        }
+        let Some(g) = &self.ple else { return Ok(()) };
+        let pd = g.output_dim();
+        let threads = if items.len() >= 4 && self.par_gather {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len())
+        } else {
+            1
+        };
+        let seqs = &self.seqs;
+        let emb = &self.s.ple_emb;
+        let one = |r: usize, seq: usize| -> Result<()> {
+            let h = &seqs[seq].history;
+            g.gather_into(h, h.len() - 1, 1, &rows(emb, r, 1, pd))?;
+            Ok(())
+        };
+        if threads <= 1 {
+            for (r, &(seq, _)) in items.iter().enumerate() {
+                one(r, seq)?;
+            }
+            return Ok(());
+        }
+        let per = items.len().div_ceil(threads);
+        std::thread::scope(|sc| {
+            let jobs: Vec<_> = items
+                .chunks(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    let one = &one;
+                    sc.spawn(move || chunk.iter().enumerate().try_for_each(|(i, &(seq, _))| one(c * per + i, seq)))
+                })
+                .collect();
+            jobs.into_iter()
+                .try_for_each(|j| j.join().unwrap_or_else(|_| Err(EngineError::InvalidConfig("PLE gather thread panicked".into()))))
+        })
+    }
+
     fn write_u32(v: &BufferView, at: usize, vals: &[u32]) {
         v.buffer.write_slice(v.offset + at * 4, vals);
     }
@@ -1790,9 +1836,7 @@ impl MetalQwen4Engine {
             segs.push(Seg { seq, r0: r, len: 1, pos: self.seqs[seq].seq_len });
             toks.push(tok);
         }
-        for (r, &(seq, tok)) in items.iter().enumerate() {
-            self.push_tokens_and_gather(seq, &[tok], r)?;
-        }
+        self.push_and_gather_rows(items)?;
         Self::write_u32(&self.s.tok_ids, 0, &toks);
         self.dispatches.set(0);
         let mut cmd = self.begin("qwen4_batch_step")?;
