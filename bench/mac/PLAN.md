@@ -750,3 +750,38 @@ Eight independent float4 loads per lane in `q4q_inv_rms` before the FMAs (same o
 ### 2026-12-07 11:35 UTC: SWAR sign of IQ grid bytes (rejected)
 
 `Q4Q_EXP3` first version: negate the grid bytes in the integer domain ((v xor 0xFF) + 1 per negated byte, the bytes are 1 to 127) and convert as signed chars, in place of 4 float selects per 4 weights. moe_gu n=1 2.64 / 2.82 ms against 2.56 / 2.42 / 2.59, n=2 4.82 / 4.96 against about 4.5. Slower. Removed.
+
+### 2026-12-07 12:00 UTC: Q4_K/Q5_K decode from word loads, threadgroup activations as float4 (accepted)
+
+The Q4_K/Q5_K branch of `q4q_decode` (HC weights and every other K-quant GEMV) read d and dmin as two f16 loads, the 6-bit scales through `get_scale_min_k4` with byte loads and a branch on the sub-block, and the quants as 32-bit words. Q4_K and Q5_K blocks are 144 and 176 bytes, so every block is 16-byte aligned. The new decode loads d and dmin as one word, the 12 scale bytes as three words, and quants and high bits as 64-bit pairs, then picks the scales without a branch. The threadgroup activations of hc_up_collapse are read as one float4 instead of four floats. Same values, same order (tests bit for bit).
+
+Class bench, 3 candidate runs interleaved with 4 controls, ms with barriers:
+
+| Class | n=1 control | n=1 candidate | n=2 control | n=2 candidate |
+| --- | --- | --- | --- | --- |
+| hc_down | 2.70 / 2.71 / 2.13 / 2.13 | 2.13 / 2.68 / 2.19 | 3.38 / 3.41 / 3.41 / 3.39 | 3.03 / 3.00 / 3.04 |
+| hc_up | 1.67 / 1.59 / 1.75 / 1.75 | 1.70 / 1.67 / 1.69 | 3.40 / 3.31 / 3.39 / 3.41 | 2.96 / 3.00 / 2.99 |
+| hcx_dn | 1.92 / 1.87 / 1.93 / 1.93 | 1.79 / 1.71 / 1.72 | 2.86 / 2.86 / 2.91 / 2.93 | 2.84 / 2.81 / 2.74 |
+| hcx_up | 1.79 / 1.81 / 1.79 / 1.81 | 1.76 / 1.81 / 1.89 | 3.17 / 3.20 / 3.18 / 3.16 | 2.45 / 2.50 / 2.51 |
+| proj, out | unchanged | | unchanged | |
+
+hc_down at n=1 flips between about 2.13 and 2.70 ms in both arms. Without barriers hc_down n=1 drops from 1.24 to 1.32 ms to 1.08 to 1.15 (108 GB/s). The 2-token HC kernels gain 11 to 12% (hc_down, hc_up) and 21% (hcx_up).
+
+decode_bench, C / X / C in one job (5 timed runs each, medians, tok/s):
+
+| Prompt | off C1 | off X | off C2 | MTP C1 | MTP X | MTP C2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| short_qa | 54.90 | 54.84 | 55.12 | 69.11 | 70.29 | 69.18 |
+| code_refactor | 56.32 | 54.01 | 54.14 | 63.75 | 64.77 | 63.89 |
+| long_context | 51.31 | 51.28 | 51.46 | 64.69 | 65.58 | 64.90 |
+| story_gen | 54.72 | 54.65 | 54.99 | 54.70 | 55.64 | 54.82 |
+
+MTP beats both controls on all 4 prompts, by 1.1 to 1.6%. Plain decode is within 0.6% of the controls (code_refactor's first control has a 54.4 to 56.8 spread). A later job with the change as default repeated it: MTP 70.19 / 64.74 / 65.47 / 55.54 and 70.16 / 64.49 / 65.44 / 55.47, off 54.99 / 54.10 / 51.42 / 54.72. Accepted: the verify window is where HC costs the most, and plain decode does not regress.
+
+### 2026-12-07 12:25 UTC: IQ grids as f16 with the signs xored into the f16 sign bits (rejected)
+
+`Q4Q_EXP3`: a second copy of the three IQ grids with each byte stored as an f16 (64-bit entries), so a grid word becomes 4 floats without byte extraction, and the signs go into the f16 sign bits with one xor per 2 values. Same values (tests bit for bit).
+
+All three types first, 3 runs interleaved with 4 controls: moe_gu n=1 2.60 / 2.60 / 2.59 against 2.61 / 2.60 / 2.61 / 2.61, n=2 4.35 / 4.37 / 4.35 against 4.45 to 4.52. moe_dn got slower: n=1 2.08 to 2.10 against 1.85 to 1.89, n=2 3.20 to 3.21 against 3.00 to 3.02. Without barriers both kernels gained 0 to 7%.
+
+IQ2_XS only (gate/up), 2 runs against 3 controls: moe_gu n=1 2.46 / 2.61 against 2.51 / 2.50 / 2.61, n=2 4.34 / 4.43 against 4.37 / 4.36 / 4.48. decode_bench C / X / C: off 54.99 / 54.46 / 54.81 (short_qa), 54.10 / 53.59 / 53.82, 51.42 / 50.96 / 51.22, 54.72 / 54.28 / 54.48; MTP 70.19 / 70.00 / 70.16, 64.74 / 64.45 / 64.49, 65.47 / 65.41 / 65.44, 55.54 / 55.44 / 55.47. The candidate is below both controls on every prompt and mode. My guess is that the table, twice the size, misses the constant cache more often than the dropped conversions save. Removed.
