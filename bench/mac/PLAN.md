@@ -1097,3 +1097,27 @@ Two A/Bs of `LOOPY_Q4O_ATTN_U=1` against `=4` (C X C X C, MTP mean of 4 prompts 
 | fx_attn4b | 67.74 | 68.12 | 67.18 | 68.10 | 67.11 | 53.30 / 54.41 | 24.56 / 24.05 | 55.5 / 56.1 |
 
 MTP +1.3% (all four prompts, short_qa 74.3 to 75.4, story_gen 59.7 to 60.7), off mode +2.1%, tg128 +1.1%. The second run also covered prefill (pp128 / 512 / 2048: 486.8 / 557.9 / 543.5 against 487.1 / 557.3 / 543.9, unchanged since prefill uses the tiled kernel) and batch (b=8 122.2 to 125.8, b=16 115.8 to 119.8 tok/s, step hashes identical). The window gains 0.5 ms, three times the sweep's estimate: the sweep times windows right after a 36-token prefill, while decode_bench averages windows over 128 generated tokens on all four prompts. Made the default.
+
+### 2026-12-07 20:46 UTC: decode attention with one key per lane (accepted)
+
+What the U=4 kernel still waits on, from timing variants of a kernel that gives each lane one key for the score (`q4o_qsa_attn_lpk`: lane j takes the whole 256-dim dot of key kb + j against q held in threadgroup memory, so a chunk of 32 keys needs no per-key `simd_sum`; the value pass keeps 8 dims per lane and reads each key's weight and position from threadgroup memory). Ops bench, us at L = 128 / 512 / 2048 / 2048 T=4 / 8000:
+
+| Variant | us |
+| --- | --- |
+| lpk | 47.6 / 46.7 / 68.9 / 150.6 / 200.0 |
+| lpk, value pass left out | 16.7 / 32.4 / 35.0 / 99.3 / 104.4 |
+| lpk, keys read from q instead of the cache | 54.3 / 49.2 / 70.2 / 232.6 / 252.5 |
+| lpk, values read from q instead of the cache | 34.0 / 41.5 / 46.9 / 216.7 / 226.2 |
+| lpk, values of 8 keys loaded before use (kept) | 42.0 / 38.6 / 58.0 / 168.8 / 199.9 |
+| same, 16 keys | 44.4 / 50.3 / 62.7 / 245.4 / 270.7 |
+| same, 4 partial sums per lane | 37.1 / 39.2 / 58.0 / 177.7 / 215.8 |
+| same, 8 partial sums per lane | 54.0 / 52.2 / 74.4 / 249.5 / 293.6 |
+| q4o_qsa_attn U=1 | 53.6 / 58.5 / 82.7 / 192.0 / 276.7 |
+
+The score pass is cheap once each lane owns a key; the value pass, a serial walk over keys, is where the time goes, and it is latency (values from threadgroup memory still cost 17 us at L=128). Loading 8 keys' values ahead helps; more partial sums or more keys in flight do not, since registers run out. The kernel's score sums run in another order than q4o_qsa_attn, so the bits differ; each token still depends only on its own keys and split, so token t of a window matches a 1-token call (`qsa_attn_dense_matches_cpu_and_is_token_invariant` passes, CPU f32 relative error 9.8e-8 dense and 2.4e-7 sparse against 1.5e-6 for the CPU f32 reference itself).
+
+`env_ab_fx.sh fx_lpk "LOOPY_Q4O_ATTN_U=4" "LOOPY_Q4O_ATTN_U=104"` (U=4 control, the kept lpk form as candidate), MTP mean per process: C 68.20, X 68.59, C 68.11, X 68.69, C 68.08 (+0.7%). Per prompt: long_context 68.83 to 70.50 (+2.4%, 16 splits of 128 keys over 2048 selected keys), code_refactor +0.5%, short_qa and story_gen +0.1%. Off mode 54.39 to 54.90, tg128 56.2 both. Made the default (`LOOPY_Q4O_ATTN_LPK=0` goes back to q4o_qsa_attn). Prefill keeps q4o_qsa_attn for its sparse tokens: the one-split form is slower with lpk (16.3 against 14.2 ms for 512 tokens).
+
+### 2026-12-07 21:36 UTC: 256 keys per attention split (rejected)
+
+Every prompt passes 128 keys during decode (short_qa does after 92 tokens), and from then on each QSA layer pays a merge dispatch and its barrier. With 256 keys per split (`LOOPY_QWEN4_ATTN_SPLIT=256`, an engine knob for the experiment) short_qa and story_gen never split. `env_ab_fx.sh fx_split` on the lpk head: MTP mean C 68.81, X 68.71, C 68.90, X 68.66, C 68.91. code_refactor loses 1.2% (fewer threadgroups for its 571 to 700 keys), the short prompts and long_context are flat, off mode -1.1%, tg128 +0.5%. Rejected, knob removed.

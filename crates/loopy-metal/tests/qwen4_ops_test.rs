@@ -1343,6 +1343,7 @@ fn qsa_attn_unroll_same_bits() {
     let shape = qsa_shape(cap as u32);
     let stride = shape.sel_stride();
     let dense = vec![0u32; 16 * stride];
+    c.ops.attn_lpk = false;
     for &(start, t) in &[(0usize, 1usize), (5, 2), (36, 1), (127, 1), (128, 2), (300, 5), (690, 16), (2051, 2)] {
         let q = rng.gauss(t * 4096, 0.6);
         let qg = rng.gauss(t * 8192, 2.0);
@@ -1382,6 +1383,7 @@ fn qsa_attn_unroll_same_bits() {
         }
     }
     c.ops.attn_unroll = 4;
+    c.ops.attn_lpk = true;
 }
 
 /// Attention kernel selections (`attn_unroll`) that must give the same bits as the first of

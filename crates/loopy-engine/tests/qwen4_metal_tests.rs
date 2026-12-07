@@ -517,16 +517,24 @@ fn barrier_sweep() {
         }
         (skip, nb)
     };
-    // Kernel knobs: `attn:<keys per load step>`, `route:<0|1>`; the defaults are restored before each config.
-    let attn0 = e.debug_kernels_mut().1.attn_unroll;
+    // Kernel knobs: `attn:lpk` or `attn:<keys per load step of q4o_qsa_attn>`, `route:<0|1>`; the
+    // defaults are restored before each config.
+    let (attn0, lpk0) = {
+        let o = e.debug_kernels_mut().1;
+        (o.attn_unroll, o.attn_lpk)
+    };
     let route0 = e.route_in_gate_up;
     let set_knobs = |e: &mut MetalQwen4Engine, c: &str| {
         e.route_in_gate_up = route0;
         let (_, o) = e.debug_kernels_mut();
         o.attn_unroll = attn0;
+        o.attn_lpk = lpk0;
         for part in c.split('+') {
             if let Some(x) = part.strip_prefix("attn:") {
-                o.attn_unroll = x.parse().unwrap();
+                o.attn_lpk = x == "lpk";
+                if !o.attn_lpk {
+                    o.attn_unroll = x.parse().unwrap();
+                }
             }
         }
         for part in c.split('+') {
