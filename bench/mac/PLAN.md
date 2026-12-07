@@ -129,3 +129,58 @@ Timings, release build, median of repeated runs (`bench_qwen4_ops_real_shapes`):
 | router_topk | T=1 | 11.4 us |
 
 Verdict: correct and fast enough to start building the engine. Short-context decode attention is the weak spot. A 50 us floor at L=128 means launch and merge overhead dominate, so that is the first thing to tune once the engine runs end to end. Prefill attention uses scalar f32 math. An MMA version could cut the 10.5 ms, but only if it keeps f32 accumulation.
+
+### 2026-12-07 04:10 UTC: merged kernels, first Metal Qwen4 engine
+
+Merged `qwen4-metal-quant` (9c6f320) and `qwen4-metal-ops` (27b6978) into `t3/qwen-mac-mini-speedup`. The only conflict was this file. On the merged tree both suites still pass on the box under the lock, with `LOOPY_QWEN4_GGUF` set: quant 16/16, ops 15/15 (bench ignored).
+
+The engine is `crates/loopy-engine/src/qwen4.rs` (`MetalQwen4Engine`) plus `qwen4_weights.rs`. `loopy run` and `loopy bench` now load qwen4exp models on macOS. `--batch` bails on Metal, and MTP is reported as absent, so every `--spec` mode runs plain decode for now.
+
+How it is built:
+- Weights are 3 no-copy chunks of the GGUF mmap (0.39, 7.93 and 3.51 GiB). The PLE table stays out of every chunk. `newResidencySetWithDescriptor` fails on this GPU as expected, so the engine runs without a residency set.
+- Decode runs 457 dispatches per token at short context and 497 at 3044 tokens, where the attention merge, indexer and `indexer.q_proj` kick in. Routing stays on the GPU and only the argmax token comes back. Each token is two command buffers on one queue. Part A is the embedding (read from the previous token's `out_tok` in GPU memory) plus layer 0, committed before the CPU has seen the previous token. Part B is layers 1..39 plus the head, committed once the CPU has gathered the PLE rows. No CPU readback happens inside a token.
+- Windows of 2..16 tokens run the decode kernels with `T = n`. Prefill runs 512-token chunks through the simdgroup GEMMs, the CSR MoE GEMMs, batched GDN, tiled attention and the indexer.
+- GDN and PLE conv states use A/B arenas with one parity bit, so verify and replay can be added without snapshot copies.
+
+Greedy 128 tokens, `--spec off` (`bench/results/mac_eng/prompts_v2.json`), first divergence:
+
+| Prompt | vs f64 reference | vs llama.cpp | llama.cpp vs f64 |
+| --- | --- | --- | --- |
+| short_qa | match 128/128 | 92 | 92 |
+| code_refactor | 0 (margin 0.889) | 0 | 103 |
+| long_context | match 128/128 | 113 | 113 |
+| story_gen | 107 (margin 0.0055, near-tie) | 11 | 11 |
+
+code_refactor is not a kernel bug, and I checked that before moving on. With 16-token windows for prefill (`LOOPY_QWEN4_PREFILL_CHUNK=16`, decode kernels only), it matches the reference for all 128 tokens. A per-token, per-layer diff of prefill kernels against decode kernels stays at 2e-6 to 3e-5 for every token until layer 4. At layer 4, token 47 alone jumps to 2e-2. The router there has experts 52 and 221 at p = 0.0072462 with a relative gap of 1.3e-6 (f64 probabilities from each path's own `cur`). The prefill path picks 221 and the decode path picks 52, and over 524 more tokens that one swap grows into a 0.9-logit change at the first output token. Switching any one op class back to decode kernels (HC, projections or MoE) flips it back, which fits a near-tie and not a broken kernel. Against `CpuQwen4Model` (f64 dots, f16 KV) on short_qa, the per-layer taps of both paths stay within 5e-5 relative, and the logits are within 5e-5 relative (max 9e-4 abs). The check is `taps_match_cpu_reference` in `crates/loopy-engine/tests/qwen4_metal_tests.rs`.
+
+Speed, release build, 5 separate processes per case (`bench/mac/jobs/qwen4_engine_bench.sh`):
+
+| Case | loopy Metal | llama.cpp | ratio |
+| --- | ---: | ---: | ---: |
+| tg128 (median) | 53.41 | 43.58 | 1.23x |
+| tg128 without the A/B pipelining (`LOOPY_QWEN4_PIPE=0`) | 52.01 | | |
+| pp128 | 348.6 | 301.1 | 1.16x |
+| pp512 | 455.2 | 316.0 | 1.44x |
+| pp2048 | 450.2 | 473.7 | 0.95x |
+| prompt suite decode (short_qa / code_refactor / long_context / story_gen) | 53.2 / 52.5 / 50.1 / 53.0 | 43.6 / 44.3 / 43.4 / 43.4 | |
+| prompt suite prefill | 126 / 363 / 397 / 165 | 69 / 323 / 443 / 167 | |
+
+The first synthetic run after the build was slower (tg128 48.5, pp512 253, pp2048 208). Every run after it repeated the numbers above to within 1%. Decode GPU time per token is 18.7 ms and wall time matches it, so decode is GPU bound. That works out to about 121 GB/s over 2.26 GB of active weights.
+
+Where decode time goes, from knock-out runs (`bench/mac/jobs/qwen4_skip_profile.sh`: leave one kernel class out of every token and time tg128; the output is garbage, only the time counts):
+
+| Class (dispatches per token) | ms per token | share of 18.7 ms |
+| --- | ---: | ---: |
+| MoE gate_up + down_combine (80) | 4.46 | 24% |
+| HC pre-mix, hc_down + hc_up_collapse (160) | 4.35 | 23% |
+| qkvz/ba and q/k/v/idx_k projections (40) | 3.10 | 17% |
+| LM head argmax (2) | 1.83 | 10% |
+| ssm_out / attn_output with the HC combine (40) | 1.65 | 9% |
+| router (80) | 1.06 | 6% |
+| QSA prep + attention (20) | 0.63 | 3% |
+
+Leaving GDN out made the token slower, probably because the garbage inputs downstream got more expensive, so it has no row. At about 23 us in the microbench, its 30 dispatches cost about 0.7 ms. The HC kernels move about 232 MB per token, which is 1.2 ms at 200 GB/s, but they take 4.35 ms. MoE moves about 0.46 GB, 2.3 ms at 200 GB/s, but takes 4.46 ms. Those two are the first targets.
+
+Prefill profile for long_context (3029 tokens, one command buffer per stage via `LOOPY_QWEN4_PROFILE=1`, so only the shares are meaningful): moe_gate_up 22%, moe_down 12%, hc_attn 12%, gdn_proj (qkvz GEMM) 12%, qsa_attn 7%, hc_ffn 6%, gdn 4%, ssm_out 4.5%.
+
+Verdict: correct (2 of 4 prompts match the f64 reference for all 128 tokens, and the other 2 diverge at near-ties) and already ahead of llama.cpp on decode. It is still far from 3x. The bandwidth floor of 2.26 GB at 200 GB/s is 11.3 ms, or 88 tok/s, so tg128 >= 131 needs MTP on top of faster HC and MoE kernels.

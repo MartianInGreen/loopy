@@ -214,6 +214,10 @@ pub struct MetalQwen4Engine {
     profile: BTreeMap<String, StageStats>,
     /// Debug: ops that use the decode kernels inside prefill (`LOOPY_QWEN4_PF_SEQ=hc,proj,...`).
     pf_seq: Vec<String>,
+    /// Timing experiment: kernel classes left out of decode (`LOOPY_QWEN4_SKIP=hc,moe,...`).
+    /// The output is garbage; only the time per token means something.
+    skip: Vec<String>,
+    decode_gpu_ms: f64,
 }
 
 impl MetalQwen4Engine {
@@ -311,6 +315,13 @@ impl MetalQwen4Engine {
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
                 .collect(),
+            skip: std::env::var("LOOPY_QWEN4_SKIP")
+                .unwrap_or_default()
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            decode_gpu_ms: 0.0,
         })
     }
 
@@ -382,6 +393,10 @@ impl MetalQwen4Engine {
         Ok(())
     }
 
+    fn skip(&self, class: &str) -> bool {
+        !self.skip.is_empty() && self.skip.iter().any(|x| x == class)
+    }
+
     /// Debug override: `op` runs the decode kernels even in prefill mode.
     fn op_mode(&self, mode: Mode, op: &str) -> Mode {
         if mode == Mode::Prefill && self.pf_seq.iter().any(|x| x == op || x == "all") {
@@ -410,6 +425,9 @@ impl MetalQwen4Engine {
 
     /// HC pre-mix: `hc_li` (low-rank + inject) and `cur` from `res_hc`.
     fn enc_hc_pre(&self, cmd: &mut CommandBatch<'_>, hc: &Qwen4HcWeights, t0: usize, n: usize, mode: Mode, stage: &str) -> Result<()> {
+        if self.skip("hc") {
+            return Ok(());
+        }
         let s = &self.s;
         let hcd = self.cfg().hc_dim();
         let li = self.hc_shape.hc_li_stride as usize;
@@ -498,10 +516,13 @@ impl MetalQwen4Engine {
         let ba = rows(&s.ba, t0, n, ba_w);
         let out = rows(&s.gdn_out, t0, n, vd);
         let cur = rows(&s.cur, t0, n, d);
-        let nd = self.enc_proj(cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, ba_w)], &cur, d, n as u32, mode)?;
-        self.step(cmd, nd, "gdn_proj")?;
+        if !self.skip("proj") {
+            let nd = self.enc_proj(cmd, &[Self::mat(&gw.qkvz, &qkvz, qkvz_w), Self::mat(&gw.ba, &ba, ba_w)], &cur, d, n as u32, mode)?;
+            self.step(cmd, nd, "gdn_proj")?;
+        }
         let st = self.gdn[il].as_ref().ok_or_else(|| EngineError::InvalidConfig(format!("layer {il}: no GDN state")))?;
         let p = self.parity;
+        if !self.skip("gdn") {
         self.o.gdn(
             cmd,
             &GdnBufs {
@@ -524,8 +545,11 @@ impl MetalQwen4Engine {
             false,
         )?;
         self.step(cmd, 1, "gdn")?;
-        self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, t0, n, mode)?;
-        self.step(cmd, 1, "gdn_out")?;
+        }
+        if !self.skip("out") {
+            self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, t0, n, mode)?;
+            self.step(cmd, 1, "gdn_out")?;
+        }
         Ok(())
     }
 
@@ -562,14 +586,18 @@ impl MetalQwen4Engine {
                 mats.push(Self::mat(&ix.q_proj, &idx_q, idx_q_w));
             }
         }
-        let nd = self.enc_proj(cmd, &mats, &cur, d, nt, mode)?;
-        self.step(cmd, nd, "qsa_proj")?;
+        if !self.skip("proj") {
+            let nd = self.enc_proj(cmd, &mats, &cur, d, nt, mode)?;
+            self.step(cmd, nd, "qsa_proj")?;
+        }
 
         let c = self.qsa[il].as_ref().ok_or_else(|| EngineError::InvalidConfig(format!("layer {il}: no QSA cache")))?;
+        let skip_attn = self.skip("attn");
         let (idx_k_norm, idx_q_norm) = match &qw.indexer {
             Some(ix) => (&ix.k_norm, &ix.q_norm),
             None => (&qw.k_norm, &qw.q_norm),
         };
+        if !skip_attn {
         self.o.qsa_prep(
             cmd,
             &QsaPrepBufs {
@@ -593,8 +621,9 @@ impl MetalQwen4Engine {
             qw.indexer.is_some(),
         )?;
         self.step(cmd, 1, "qsa_prep")?;
+        }
         let sel = rows(&s.sel, t0, n, shape.sel_stride());
-        let use_sel = if sparse {
+        let use_sel = if sparse && !skip_attn {
             let score_stride = ((start_pos + n) / shape.kpool as usize).next_multiple_of(4);
             let scores = s.scores.slice(0, n * score_stride * 4);
             let used = self.o.indexer_select(
@@ -621,6 +650,7 @@ impl MetalQwen4Engine {
             attn_out: &attn_out,
         };
         match mode {
+            _ if skip_attn => {}
             Mode::Prefill if self.op_mode(mode, "attn") == Mode::Seq => {
                 self.o.qsa_attn(cmd, &bufs, shape, pos, nt, use_sel, loopy_metal::qwen4_ops::Q4O_ATTN_SPLIT_ALL)?;
                 self.step(cmd, 1, "qsa_attn")?;
@@ -635,8 +665,10 @@ impl MetalQwen4Engine {
                 self.step(cmd, 1 + use_sel as u32, "qsa_attn")?;
             }
         }
-        self.enc_out_combine(cmd, &qw.o, &attn_out, cfg.n_heads * cfg.value_dim, t0, n, mode)?;
-        self.step(cmd, 1, "qsa_out")?;
+        if !self.skip("out") {
+            self.enc_out_combine(cmd, &qw.o, &attn_out, cfg.n_heads * cfg.value_dim, t0, n, mode)?;
+            self.step(cmd, 1, "qsa_out")?;
+        }
         Ok(())
     }
 
@@ -660,8 +692,13 @@ impl MetalQwen4Engine {
         let m = &mw.moe;
         match self.op_mode(mode, "moe") {
             Mode::Seq => {
-                self.q.router_topk(cmd, &mw.router, &cur, d as u32, d as u32, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
-                self.step(cmd, 2, "router")?;
+                if !self.skip("router") {
+                    self.q.router_topk(cmd, &mw.router, &cur, d as u32, d as u32, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
+                    self.step(cmd, 2, "router")?;
+                }
+                if self.skip("moe") {
+                    return Ok(());
+                }
                 if n == 1 || n > QWEN4_METAL_MAX_WINDOW {
                     self.q.moe_gate_up(cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
                     self.step(cmd, 1, "moe_gate_up")?;
@@ -793,6 +830,7 @@ impl MetalQwen4Engine {
         self.tap(cmd, 2 * cfg.n_trunk_layers, &rows(&self.s.cur, t0 + n - 1, 1, d), d)?;
         let w = self.weights.output.q4w();
         match sampling {
+            SamplingMode::Greedy if self.skip("lm") => {}
             SamplingMode::Greedy => {
                 self.q.lm_head_argmax(
                     cmd,
@@ -1095,10 +1133,12 @@ impl MetalQwen4Engine {
                 self.parity ^= 1;
             }
             if let Some(pa) = pending_a.take() {
-                let (_, rep) = pa.wait()?;
+                let (t, rep) = pa.wait()?;
+                self.decode_gpu_ms += t.gpu_ms;
                 self.add_profile(rep);
             }
-            let (_, rep) = pending_b.wait()?;
+            let (t, rep) = pending_b.wait()?;
+            self.decode_gpu_ms += t.gpu_ms;
             self.add_profile(rep);
             self.parity ^= 1;
             self.seq_len += 1;
@@ -1134,6 +1174,10 @@ impl MetalQwen4Engine {
         let pf = self.prefill(prompt_tokens, mode)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_gpu_ms = pf.gpu_ms;
+        if self.profiling {
+            eprintln!("[qwen4-profile] prefill\n{}", self.profile_table());
+            self.reset_profile();
+        }
         let mut sampler = Sampler::new(cfg.sampling.clone());
         let mut generated: Vec<u32> = Vec::with_capacity(cfg.max_tokens);
         let mut stop_reason = StopReason::Length;
@@ -1148,6 +1192,7 @@ impl MetalQwen4Engine {
         };
 
         let decode_start = Instant::now();
+        self.decode_gpu_ms = 0.0;
         if cfg.max_tokens > 0 {
             let first = if greedy { pf.next_token_id } else { sampler.sample(pf.logits.as_deref().unwrap_or(&[])) };
             if let Some(r) = is_stop(first) {
@@ -1195,7 +1240,16 @@ impl MetalQwen4Engine {
         let prefill_tok_s = if prefill_ms > 0.0 { prompt_tokens.len() as f64 / (prefill_ms / 1000.0) } else { 0.0 };
         let active = self.weights.active_bytes_per_token() as f64;
         if self.profiling {
-            eprintln!("[qwen4-profile]\n{}", self.profile_table());
+            eprintln!("[qwen4-profile] decode ({} tokens)\n{}", generated.len().saturating_sub(1), self.profile_table());
+        }
+        if std::env::var_os("LOOPY_VERBOSE").is_some() {
+            eprintln!(
+                "[loopy] qwen4 metal: {} dispatches per decode token at seq_len {}; decode GPU {:.3} ms/token, wall {:.3} ms/token",
+                self.last_token_dispatches,
+                self.seq_len,
+                self.decode_gpu_ms / decode_toks.max(1) as f64,
+                decode_ms / decode_toks.max(1) as f64
+            );
         }
         Ok(GenerationOutput {
             token_ids: generated,
