@@ -88,7 +88,9 @@ pub struct Q4qHcParams {
     pub scale: f32,
     /// 1: `hc_down` also writes the grouped inverse RMS `[T][4]`, `hc_up_collapse` reads it.
     pub inv_buf: u32,
-    pub _pad: [u32; 2],
+    /// Rows per half of `q4q_hc_down_xn`.
+    pub r: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -356,11 +358,15 @@ fn n_tok_key(n_tok: u32) -> u32 {
 
 pub struct Qwen4QuantKernels {
     pub cache: Arc<PipelineCache>,
+    /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
+    /// into threadgroup memory first (function constant 2). `LOOPY_Q4_GRIDC=0` restores the copy.
+    pub grid_const: bool,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
-        Self { cache }
+        let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
+        Self { cache, grid_const }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -387,6 +393,32 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// `bind` with function constant 2 (`FC_FP16_ACC`, the kernel's variant switch) set.
+    fn bind_fc2(
+        &self,
+        cmd: &CommandBatch<'_>,
+        fn_name: &'static str,
+        qt: QuantType,
+        qt2: QuantType,
+        n_tok_key: u32,
+        fc2: bool,
+    ) -> Result<(), MetalError> {
+        let mut key = self.key(fn_name, qt, qt2, n_tok_key);
+        key.fp16_acc = fc2;
+        let pso = self.cache.get_pipeline(key)?;
+        cmd.set_pipeline(&pso);
+        Ok(())
+    }
+
+    /// Threadgroup bytes of the grid slot: none when the kernel reads the grid from constant memory.
+    fn moe_grid_bytes(&self, ty: QuantType) -> usize {
+        if self.grid_const {
+            16
+        } else {
+            grid_bytes(ty)
+        }
+    }
+
     /// Compile every pipeline variant this model needs (optional warm-up).
     pub fn warm_up(&self) -> Result<(), MetalError> {
         use QuantType::*;
@@ -401,9 +433,13 @@ impl Qwen4QuantKernels {
             self.cache.get_pipeline(self.key("q4q_lm_head_argmax_s1", Q6K, Q6K, nk))?;
         }
         for (gu, dn, sh) in [(IQ2XS, IQ2S, Q6K), (IQ2S, IQ3XXS, Q6K), (Q4K, Q4K, Q4K)] {
-            self.cache.get_pipeline(self.key("q4q_moe_gate_up", gu, sh, 1))?;
+            let mut k = self.key("q4q_moe_gate_up", gu, sh, 1);
+            k.fp16_acc = self.grid_const;
+            self.cache.get_pipeline(k)?;
             self.cache.get_pipeline(self.key("q4q_moe_gate_up_grouped", gu, sh, 2))?;
-            self.cache.get_pipeline(self.key("q4q_moe_down_combine", dn, sh, 1))?;
+            let mut k = self.key("q4q_moe_down_combine", dn, sh, 1);
+            k.fp16_acc = self.grid_const;
+            self.cache.get_pipeline(k)?;
             self.cache.get_pipeline(self.key("q4q_moe_down_grouped", dn, sh, 2))?;
         }
         Ok(())
@@ -654,6 +690,107 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// Decode HC, step 1 of 3: `xn[t] = GroupedRMSNorm(res_hc[t]) * norm_w` (`[T][n_streams * d]`)
+    /// and the inverse RMS `inv_out [T][4]`, with the arithmetic of `hc_down`'s on-the-fly norm.
+    pub fn hc_norm(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        xn: &BufferView,
+        inv_out: &BufferView,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("hc_norm", res_hc, 4)?;
+        if n_tok == 0 || xn.len < (n_tok * shape.n_streams * shape.d) as usize * 4 || inv_out.len < n_tok as usize * 16 {
+            return Err(invalid(format!("hc_norm: n_tok={n_tok} or short xn/inv buffers")));
+        }
+        let p = Self::hc_params(shape, n_tok)?;
+        self.bind(cmd, "q4q_hc_norm", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, res_hc);
+        cmd.set_view(1, norm_w);
+        cmd.set_view(2, xn);
+        cmd.set_view(3, inv_out);
+        cmd.set_bytes(4, &p);
+        cmd.dispatch_threadgroups([shape.n_streams, 8, n_tok], [32, 1, 1]);
+        Ok(())
+    }
+
+    /// Decode HC, step 2 of 3: `hc_li[t][r] = (1/hc) * (W_down @ xn[t])[r]` and
+    /// `lo[t][r] = SiLU(hc_li[t][r])` for `r < n_lr` (`lo [T][n_lr]`). Bitwise equal to `hc_down`;
+    /// `rows_per_half` (1, 2 or 4) only changes the grid.
+    pub fn hc_down_xn(
+        &self,
+        cmd: &CommandBatch<'_>,
+        xn: &BufferView,
+        w_down: &Q4Weight,
+        hc_li: &BufferView,
+        lo: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        rows_per_half: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_down_xn", w_down.ty)?;
+        check_w("hc_down_xn", &w_down.view, w_down.ty)?;
+        check_x("hc_down_xn", xn, 4)?;
+        if n_tok == 0 || !matches!(rows_per_half, 1 | 2 | 4) {
+            return Err(invalid(format!("hc_down_xn: n_tok={n_tok} rows_per_half={rows_per_half}")));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        let cols = shape.n_streams * shape.d;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, cols);
+        // Same block split as hc_down, so every row gets the same reduction order.
+        p.ks = ks_for(n_out, cols, HC_DOWN_R);
+        p.r = rows_per_half;
+        let rows_per_tg = rows_per_half * (8 / p.ks);
+        self.bind(cmd, "q4q_hc_down_xn", w_down.ty, w_down.ty, n_tok_key(n_tok))?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, xn);
+        cmd.set_view(2, hc_li);
+        cmd.set_view(3, lo);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([n_out.div_ceil(rows_per_tg), 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Decode HC, step 3 of 3: `cur[t][j] = (1/hc) * sum_s xn[t][s][j] * sigmoid((W_up @ lo[t])[s*d + j])`.
+    /// Bitwise equal to `hc_up_collapse`.
+    pub fn hc_up_xn(
+        &self,
+        cmd: &CommandBatch<'_>,
+        xn: &BufferView,
+        lo: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_up_xn", w_up.ty)?;
+        check_w("hc_up_xn", &w_up.view, w_up.ty)?;
+        check_x("hc_up_xn", lo, 4)?;
+        if n_tok == 0 || shape.d % HC_UP_COLS_PER_TG != 0 {
+            return Err(invalid(format!("hc_up_xn: n_tok={n_tok} d={}", shape.d)));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.out_stride = cur_stride;
+        p.ks = 1;
+        self.bind(cmd, "q4q_hc_up_xn", w_up.ty, w_up.ty, n_tok_key(n_tok))?;
+        cmd.set_view(0, &w_up.view);
+        cmd.set_view(1, xn);
+        cmd.set_view(2, lo);
+        cmd.set_view(3, cur);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
+        cmd.dispatch_threadgroups([shape.d / HC_UP_COLS_PER_TG, 1, 1], TPG);
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Router and MoE
     // -----------------------------------------------------------------------
@@ -795,11 +932,11 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         check_x("moe_gate_up", cur, cur_stride)?;
         let p = Self::moe_params(w, cur_stride, n_tok)?;
-        self.bind(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1)?;
+        self.bind_fc2(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, topk_ids);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
         cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
         Ok(())
     }
@@ -850,7 +987,7 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         let mut p = Self::moe_params(w, 0, n_tok)?;
         Self::set_hc(&mut p, shape);
-        self.bind(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1)?;
+        self.bind_fc2(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1, self.grid_const)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
@@ -860,7 +997,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(6, res_hc);
         cmd.set_view(7, hc_li);
         cmd.set_bytes(8, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.down_ty));
         cmd.dispatch_threadgroups([w.d / 16, n_tok, 1], TPG);
         Ok(())
     }

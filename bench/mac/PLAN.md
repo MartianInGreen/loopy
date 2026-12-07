@@ -274,3 +274,133 @@ Parity in this run: every loopy mode matches the f64 reference for all 128 token
 tg128 (49.4) still trails tg256 (53.9) inside the full synthetic process, where it runs right after pp2048. It reaches 53.4 when it runs alone, so something left over from the pp2048 run costs about 200 ms. I have not found what yet.
 
 Verdict: loopy is ahead of llama.cpp on every single-stream number on this box, by 1.07x (pp2048) to 1.50x (auto decode on code_refactor), and it is more accurate. It is not 3x. Batch end-to-end ties llama.cpp because prefill runs one slot at a time. Decode reaches 121 GB/s, 61% of the 200 GB/s THEORY.md ceiling (88.7 tok/s), and MTP k=1 reaches 61 to 67 tok/s, where THEORY.md expects about 120 at 80% acceptance. The gap is the verify window: 2 tokens cost 1.41x one token, where the bytes say 1.12x.
+
+### 2026-12-07 06:05 UTC: decode track, baseline and per-class profile
+
+Single-stream decode work runs in its own checkout on the box (`~/loopy-dec`) through `bench/mac/jobs/dec_run.sh`, which builds without the GPU lock and then runs a list of steps under one lock. Two new tests in `crates/loopy-engine/tests/qwen4_metal_tests.rs` do the measuring:
+- `decode_bench` runs 128 greedy tokens on each prompt of `bench/prompts_qwen4.json` with spec modes off and MTP k=1, one untimed pass and then 5 timed ones, and prints the medians, the token ids, the forward-window time for 1, 2 and 3 tokens and the MTP draft time. It fails if the modes emit different tokens.
+- `class_bench` replays one kernel class of every layer (HC, projections, attention output, router, MoE gate/up, MoE down, LM head) 50 times at the decode shapes, with and without the barrier the engine puts after every dispatch.
+
+Baseline (HEAD `ae81524`, 4 timed runs, run-to-run spread about 0.2%):
+
+| Prompt | off tok/s | MTP k=1 tok/s | accept length |
+| --- | ---: | ---: | ---: |
+| short_qa | 53.96 | 65.29 | 1.87 |
+| code_refactor | 53.35 | 67.25 | 1.94 |
+| long_context | 50.75 | 61.21 | 1.88 |
+| story_gen | 53.83 | 51.63 | 1.48 |
+
+A 1-token forward takes 18.5 ms on the GPU, 2 tokens 26.5 to 27.0 ms (1.43x) and 3 tokens 37.4 ms. The MTP draft takes 1.40 ms.
+
+Per-class time for one token across all 40 layers, in ms (2-token window in brackets):
+
+| Class | with barriers | without barriers |
+| --- | ---: | ---: |
+| HC (hc_down + hc_up_collapse, 80 sites) | 3.65 (6.74) | 2.11 (4.30) |
+| QKV and other input projections | 3.89 (4.38) | 3.55 (3.94) |
+| attention output | 1.81 (2.40) | 1.46 (1.75) |
+| router | 1.09 (1.29) | 0.96 (1.02) |
+| MoE gate/up | 2.61 (4.51) | 2.21 (4.13) |
+| MoE down + combine | 1.98 (3.13) | 1.42 (2.52) |
+| LM head | 1.99 (2.15) | 1.99 (2.15) |
+
+An empty kernel costs 2.3 to 2.7 us per dispatch with the barrier and 0.9 us without it. The decode step has about 457 dispatches, so barriers and kernel tails cost about 3.3 ms of the 18.5. Every decode kernel moves 250K to 320K weights per microsecond whatever the quant type, so the kernels are bound by instruction issue more than by bytes: about 3.24 G weights per token gives 10.8 ms of kernel time at that rate, close to the 11.3 ms the bytes alone need at 200 GB/s. The 2-token window costs 1.43x mostly in HC (+3.1 ms) and MoE (+3.1 ms), which scale with the token count, while the dense projections only add 12%.
+
+### 2026-12-07 06:12 UTC: HC knock-outs and hc_up from hc_li (rejected)
+
+Timing-only knock-outs of `hc_down`: skipping the inverse RMS saves 0.23 ms per token (2.13 to 1.90 ms), skipping the GEMV leaves 0.78 ms. So the HC GEMVs themselves are the cost, and the fused on-the-fly RMSNorm of the input costs little at 1 token but scales with the token count.
+
+`LOOPY_Q4_HCUP_DIRECT=1` fed `hc_up_collapse` the SiLU of `hc_li` through a new activation source instead of staging it in threadgroup memory. Same bits, slower: hc_up 1.96 ms against 1.44 at 1 token, 4.18 against 3.36 at 2, and MTP decode fell 1 to 2% (short_qa 63.80, code_refactor 65.22). Removed.
+
+### 2026-12-07 06:24 UTC: byte-vector conversion and xor signs in the dequant (rejected)
+
+`LOOPY_Q4_FASTDQ=1` converted the 4 grid bytes with one `uchar4` conversion and applied signs by xor of the float sign bits. Same bits, but MoE gate/up went from 2.6 to 3.6 ms per token and decode from 53 to 49.7 tok/s on code_refactor. The compiler already does well with the shift-and-mask form. Removed.
+
+### 2026-12-07 06:44 UTC: decode HC through a normalized copy for verify windows (accepted)
+
+`hc_down` computes RMSNorm on the fly for every weight block it reads, once per token, and `hc_up_collapse` does it again. For windows of 2 to 16 tokens the engine now runs HC as three kernels: `q4q_hc_norm` writes the normalized `res_hc` rows and the inverse RMS once, `q4q_hc_down_xn` runs the GEMV over that copy and also writes `SiLU(hc_li[..n_lr])`, and `q4q_hc_up_xn` runs the up GEMV and the collapse. The arithmetic of each value is the one `hc_down` + `hc_up_collapse` use, so the outputs are bitwise equal; `hc_down_and_up_collapse` in `qwen4_quant_test.rs` checks that for 1, 2, 3, 4, 8 and 16 tokens and 1, 2 and 4 rows per half. One token keeps the fused pair, because the extra dispatch makes the three-kernel form slower there (HC 3.9 to 4.0 ms against 3.65). `LOOPY_QWEN4_HC_XN=0` turns it off, the default is 1 row per half.
+
+Class bench, HC per token: 6.03 ms against 6.74 for a 2-token window, 9.63 against 11.27 for 4 tokens.
+
+Control, candidate, control (5 timed runs each, tok/s medians):
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 53.80 / 53.76 / 53.57 | 64.19 / 66.86 / 64.18 |
+| code_refactor | 52.87 / 52.83 / 52.85 | 65.54 / 68.00 / 65.29 |
+| long_context | 50.59 / 50.43 / 50.34 | 60.14 / 62.58 / 60.31 |
+| story_gen | 53.40 / 53.45 / 53.59 | 50.76 / 53.03 / 50.72 |
+
+MTP decode gains 3.8% to 4.5% on every prompt, off mode is within 0.3%. The 2-token window goes from 27.3 to 25.8 ms (1.43x to 1.36x a 1-token forward), the 3-token window from 38.4 to 35.6 ms. All three runs emit the baseline tokens.
+
+### 2026-12-07 06:36 UTC: rows per half of the decode GEMVs (rejected)
+
+More threadgroups per dispatch should shorten the kernel tails the barrier waits for, and the per-row arithmetic does not depend on how many rows a half owns, so I made the rows per half a knob of the MoE gate/up (2 to 1 gate+up row pairs), MoE down (2 to 1), the dense GEMV (2 to 1 or 4) and the fused `hc_down` (4 to 2 or 1). The kernel suites pass bitwise with every setting. Every change made things slower:
+
+| Class, 1 token (2 tokens) | default | fewer rows | 4 rows |
+| --- | ---: | ---: | ---: |
+| MoE gate/up | 2.63 (4.52) | 3.08 (4.56) | |
+| MoE down | 1.99 (3.14) | 2.04 (3.26) | |
+| projections | 3.88 (4.48) | 4.07 (4.83) | 3.96 (6.35) |
+| attention output | 1.73 (2.38) | 1.90 (3.19) | 1.84 (3.22) |
+| hc_down | 1.82 to 2.09 (3.04 to 3.28) | 2.28 at 2 rows, 3.17 at 1 (4.36, 4.84) | |
+
+Fewer rows per thread means less independent work in flight per thread, and that costs more than the shorter tail saves. Reverted.
+
+### 2026-12-07 06:52 UTC: two weight blocks per loop step in the 1-token GEMVs (rejected)
+
+To get more loads in flight per thread, the 1-token path of `q4q_core` decoded two weight blocks per step and then added the two partial sums in block order (same bits; the kernel suites pass). It made every class slower: MoE gate/up 2.5 to 3.7 ms, HC 3.25 to 4.43 ms, projections 3.95 to 4.51 ms, and off-mode decode fell from 53.8 to 44.9 tok/s on short_qa. The extra registers cost more occupancy than the extra loads buy. Together with the rows-per-half result, the decode kernels sit at a balance point between work per thread and threads per core. Removed.
+
+### 2026-12-07 07:04 UTC: IQ grids from constant memory in the per-token MoE kernels (accepted)
+
+`q4q_moe_gate_up` and `q4q_moe_down_combine` copied the IQ grid (4 to 8 KB) into threadgroup memory in every threadgroup, then waited on a barrier, for 18 to 27 threadgroups per expert slot. They now read the program-scope grid tables directly. The dequant code is the same template over the grid pointer type, so the bits do not change. Class bench, MoE per token: 4.26 ms against 4.51 for 1 token, 7.21 against 7.65 for 2. `LOOPY_Q4_GRIDC=0` restores the copy.
+
+Control, candidate, control (5 timed runs each, tok/s medians, HC change above already in):
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 53.81 / 54.60 / 53.63 | 66.95 / 67.98 / 66.91 |
+| code_refactor | 53.01 / 53.69 / 52.72 | 68.14 / 69.13 / 68.13 |
+| long_context | 50.41 / 51.30 / 50.22 | 62.70 / 63.52 / 62.69 |
+| story_gen | 53.76 / 54.43 / 53.47 | 52.96 / 53.77 / 53.00 |
+
+The candidate beats both controls on all 8 cells, by 1.2% to 1.8%, and an earlier run (06:09, 3 timed runs) gave the same direction. The 1-token forward goes from 18.6 to 18.3 ms, the 2-token window from 25.5 to 25.0 ms. Same tokens in every run. One oddity: the control that opened this job, right after the class benches, ran at 55.7 tok/s off on short_qa, faster than anything since. I could not reproduce it and have no explanation; the two controls next to the candidate agree with each other within 0.5%.
+
+### 2026-12-07 07:22 UTC: grouped MoE path for 2-token verify windows (rejected)
+
+`LOOPY_QWEN4_MOE_TOKEN_MAX=1` sends 2-token windows through the grouped MoE path (plan, grouped gate/up, grouped down, combine), which reads each expert used by the window once and the shared expert once. It costs two more dispatches per layer and the plan kernel, and it lost by a wide margin: MTP k=1 63.05 / 62.83 / 58.39 / 49.60 tok/s against controls of 69.31 / 70.62 / 64.72 / 54.97 and 69.27 / 70.79 / 64.63 / 54.83, and the 2-token window went from 24.8 to 27.2 ms. Same tokens. At 2 tokens the two windows share few routed experts, so there is little to dedupe. Default stays at 3.
+
+### 2026-12-07 07:50 UTC: decode track, before and after
+
+Final branch state against the same binary with both changes switched off (`LOOPY_QWEN4_HC_XN=0 LOOPY_Q4_GRIDC=0`), control, candidate, control, 5 timed runs each, tok/s medians:
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 56.76 / 54.94 / 53.93 | 66.35 / 69.21 / 65.20 |
+| code_refactor | 53.14 / 53.94 / 53.10 | 66.48 / 70.39 / 66.53 |
+| long_context | 50.53 / 51.46 / 50.54 | 61.26 / 64.74 / 61.31 |
+| story_gen | 53.62 / 54.76 / 53.75 | 51.62 / 54.85 / 51.70 |
+
+The first control's short_qa off median is an outlier (its 5 runs spread from 54.3 to 57.0, the widest of the day); the other 15 cells agree. MTP k=1 is up 4.0% to 6.2% on every prompt and off mode 1.5% to 2.1%. The 1-token forward went from 18.5 to 18.2 ms on the GPU, the 2-token window from 26.2-26.9 to 24.5 ms, so a verify window now costs 1.35x a decode token (1.43x before). All three runs emit the baseline tokens.
+
+Synthetic tg128 (`dec_tg.sh`, 5 alternating processes): 54.54 tok/s with both changes off, 55.49 with them on (+1.7%). The first control run read 49.7, the usual cold first process.
+
+Gates on the final branch state: `qwen4_quant_test` (16 tests) and `qwen4_ops_test` (15) pass with the real tensors, including the token-t-of-n against 1-token rules. `qwen4_spec_parity.sh dec_spec "off mtp1 auto"`: all 3 modes emit the same 128 tokens on all 4 prompts, and the f64 agreement is unchanged (all 128 on short_qa and long_context, first divergence at 107 on story_gen, token 0 on code_refactor). CLI decode there: off 55.3 / 54.5 / 51.6 / 55.1, MTP k=1 69.3 / 70.5 / 64.7 / 54.6, auto 69.5 / 70.6 / 64.6 / 55.2. `qwen4_batch_parity.sh`: 8 of 8 and 16 of 16 slots match single-stream; aggregate batch decode 101.0 tok/s at 8 and 113.6 at 16 (99.1 and 103.9 in the 06:00 comparison).
+
+### STATUS 2026-12-07 07:55 UTC: decode track
+
+Best against baseline (same binary, changes off, medians of 5): MTP k=1 decode 69.2 / 70.4 / 64.7 / 54.9 tok/s on short_qa / code_refactor / long_context / story_gen, up from 65.2-66.4 / 66.5 / 61.3 / 51.7. Off mode 54.9 / 53.9 / 51.5 / 54.8, up from 53.9 / 53.1 / 50.5 / 53.7. Synthetic tg128 55.5 tok/s, up from 54.5. A 2-token verify window costs 1.35x a decode token, down from 1.43x. None of the goals is met: MTP decode is at about half of 131 tok/s, tg128 is at 63% of the 88.7 tok/s ceiling, and the verify window is above 1.15x.
+
+Two changes landed (HC through a normalized copy for verify windows, IQ grids from constant memory). Five did not: hc_up reading SiLU of hc_li directly, the uchar4/xor dequant, rows per half (in 4 kernel families), two blocks per loop step, and the grouped MoE path for 2 tokens. The last three in a row made things slower, which is the stop condition.
+
+What limits decode now, measured:
+- The kernels are bound by instruction issue, not bytes. Every decode GEMV moves 250K to 320K weights per microsecond whatever the format, so about 3.24 G weights per token take about 10.8 ms. The bytes alone would take 11.3 ms at 200 GB/s, so the two limits are close, but the GPU does not overlap them: each change that put more work in flight per thread (more rows, two blocks) lost occupancy and got slower, and each change that cut work per thread (fewer rows) lost the latency hiding.
+- Barriers and kernel tails cost about 3.3 ms of the 18.2 ms token. There are about 457 dispatches, and an empty dispatch costs 2.3 to 2.7 us with the barrier against 0.9 without.
+- Verify windows scale with the token count in HC and MoE. After the HC change, HC costs 6.0 ms for 2 tokens against 3.3 to 3.7 for 1, and MoE 7.2 against 4.3. Different tokens in a window share few routed experts, so deduping them (the grouped path) does not pay at 2 tokens.
+- The MTP draft adds 1.4 ms per verify cycle and story_gen accepts only 48% of drafts, so MTP barely beats off mode there.
+
+Remaining levers, best first:
+1. A different lane layout for the IQ2_XS/IQ2_S/IQ3_XXS dequant that does fewer instructions per weight (for example 32 weights per lane with one 16-byte load, or the grid lookup done once per 8 weights and shared across 2 rows). This is the only lever that attacks the issue limit; worth up to about 3 ms per token.
+2. Fewer barriers: fuse the router top-k into its GEMV, fold the small norm and copy kernels into their neighbours, and skip barriers between dispatches that touch disjoint buffers. About 0.5 to 1 ms per token.
+3. Shared expert computed once per 2-token window with the 2-token core (same bits). About 1% of a verify window.
+4. A cheaper MTP draft. It costs 1.4 ms per verify cycle, about 5% of the cycle; I have not profiled where it goes.
