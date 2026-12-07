@@ -274,3 +274,39 @@ Parity in this run: every loopy mode matches the f64 reference for all 128 token
 tg128 (49.4) still trails tg256 (53.9) inside the full synthetic process, where it runs right after pp2048. It reaches 53.4 when it runs alone, so something left over from the pp2048 run costs about 200 ms. I have not found what yet.
 
 Verdict: loopy is ahead of llama.cpp on every single-stream number on this box, by 1.07x (pp2048) to 1.50x (auto decode on code_refactor), and it is more accurate. It is not 3x. Batch end-to-end ties llama.cpp because prefill runs one slot at a time. Decode reaches 121 GB/s, 61% of the 200 GB/s THEORY.md ceiling (88.7 tok/s), and MTP k=1 reaches 61 to 67 tok/s, where THEORY.md expects about 120 at 80% acceptance. The gap is the verify window: 2 tokens cost 1.41x one token, where the bytes say 1.12x.
+
+### 2026-12-07 06:15 UTC: prefill ceiling measured (branch qwen4-climb-prefill)
+
+Goal of this branch: pp128 903, pp512 948, pp2048 1421 tok/s (3x llama.cpp), and a lower TTFT on 36 to 47-token prompts. Start: pp128 348, pp512 455, pp2048 506.
+
+`bench/mac/mma_peak.swift` and `bench/mac/mma_tile.swift` measure the matrix paths (table in THEORY.md). `simdgroup_float8x8` reaches 6.18 TFLOPS from registers and 5.33 TFLOPS fed from threadgroup memory. `simdgroup_half8x8` reaches 6.38, so half precision is worth 3%. The prefill GEMMs are 5.55 GFLOP per token. pp2048 at 1421 tok/s would need 7.9 TFLOPS on the GEMMs alone, above peak. pp512 at 948 needs 5.26 TFLOPS, which is the threadgroup-fed peak with no dequant work at all. Neither target can be hit on this GPU. The practical ceiling, at the 4.3 TFLOPS the best dense tile reaches plus the measured attention and GDN time, is about 650 to 700 tok/s.
+
+Kernel breakdown at T = 512 (`bench_prefill` in `qwen4_quant_test.rs`, LOOPY_Q4Q_BENCH=1), 1137 ms in all: MoE gate_up 376 ms, MoE down 210, MoE plan 23, MoE combine 14, dense GEMMs about 380 at 3.8 TFLOPS, HC 146. The MoE plan alone is 83 ms at T = 2048. At T = 40 and 128 the MoE tiles are mostly empty: each expert gets 1 to 4 pairs and still dequantizes a 32-row tile.
+
+Rejected before any engine run:
+- f16 hi+lo split of activations. f16 MMA is 1.03x f32 MMA here, and the split needs two or three MMAs per product.
+- A 64x64 tile with 128 threads (16 accumulators per simdgroup). It spills and runs at 790 GFLOP/s.
+- GEMV for every expert at large T. The decode GEMV core tops out at 1.2 to 1.3 TFLOPS, so it only wins for experts with few pairs.
+
+### 2026-12-07 06:35 UTC: MoE prefill v2, per-expert tile classes
+
+`q4q_moe_plan2` (one threadgroup, threadgroup atomics, about 80 us at every T against 0.59 ms at T = 512 and 2.07 ms at T = 2048 for the old plan) sorts each expert into a class by its pair count c: GEMV when c <= 4 (`LOOPY_QWEN4_MOE_GV`), otherwise floor(c / 32) tiles of 32 plus one tile of 32, 16 or 8 for the remainder. It writes the indirect dispatch arguments of the 4 gate_up and 4 down classes, so the host never reads a count. The tile kernels share the K order of the old 32-pair kernels, so an expert in the 32 class gives the same bits as before; a GEMV-class expert differs by f32 rounding (within 1e-5 in `moe2_prefill_matches_v1`). `LOOPY_QWEN4_MOE_V1=1` runs the old path.
+
+Kernel bench, uniform routing, IQ2_XS layer (gate_up / down, ms): T = 40 5.82 / 3.30 to 1.79 / 1.13, T = 128 8.17 / 4.70 to 3.39 / 2.24, T = 512 9.0 / 5.5 to 7.84 / 4.89, T = 2048 about equal.
+
+Engine A/B (`pp_ab.sh moe2_ab`, one binary, A = `LOOPY_QWEN4_MOE_V1=1`, B = default, A B A B ... with a warm pass before every case, tok/s):
+
+| Case | A median (6 runs) | B median (5 runs) | B/A |
+| --- | ---: | ---: | ---: |
+| pp40 | 187.5 | 269.0 | 1.435 |
+| pp128 | 348.8 | 450.8 | 1.293 |
+| pp512 | 456.5 | 518.5 | 1.136 |
+| pp2048 | 504.9 | 524.8 | 1.039 |
+
+Every B run beats both neighbouring A runs on pp40, pp128 and pp512. At pp2048 the last pair tied at 503.1, when both sides slowed down by the same amount.
+
+Gates (`bench/mac/jobs/prefill_gates.sh moe2_gates`): both kernel suites pass, including `moe2_prefill_matches_v1` and the bitwise tests. off, mtp1 and auto emit the same tokens on all 4 prompts. Batch 8 and batch 16 slots match single-stream output (8/8, 16/16). Against the f64 reference, long_context still matches all 128 tokens and story_gen still diverges at 107. Two prompts moved:
+- code_refactor now matches all 128 tokens. The old token-0 divergence was not a near-tie: teacher-forced, the old run picked the reference's rank-2 token with a gap of 1.26 logits.
+- short_qa now diverges at 92, where the reference margin is 0.097 (rank 1, a near-tie).
+
+Teacher-forced agreement (`loopy reference --teacher-force`, f64, those two prompts): base 128 + 127, MoE v2 127 + 128. The total does not drop, and the one remaining miss is a near-tie instead of a 1.26-logit error. Accepted with gv = 4.

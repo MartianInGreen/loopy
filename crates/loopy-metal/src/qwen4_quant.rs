@@ -139,6 +139,27 @@ pub struct Q4qMoePfParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qPlan2Params {
+    pub n_tok: u32,
+    pub top_k: u32,
+    pub gv_max: u32,
+    pub max32: u32,
+    pub gu_x_gv: u32,
+    pub gu_x_mma: u32,
+    pub dn_x_gv: u32,
+    pub dn_x_mma: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4qMoe2Params {
+    pub m: Q4qMoeParams,
+    pub max32: u32,
+    pub _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Q4qLmParams {
     pub n_tok: u32,
     pub n_rows: u32,
@@ -332,6 +353,29 @@ fn ks_for(rows: u32, cols: u32, rows_per_half: u32) -> u32 {
         ks *= 2;
     }
     ks
+}
+
+/// (rows, tokens, threads) of a prefill GEMM tile code (0 = the original 32x32 kernel).
+pub fn gemm_tile_dims(tile: u32) -> (u32, u32, u32) {
+    match tile {
+        2 => (64, 32, 128),
+        3 => (32, 64, 128),
+        5 => (32, 128, 256),
+        6 => (64, 64, 256),
+        7 => (64, 128, 512),
+        _ => (32, 32, 128),
+    }
+}
+
+/// Threadgroup bytes of the `q4q_gemm_pf` tile memory for `nw` matrices.
+fn gemm_tile_bytes(nw: u32, tm: u32, tn: u32) -> usize {
+    (4 * (nw * tm * 32 + tn * 32).max(nw * tm * tn)) as usize
+}
+
+/// `LOOPY_Q4Q_GEMM_TILE` (debug): force the dense prefill GEMM tile code.
+fn gemm_tile_override() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LOOPY_Q4Q_GEMM_TILE").ok().and_then(|v| v.trim().parse().ok()))
 }
 
 /// Rows per half of `hc_down`.
@@ -1023,6 +1067,22 @@ impl Qwen4QuantKernels {
         n_tok: u32,
         epi: &Q4Epilogue,
     ) -> Result<(), MetalError> {
+        let tile = gemm_tile_override().unwrap_or(0);
+        self.gemm_prefill_tiled(cmd, mat, x, x_stride, n_tok, epi, tile)
+    }
+
+    /// `gemm_prefill` with an explicit tile: 0 = the original 32x32 kernel, otherwise
+    /// `q4q_gemm_pf` with the shape of `gemm_tile_dims`. Every tile gives the same bits.
+    pub fn gemm_prefill_tiled(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: &Q4Mat,
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        epi: &Q4Epilogue,
+        tile: u32,
+    ) -> Result<(), MetalError> {
         check_ty("gemm_prefill", mat.ty)?;
         check_w("gemm_prefill", &mat.w, mat.ty)?;
         check_x("gemm_prefill", x, x_stride)?;
@@ -1048,17 +1108,22 @@ impl Qwen4QuantKernels {
             p.n_streams = shape.n_streams;
             hc = Some(hc_li);
         }
-        self.bind(cmd, "q4q_gemm_prefill", mat.ty, mat.ty, 1)?;
+        if tile == 0 {
+            self.bind(cmd, "q4q_gemm_prefill", mat.ty, mat.ty, 1)?;
+        } else {
+            self.bind(cmd, "q4q_gemm_pf", mat.ty, mat.ty, tile)?;
+        }
         cmd.set_view(0, &mat.w);
         cmd.set_view(1, x);
         cmd.set_view(2, &mat.out);
         cmd.set_view(3, hc.unwrap_or(x));
         cmd.set_bytes(4, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(mat.ty));
-        cmd.dispatch_threadgroups(
-            [mat.rows.div_ceil(Q4Q_GEMM_TILE), n_tok.div_ceil(Q4Q_GEMM_TILE), 1],
-            TPG,
-        );
+        let (tm, tn, nthr) = gemm_tile_dims(tile);
+        if tile != 0 {
+            cmd.set_threadgroup_memory(1, gemm_tile_bytes(1, tm, tn));
+        }
+        cmd.dispatch_threadgroups([mat.rows.div_ceil(tm), n_tok.div_ceil(tn), 1], [nthr, 1, 1]);
         Ok(())
     }
 
@@ -1078,6 +1143,54 @@ impl Qwen4QuantKernels {
         self.bind(cmd, "q4q_hc_rms", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, res_hc);
         cmd.set_view(1, inv);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([n_tok, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Bytes of the `part` scratch of `hc_down_split` for `n_tok` tokens.
+    pub fn hc_down_split_bytes(shape: &Q4HcShape, n_tok: u32) -> usize {
+        (shape.n_streams * n_tok * shape.hc_li_stride) as usize * 4
+    }
+
+    /// Prefill `hc_down` split by stream (4x the threadgroups of `hc_down_prefill`): per-stream
+    /// partial GEMMs into `part`, then a reduce into `hc_li`. Two dispatches with a barrier
+    /// between them, which this function encodes.
+    pub fn hc_down_split(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        inv: &BufferView,
+        w_down: &Q4Weight,
+        part: &BufferView,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_down_split", w_down.ty)?;
+        check_w("hc_down_split", &w_down.view, w_down.ty)?;
+        if part.len < Self::hc_down_split_bytes(shape, n_tok) {
+            return Err(invalid("hc_down_split: part scratch too small".into()));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
+        self.bind(cmd, "q4q_hc_down_split", w_down.ty, w_down.ty, 1)?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, inv);
+        cmd.set_view(4, part);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.set_threadgroup_memory(1, 4 * 2 * 32 * 32);
+        cmd.dispatch_threadgroups([n_out.div_ceil(32), n_tok.div_ceil(32), shape.n_streams], TPG);
+        cmd.memory_barrier_buffers();
+        self.bind(cmd, "q4q_hc_down_reduce", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, part);
+        cmd.set_view(1, hc_li);
         cmd.set_bytes(2, &p);
         cmd.dispatch_threadgroups([n_tok, 1, 1], TPG);
         Ok(())
@@ -1227,6 +1340,120 @@ impl Qwen4QuantKernels {
         cmd.set_bytes(5, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
         cmd.dispatch_threadgroups([w.d / Q4Q_GEMM_TILE, max_tiles, 1], TPG);
+        Ok(())
+    }
+
+    /// Capacity of the 32-pair tile list of a v2 MoE plan.
+    fn moe2_max32(n_tok: u32, top_k: u32) -> u32 {
+        (n_tok * top_k).div_ceil(32) + n_tok.div_ceil(32) + 257
+    }
+
+    /// u32 words of a v2 MoE prefill plan (`moe2_plan`).
+    pub fn moe2_plan_words(n_tok: u32, top_k: u32) -> usize {
+        let n = n_tok as usize;
+        (4 + 514 + 32 + 4) + n * 9 + 257 + 2 * Self::moe2_max32(n_tok, top_k) as usize + 4 * 257
+    }
+
+    /// v2 MoE prefill plan (1 dispatch, 1 threadgroup): pair lists per expert, per-expert tile
+    /// classes and the indirect arguments of `moe2_gate_up` / `moe2_down`. Experts with at most
+    /// `gv_max` pairs take the GEMV class.
+    pub fn moe2_plan(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        topk_ids: &BufferView,
+        plan: &BufferView,
+        n_tok: u32,
+        gv_max: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || w.top_k > 8 {
+            return Err(invalid(format!("moe2_plan: n_tok={n_tok} top_k={}", w.top_k)));
+        }
+        if plan.len < Self::moe2_plan_words(n_tok, w.top_k) * 4 || plan.offset % 16 != 0 {
+            return Err(invalid("moe2_plan: plan buffer too small or not 16-byte aligned".into()));
+        }
+        let p = Q4qPlan2Params {
+            n_tok,
+            top_k: w.top_k,
+            gv_max,
+            max32: Self::moe2_max32(n_tok, w.top_k),
+            gu_x_gv: w.ff / 16,
+            gu_x_mma: w.ff / 32,
+            dn_x_gv: w.d / 16,
+            dn_x_mma: w.d / 32,
+        };
+        self.bind(cmd, "q4q_moe_plan2", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, topk_ids);
+        cmd.set_view(1, plan);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([1, 1, 1], [1024, 1, 1]);
+        Ok(())
+    }
+
+    /// Byte offset in the plan of the indirect arguments of v2 kernel `i` (0..3 gate_up, 4..7 down).
+    fn moe2_args(plan: &BufferView, i: usize) -> usize {
+        plan.offset + (4 + 514 + 4 * i) * 4
+    }
+
+    /// v2 gate/up over a `moe2_plan`: 4 indirect dispatches (GEMV class, then MMA tiles of 32,
+    /// 16 and 8 pairs) that write disjoint rows, so they need no barrier between them.
+    pub fn moe2_gate_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        plan: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe2_gate_up", cur, cur_stride)?;
+        let p = Q4qMoe2Params { m: Self::moe_params(w, cur_stride, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
+        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
+            if tn == 0 {
+                self.bind(cmd, "q4q_moe2_gate_up_gemv", w.gu_ty, w.sh_ty, 1)?;
+            } else {
+                self.bind(cmd, "q4q_moe2_gate_up", w.gu_ty, w.sh_ty, tn)?;
+                cmd.set_threadgroup_memory(1, 4 * (2 * 32 * 32 + tn as usize * 32));
+            }
+            self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+            cmd.set_view(6, plan);
+            cmd.set_bytes(9, &p);
+            cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty).max(grid_bytes(w.sh_ty)));
+            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, i), TPG);
+        }
+        Ok(())
+    }
+
+    /// v2 down over a `moe2_plan`: `ys [T][9][d]` in 4 indirect dispatches. Follow with
+    /// `moe_combine`.
+    pub fn moe2_down(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        ys: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        let p = Q4qMoe2Params { m: Self::moe_params(w, 0, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
+        for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8)] {
+            if tn == 0 {
+                self.bind(cmd, "q4q_moe2_down_gemv", w.down_ty, w.sh_ty, 1)?;
+            } else {
+                self.bind(cmd, "q4q_moe2_down", w.down_ty, w.sh_ty, tn)?;
+                cmd.set_threadgroup_memory(1, 4 * (32 * 32 + tn as usize * 32).max(32 * tn as usize));
+            }
+            cmd.set_view(0, &w.down_exps);
+            cmd.set_view(1, &w.sh_down);
+            cmd.set_view(2, moe_inter);
+            cmd.set_view(3, plan);
+            cmd.set_view(4, ys);
+            cmd.set_bytes(5, &p);
+            cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty).max(grid_bytes(w.sh_ty)));
+            cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, 4 + i), TPG);
+        }
         Ok(())
     }
 
