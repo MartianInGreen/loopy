@@ -57,6 +57,15 @@ impl BatchQwen4Engine {
         self.eng.warmup()
     }
 
+    /// Per-stage GPU table of the inner engine (`LOOPY_QWEN4_PROFILE=1`).
+    pub fn profile_table(&self) -> String {
+        self.eng.profile_table()
+    }
+
+    pub fn reset_profile(&mut self) {
+        self.eng.reset_profile()
+    }
+
     pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
         self.check_slot(slot)?;
         self.eng.reset_seq(slot)

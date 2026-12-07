@@ -550,3 +550,23 @@ Remaining levers, best first:
 4. MMA flash attention for QSA prefill (up to about 6% of pp2048).
 5. Chunkwise-parallel (WY) GDN (up to about 5% of pp2048).
 6. A narrower token tile for hc_up_collapse on the last partial tile of short windows (hc_up is about 9% of pp40).
+
+### 2026-12-07 08:35 UTC: decode and prefill tracks merged into t3/qwen-mac-mini-speedup
+
+Both branches started from ae81524. The only code conflicts were in the MoE gate/up templates of `qwen4_quant.metal`: the decode branch made the IQ grid pointer a template parameter (constant memory or threadgroup), the prefill branch made the entry list one (thread array or device plan). The merged `q4q_gate_up_body` and `q4q_gate_up_dispatch` take both, and the prefill GEMV class casts its grid to `threadgroup const uint*` as before. In `qwen4.rs` both sets of engine fields stay.
+
+Gates on the merged tree (`prefill_gates.sh merge_gates`): `qwen4_quant_test` 19/19 and `qwen4_ops_test` 15/15 (1 ignored bench). off, mtp1 and auto emit the same tokens on all 4 prompts. Against f64: short_qa 92, code_refactor all 128, long_context all 128, story_gen 107, the same as the prefill branch's final state. Batch 8 and 16 slots match single-stream (8/8, 16/16).
+
+Interference check, one binary, each track's knobs switched off as the control:
+
+| Metric | control | merged | branch report |
+| --- | ---: | ---: | ---: |
+| decode_bench off, tok/s (C1 / cand / C2) | 53.9 / 53.2 / 50.7 / 53.7 | 55.0 / 54.1 / 51.4 / 54.9 | 54.9 / 53.9 / 51.5 / 54.8 |
+| decode_bench mtp1, tok/s | 65.1 / 60.2 / 61.1 / 51.5 | 69.2 / 63.8 / 64.7 / 54.8 | 69.2 / 70.4 / 64.7 / 54.9 |
+| 2-token window, GPU ms | 27.0 / 26.2 | 24.5 | 24.5 |
+| tg128 (5 alternating processes) | 54.4 | 55.6 | 55.5 |
+| pp40 / pp128 / pp512 / pp2048 (pp_ab, 5 runs) | 187.4 / 348.0 / 456.5 / 504.0 | 296.3 / 486.4 / 557.8 / 547.8 | 296.3 / 486.5 / 557.8 / 550.3 |
+
+The decode control turns off `LOOPY_QWEN4_HC_XN` and `LOOPY_Q4_GRIDC`, the prefill control sets `LOOPY_QWEN4_MOE_V1=1 LOOPY_Q4Q_GEMM_TILE=0 LOOPY_QWEN4_HC_NARROW=0`. Both tracks' gains carry over unchanged. The one number that moved is MTP on code_refactor, 63.8 against 70.4 in the decode branch. That is not interference: the prefill branch changed code_refactor's tokens (it now matches f64 for all 128), and MTP accepts 1.75 tokens per step on the new text against 1.94 on the old. Both controls show the same 1.75.
+
+Batch on the merged tree (CLI, `merge_gates_batch`): batch 8 aggregate decode 101.5 tok/s, end-to-end generation 40.8, prefill 15.1 s, decode 10.0 s. Batch 16: 114.0, 39.8, 33.6 s, 17.8 s.

@@ -362,3 +362,68 @@ fn decode_bench() {
     println!("DBDRAFT k=1: wall {:.2} ms (median of 9)", v[4]);
     assert_eq!(bad, 0, "token mismatches");
 }
+
+/// Batch decode step timing: `LOOPY_BS_SLOTS` (default 8 and 16) slots prefilled with the bench
+/// prompts in turn, then `LOOPY_BS_STEPS` greedy steps of all slots. Prints the median GPU and
+/// wall ms of a step and the aggregate tok/s, and a hash of the emitted tokens so runs of
+/// different kernels can be compared. With `LOOPY_QWEN4_PROFILE=1` it prints the per-stage table.
+#[test]
+fn batch_step_bench() {
+    use loopy_engine::{BatchEngineConfig, BatchQwen4Engine};
+    let Some(w) = weights() else { return };
+    let slots: Vec<usize> = std::env::var("LOOPY_BS_SLOTS").unwrap_or("8,16".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let steps: usize = std::env::var("LOOPY_BS_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let ids: Vec<String> = std::env::var("LOOPY_BS_PROMPTS")
+        .unwrap_or("short_qa,code_refactor,long_context,story_gen".into())
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    let prompts: Vec<Vec<u32>> = ids.iter().map(|p| prompt_tokens(p)).collect();
+    let max_b = *slots.iter().max().unwrap();
+    let max_len = prompts.iter().map(|p| p.len()).max().unwrap() + steps + 128;
+    let mut e = BatchQwen4Engine::from_weights(
+        w.clone(),
+        BatchEngineConfig { max_batch: max_b, initial_full_kv_capacity: max_len, ..BatchEngineConfig::default() },
+    )
+    .unwrap();
+    e.warmup().unwrap();
+    for &b in &slots {
+        let mut cur = Vec::new();
+        let t = std::time::Instant::now();
+        for s in 0..b {
+            let p = &prompts[s % prompts.len()];
+            e.ensure_slot_capacity(s, p.len() + steps + 128).unwrap();
+            let pf = e.prefill_slot(s, p, 0, SamplingMode::Greedy).unwrap();
+            cur.push((s, pf.next_token_id));
+        }
+        let pf_ms = t.elapsed().as_secs_f64() * 1000.0;
+        e.reset_profile();
+        let mut gpu = Vec::new();
+        let mut wall = Vec::new();
+        let mut hash = 0u64;
+        for i in 0..steps {
+            let out = e.step_batch(&cur).unwrap();
+            if i >= 2 {
+                gpu.push(out.gpu_ms);
+                wall.push(out.wall_ms);
+            }
+            for (k, &(s, tok)) in out.slot_tokens.iter().enumerate() {
+                hash = hash.wrapping_mul(1_000_003).wrapping_add(tok as u64 * 31 + s as u64);
+                cur[k] = (s, tok);
+            }
+        }
+        gpu.sort_by(|a, b| a.total_cmp(b));
+        wall.sort_by(|a, b| a.total_cmp(b));
+        let (g, wl) = (gpu[gpu.len() / 2], wall[wall.len() / 2]);
+        println!(
+            "BS b={b:2}: prefill {pf_ms:.0} ms, step gpu {g:.2} ms, wall {wl:.2} ms, {:.1} tok/s (wall), tokens hash {hash:016x}",
+            b as f64 * 1000.0 / wl
+        );
+        if std::env::var("LOOPY_QWEN4_PROFILE").is_ok_and(|v| v == "1") {
+            println!("{}", e.profile_table());
+        }
+        for s in 0..b {
+            e.reset_slot(s).unwrap();
+        }
+    }
+}
