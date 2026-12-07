@@ -491,6 +491,11 @@ pub struct MetalQwen4Engine {
     par_gather: bool,
     /// Print a CPU/GPU time split of every batch step (`LOOPY_QWEN4_STEP_TIMING=1`).
     step_timing: bool,
+    /// MTP steps queue the draft and the verify window's layers before the PLE layer back to
+    /// back, and encode the rest of the window while the GPU runs them (`LOOPY_QWEN4_SPEC_PIPE`).
+    spec_pipe: bool,
+    /// GPU ms of the MTP steps of the current generation (drafts and verify windows).
+    spec_gpu_ms: f64,
 }
 
 impl MetalQwen4Engine {
@@ -601,6 +606,8 @@ impl MetalQwen4Engine {
             hc_narrow_max: env_usize("LOOPY_QWEN4_HC_NARROW", DEFAULT_HC_NARROW_MAX),
             par_gather: std::env::var("LOOPY_QWEN4_PAR_GATHER").map_or(true, |v| v.trim() != "0"),
             step_timing: env_flag("LOOPY_QWEN4_STEP_TIMING"),
+            spec_pipe: std::env::var("LOOPY_QWEN4_SPEC_PIPE").map_or(true, |v| v.trim() != "0"),
+            spec_gpu_ms: 0.0,
         })
     }
 
@@ -2050,10 +2057,82 @@ impl MetalQwen4Engine {
             let h = if j == 0 { h0.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
             self.enc_mtp(&mut cmd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
         }
-        self.finish(cmd.commit_async()?)?;
+        self.spec_gpu_ms += self.finish(cmd.commit_async()?)?;
         self.pending = PendingCommit::default();
         self.mtp_kv_len = start + 1;
         Ok(Self::read_u32(&draft, 1, k))
+    }
+
+    /// One MTP step (draft of `k` tokens after `cur`, then the verify window) with the CPU work
+    /// off the GPU's path: the draft chain and the window's layers before the PLE layer go into
+    /// two command buffers committed back to back (the window embeds `[cur, drafts]` straight
+    /// from the draft buffer), and the rest of the window is encoded while they run. Only the PLE
+    /// gather of the drafted tokens waits for the draft. Emits the same tokens as `draft_mtp_greedy`
+    /// followed by `spec_step`. Returns `None` when no draft fits the KV cache.
+    fn mtp_step_pipelined(&mut self, cur: u32, k: usize, stats: &mut SpecStats) -> Result<Option<Vec<u32>>> {
+        let k = k.min(QWEN4_METAL_MAX_WINDOW - 1);
+        let n = k + 1;
+        let pos = self.seqs[0].seq_len;
+        let start = pos.saturating_sub(1);
+        if k == 0 || start + k > self.seqs[0].kv_cap || pos + n > self.seqs[0].kv_cap {
+            return Ok(None);
+        }
+        self.check_tokens(0, &[cur])?;
+        let hcd = self.cfg().hc_dim();
+        let n_layers = self.cfg().n_trunk_layers;
+        let split = self.ple_layer.min(n_layers);
+        let (draft, h0, h_saved) = {
+            let ms = self.s.mtp.as_ref().unwrap();
+            Self::write_u32(&ms.draft, 0, &[cur]);
+            (ms.draft.clone(), rows(&ms.h_saved, self.h_draft_row, 1, hcd), ms.h_saved.clone())
+        };
+        let dev = self.device.clone();
+        let wts = self.weights.clone();
+        let rs = wts.residency_set();
+        let prof = self.profiling;
+        let mut cd = begin_cb(&dev, rs, prof, "qwen4_mtp_draft")?;
+        self.enc_pending(&mut cd)?;
+        for j in 0..k {
+            let h = if j == 0 { h0.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
+            self.enc_mtp(&mut cd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
+        }
+        let pd = cd.commit_async()?;
+        self.pending = PendingCommit::default();
+        self.mtp_kv_len = start + 1;
+        let segs = [Seg { seq: 0, r0: 0, len: n, pos }];
+        self.dispatches.set(0);
+        let mut ca = begin_cb(&dev, rs, prof, "qwen4_verify_a")?;
+        self.enc_embed(&mut ca, &draft.slice(0, n * 4), n)?;
+        self.enc_layers(&mut ca, 0..split, &segs, n, Mode::Seq)?;
+        let pa = ca.commit_async()?;
+        let mut cb = begin_cb(&dev, rs, prof, "qwen4_verify_b")?;
+        self.enc_layers(&mut cb, split..n_layers, &segs, n, Mode::Seq)?;
+        self.o.copy_f32(&cb, &rows(&self.s.res_hc, 0, n, hcd), &rows(&h_saved, 0, n, hcd), (n * hcd) as u32)?;
+        self.enc_head(&mut cb, 0, n, SamplingMode::Greedy)?;
+        let (td, _) = pd.wait()?;
+        let drafts = Self::read_u32(&draft, 1, k);
+        let mut win = Vec::with_capacity(n);
+        win.push(cur);
+        win.extend_from_slice(&drafts);
+        self.check_tokens(0, &win)?;
+        self.push_tokens_and_gather(0, &win, 0)?;
+        let pb = cb.commit_async()?;
+        let (ta, _) = pa.wait()?;
+        let (tb, _) = pb.wait()?;
+        self.spec_gpu_ms += td.gpu_ms + ta.gpu_ms + tb.gpu_ms;
+        let sq = &mut self.seqs[0];
+        sq.parity ^= 1;
+        sq.seq_len += n;
+        let out = self.read_out_tok(n);
+        let mut accepted = 0usize;
+        while accepted < k && drafts[accepted] == out[accepted] {
+            accepted += 1;
+        }
+        self.commit_verify_replay(pos, n, accepted + 1, &drafts[..accepted], true)?;
+        stats.verify_steps += 1;
+        stats.drafted += k;
+        stats.accepted += accepted;
+        Ok(Some(out[..=accepted].to_vec()))
     }
 
     /// Verify window `[cur_tok, d_1..d_k]` at positions `seq_len..`: greedy next token for every
@@ -2103,6 +2182,7 @@ impl MetalQwen4Engine {
         win.extend_from_slice(drafts);
         let start = self.seqs[0].seq_len;
         let out = self.forward_verify_with_replay(&win, SamplingMode::Greedy)?;
+        self.spec_gpu_ms += out.gpu_ms;
         let mut accepted = 0usize;
         while accepted < drafts.len() && drafts[accepted] == out.token_ids[accepted] {
             accepted += 1;
@@ -2151,6 +2231,8 @@ impl MetalQwen4Engine {
 
         let decode_start = Instant::now();
         self.decode_gpu_ms = 0.0;
+        self.spec_gpu_ms = 0.0;
+        let mut spec_wall_ms = 0.0f64;
         if cfg.max_tokens > 0 {
             let first = if greedy { pf.next_token_id } else { sampler.sample(pf.logits.as_deref().unwrap_or(&[])) };
             if let Some(r) = is_stop(first) {
@@ -2186,6 +2268,36 @@ impl MetalQwen4Engine {
                 let cur = *generated.last().unwrap();
                 let k = k_cfg.min(remaining - 1).min(self.seqs[0].kv_cap.saturating_sub(self.seqs[0].seq_len + 1));
                 let step_t0 = Instant::now();
+                if k > 0 && suffix.is_none() && self.spec_pipe && !self.profiling {
+                    if let Some(emitted) = self.mtp_step_pipelined(cur, k, &mut stats)? {
+                        stats.mtp_steps += 1;
+                        spec_wall_ms += step_t0.elapsed().as_secs_f64() * 1000.0;
+                        let n_emit = emitted.len();
+                        for &tok in &emitted {
+                            if let Some(r) = is_stop(tok) {
+                                stop_reason = r;
+                                break;
+                            }
+                            generated.push(tok);
+                            if !on_tokens(&[tok]) {
+                                stop_reason = StopReason::Stop;
+                                break;
+                            }
+                            if generated.len() >= cfg.max_tokens {
+                                break;
+                            }
+                        }
+                        if auto {
+                            auto_ms += step_t0.elapsed().as_secs_f64() * 1000.0;
+                            auto_toks += n_emit;
+                            auto_steps += 1;
+                            if auto_steps >= AUTO_MIN_MTP_STEPS && auto_ms / auto_toks as f64 > self.plain_ms_per_tok {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let drafts = if k == 0 {
                     Vec::new()
                 } else if let Some(sd) = suffix.as_mut() {
@@ -2218,6 +2330,9 @@ impl MetalQwen4Engine {
                     if generated.len() >= cfg.max_tokens {
                         break;
                     }
+                }
+                if !drafts.is_empty() {
+                    spec_wall_ms += step_t0.elapsed().as_secs_f64() * 1000.0;
                 }
                 if auto && !drafts.is_empty() {
                     auto_ms += step_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2286,6 +2401,15 @@ impl MetalQwen4Engine {
                 stats.drafted,
                 stats.accepted
             );
+            if stats.verify_steps > 0 {
+                let st = stats.verify_steps as f64;
+                eprintln!(
+                    "[loopy] qwen4 metal spec: {:.3} ms wall, {:.3} ms GPU per MTP step ({} steps)",
+                    spec_wall_ms / st,
+                    self.spec_gpu_ms / st,
+                    stats.verify_steps
+                );
+            }
         }
         Ok(GenerationOutput {
             token_ids: generated,

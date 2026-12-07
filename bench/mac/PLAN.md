@@ -700,3 +700,22 @@ None of the 3x targets is met. Why it stops here, with the evidence in THEORY.md
 - Batch decode is compute bound in per-lane f32 GEMV kernels at about 0.7 TFLOPS. MMA tiles would break bit parity with single-stream.
 
 README.md has a new section for this box with these numbers, the accuracy table and the fairness notes. `bench/mac/llama_force_simdgroup.patch` is the llama.cpp patch, and `instabox_mac.sh setup` now applies it.
+
+### 2026-12-07 11:15 UTC: SCHED track (branch qwen4-d2-sched), start
+
+This track owns the engine's encoding and the speculative loop in `qwen4.rs` and the small non-weight kernels. Another track works on the big weight kernels in parallel, so every number below is a control-candidate-control A/B inside one binary, with an env knob for the change. `decode_bench` gained a `LOOPY_VERBOSE` line per generation with the wall and GPU ms per MTP step.
+
+Starting point, MTP k=1 (`decode_bench`, mtp1 only, 5 timed runs, medians): 69.4 / 64.2 / 65.0 / 54.8 tok/s on short_qa / code_refactor / long_context / story_gen. A step costs 26.9 ms wall and 26.6 ms GPU on short_qa (draft, then the 2-token verify window). The 2-token window alone is 24.4 to 25.3 ms GPU, the draft 1.41 ms wall.
+
+### 2026-12-07 11:15 UTC: verify window queued behind the draft (accepted)
+
+The MTP step used to be strictly serial: commit the draft, wait, read the draft token, gather its PLE rows, encode the whole verify window (about 460 dispatches), commit, wait. Now (`LOOPY_QWEN4_SPEC_PIPE`, default on) the draft and the window's layer 0 go into two command buffers committed back to back. The window embeds `[cur, draft]` straight from the draft buffer in GPU memory, so it does not need the CPU. Layers 1 to 39 and the head are encoded while those two run, and committed as soon as the CPU has gathered the PLE rows of the drafted token (layer 1 is the only PLE layer). The drafts and the verify arithmetic do not change.
+
+| Prompt | C / X / C tok/s | wall ms per step, C / X | GPU ms per step, C / X |
+| --- | --- | --- | --- |
+| short_qa | 69.43 / 71.18 / 69.26 | 26.9 / 26.2 | 26.6 / 26.2 |
+| code_refactor | 64.20 / 65.77 / 64.25 | 27.2 / 26.5 | 27.2 / 26.7 |
+| long_context | 64.98 / 66.55 / 64.74 | 28.9 / 28.2 | 28.9 / 28.4 |
+| story_gen | 54.79 / 56.28 / 54.88 | 27.0 / 26.3 | 27.0 / 26.5 |
+
++2.4% to +2.7% on every prompt, the same tokens in all three runs. The CPU gap was smaller than I expected (wall was only 0.3 ms above GPU in the control); most of the gain shows up as lower GPU time per step, which fits the GPU starting the next command buffer without going idle between them.
