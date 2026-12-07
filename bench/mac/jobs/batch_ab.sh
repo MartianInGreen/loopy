@@ -13,13 +13,17 @@ B=$3
 reps=${4:-3}
 export LOOPY_BS_SLOTS=${5:-8,16}
 echo "build $(date)" > $out
-cargo test --release -p loopy-engine --test qwen4_metal_tests --no-run 2>&1 | grep -E "^error" -A8 >> $out
+# Run the built test binary directly, so a later sync cannot trigger a rebuild between runs.
+bin=$(cargo test --release -p loopy-engine --test qwen4_metal_tests --no-run 2>&1 | tee -a $out.build | grep -oE "\(target/[^)]*qwen4_metal_tests-[0-9a-f]+\)" | tail -1 | tr -d "()")
+grep -E "^error" -A8 $out.build >> $out; rm -f $out.build
+cp $bin target/release/batch_ab_bin_$$
+bin=target/release/batch_ab_bin_$$
 source bench/mac/gpu_lock.sh
 gpu_lock_acquire
 echo "locked $(date) A=[$A] B=[$B]" >> $out
 export LOOPY_QWEN4_GGUF=$HOME/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf
 run() {
-  env $2 cargo test --release -p loopy-engine --test qwen4_metal_tests -- --test-threads=1 --nocapture --exact batch_step_bench 2>&1 \
+  (cd crates/loopy-engine && env $2 ../../$bin --test-threads=1 --nocapture --exact batch_step_bench 2>&1) \
     | grep -vE "^\s*(Compiling|Finished|Running)|^running|^$|^test result|^\[loopy\]" | sed "s/^/$1 /" >> $out
 }
 run A0 "$A"
@@ -44,4 +48,5 @@ for b in sorted({k[0] for k in rows}, key=int):
                        f"gpu runs {[x[0] for x in v]} hashes {sorted(set(x[2] for x in v))}")
     print(f"b={b} " + " | ".join(out))
 PY
+rm -f $bin
 echo "done $(date)" >> $out

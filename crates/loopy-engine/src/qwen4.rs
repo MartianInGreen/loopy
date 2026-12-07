@@ -489,6 +489,8 @@ pub struct MetalQwen4Engine {
     /// Batch steps gather the PLE rows of their slots on several threads
     /// (`LOOPY_QWEN4_PAR_GATHER=0`: one at a time).
     par_gather: bool,
+    /// Print a CPU/GPU time split of every batch step (`LOOPY_QWEN4_STEP_TIMING=1`).
+    step_timing: bool,
 }
 
 impl MetalQwen4Engine {
@@ -598,6 +600,7 @@ impl MetalQwen4Engine {
             moe_v1: env_flag("LOOPY_QWEN4_MOE_V1"),
             hc_narrow_max: env_usize("LOOPY_QWEN4_HC_NARROW", DEFAULT_HC_NARROW_MAX),
             par_gather: std::env::var("LOOPY_QWEN4_PAR_GATHER").map_or(true, |v| v.trim() != "0"),
+            step_timing: env_flag("LOOPY_QWEN4_STEP_TIMING"),
         })
     }
 
@@ -1665,7 +1668,8 @@ impl MetalQwen4Engine {
     /// layer (real weights, `n`-token windows, current scratch contents), with a buffer barrier
     /// after each dispatch when `barriers`. Returns the median GPU ms of `reps` buffers and the
     /// number of dispatches per buffer. The outputs are garbage. Classes: hc_down, hc_up, hc,
-    /// proj, out, router, moe_gu, moe_dn, moe, lm, empty.
+    /// hcx, proj, out, router, moe_gu, moe_dn, moe, moeg (grouped MoE: plan, gate_up, down, combine;
+    /// moeg_gu / moeg_dn time the plan plus one half), lm, empty.
     pub fn debug_class_bench(&mut self, class: &str, n: usize, barriers: bool, reps: usize) -> Result<(f64, u32)> {
         self.drain_inflight()?;
         let cfg = self.cfg().clone();
@@ -1759,6 +1763,21 @@ impl MetalQwen4Engine {
                 if class == "moe_dn" || class == "moe" {
                     self.q.moe_down_combine(&cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
                     bar(&cmd, 1, &mut nd);
+                }
+                if class == "moeg" || class == "moeg_gu" || class == "moeg_dn" {
+                    let ys = rows(&s.ys, 0, n, Q4Q_MOE_SLOTS as usize * d);
+                    self.q.moe_plan(&cmd, &ids, &s.plan, top_k as u32, nt)?;
+                    bar(&cmd, 1, &mut nd);
+                    if class != "moeg_dn" {
+                        self.q.moe_gate_up_grouped(&cmd, m, &cur, d as u32, &s.plan, &inter, &sh_gate, nt)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
+                    if class != "moeg_gu" {
+                        self.q.moe_down_grouped(&cmd, m, &inter, &s.plan, &ys, nt)?;
+                        bar(&cmd, 1, &mut nd);
+                        self.q.moe_combine(&cmd, m, &ys, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                        bar(&cmd, 1, &mut nd);
+                    }
                 }
                 if class == "empty" {
                     for _ in 0..10 {
@@ -1877,6 +1896,7 @@ impl MetalQwen4Engine {
         }
         let mut segs = Vec::with_capacity(n);
         let mut toks = Vec::with_capacity(n);
+        let t0 = std::time::Instant::now();
         for (r, &(seq, tok)) in items.iter().enumerate() {
             if segs.iter().any(|s: &Seg| s.seq == seq) {
                 return Err(EngineError::InvalidArgument(format!("sequence {seq} twice in one step")));
@@ -1887,13 +1907,27 @@ impl MetalQwen4Engine {
         }
         self.push_and_gather_rows(items)?;
         Self::write_u32(&self.s.tok_ids, 0, &toks);
+        let t1 = std::time::Instant::now();
         self.dispatches.set(0);
         let mut cmd = self.begin("qwen4_batch_step")?;
         let tok_ids = self.s.tok_ids.slice(0, n * 4);
         self.enc_embed(&mut cmd, &tok_ids, n)?;
         self.enc_layers(&mut cmd, 0..self.cfg().n_trunk_layers, &segs, n, Mode::Seq)?;
         self.enc_head(&mut cmd, 0, n, SamplingMode::Greedy)?;
-        let gpu_ms = self.finish(cmd.commit_async()?)?;
+        let pending = cmd.commit_async()?;
+        let t2 = std::time::Instant::now();
+        let gpu_ms = self.finish(pending)?;
+        if self.step_timing {
+            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+            let t3 = std::time::Instant::now();
+            eprintln!(
+                "[loopy] step n={n}: prep {:.2} ms, encode {:.2} ms, wait {:.2} ms, gpu {gpu_ms:.2} ms, {} dispatches",
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                self.dispatches.get()
+            );
+        }
         for sg in &segs {
             let sq = &mut self.seqs[sg.seq];
             sq.parity ^= 1;
