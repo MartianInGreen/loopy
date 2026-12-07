@@ -621,3 +621,17 @@ Gates on the final tree: `qwen4_quant_test` 19/19, `qwen4_ops_test` 15/15. off, 
 Rejected: batch prefill chunk 2048 (`LOOPY_QWEN4_BATCH_PREFILL_CHUNK=2048`, `ch_b1` and `ch_b2`). Both runs failed with `kIOGPUCommandBufferCallbackErrorOutOfMemory` before batch 8 finished. The weights take 11.8 GiB of the 14 GiB wired limit, and the 2048-token scratch (about 0.3 MB per token) plus 8 slots' caches does not fit. The two 1024 controls gave batch 8 prefill 19.1 and 19.7 s.
 
 Where batch 8 stands: 120 tok/s on the step bench, 112 in the CLI, 1.4x llama.cpp's 79.1 and half the 237 target. At 66 ms a step does about 48 GFLOP of weight FMAs (about 3B active parameters times 8 rows), roughly 0.7 TFLOPS. The GEMV-style kernels spend most of it on x loads and per-lane FMAs, and they cannot become MMA tiles without changing the summation order away from single-stream. End-to-end without sharing is 37.9 at batch 8, the same as llama.cpp, because prefill (18 s for 7366 prompt tokens, 409 tok/s) is two thirds of the run.
+
+### 2026-12-07 09:46 UTC: GEMV rows per half for batch windows (rejected)
+
+Idea: on 8+ row windows, give each half of gemv_multi 4 rows instead of 2 so each x load feeds twice the FMAs, keeping ks at its 2-row value so the sums do not change. Also tried the other way, 1 row per half (twice the threadgroups, fewer registers). The gemv kernel tests pass with both (same bits).
+
+Class bench, GPU ms over 40 layers, control (2 rows) twice against each candidate:
+
+| Rows per half | proj 8 rows | proj 16 rows | out 8 rows | out 16 rows |
+| --- | ---: | ---: | ---: | ---: |
+| 2 (control) | 10.17 / 10.14 | 19.26 / 19.28 | 6.20 / 6.21 | 10.61 / 10.60 |
+| 4 | 15.75 / 15.64 | 28.83 / 28.75 | 7.02 / 6.93 | 12.36 / 12.37 |
+| 1 | 13.43 / 13.35 | 25.35 / 25.31 | 10.74 / 10.70 | 20.30 / 20.34 |
+
+`batch_step_bench` with 4 rows (`r4ab`, A B A B A): batch 8 66.0 to 72.9 ms, batch 16 127.0 to 139.1 ms, hashes unchanged. Both rejected. 4 rows with 8-token groups holds 32 accumulators and 4 decoded weight sets per lane, which spills. 1 row halves the x reuse. 2 stays.
