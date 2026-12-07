@@ -358,11 +358,15 @@ fn n_tok_key(n_tok: u32) -> u32 {
 
 pub struct Qwen4QuantKernels {
     pub cache: Arc<PipelineCache>,
+    /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
+    /// into threadgroup memory first (function constant 2). `LOOPY_Q4_GRIDC=0` restores the copy.
+    pub grid_const: bool,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
-        Self { cache }
+        let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
+        Self { cache, grid_const }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -389,6 +393,32 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// `bind` with function constant 2 (`FC_FP16_ACC`, the kernel's variant switch) set.
+    fn bind_fc2(
+        &self,
+        cmd: &CommandBatch<'_>,
+        fn_name: &'static str,
+        qt: QuantType,
+        qt2: QuantType,
+        n_tok_key: u32,
+        fc2: bool,
+    ) -> Result<(), MetalError> {
+        let mut key = self.key(fn_name, qt, qt2, n_tok_key);
+        key.fp16_acc = fc2;
+        let pso = self.cache.get_pipeline(key)?;
+        cmd.set_pipeline(&pso);
+        Ok(())
+    }
+
+    /// Threadgroup bytes of the grid slot: none when the kernel reads the grid from constant memory.
+    fn moe_grid_bytes(&self, ty: QuantType) -> usize {
+        if self.grid_const {
+            16
+        } else {
+            grid_bytes(ty)
+        }
+    }
+
     /// Compile every pipeline variant this model needs (optional warm-up).
     pub fn warm_up(&self) -> Result<(), MetalError> {
         use QuantType::*;
@@ -403,9 +433,13 @@ impl Qwen4QuantKernels {
             self.cache.get_pipeline(self.key("q4q_lm_head_argmax_s1", Q6K, Q6K, nk))?;
         }
         for (gu, dn, sh) in [(IQ2XS, IQ2S, Q6K), (IQ2S, IQ3XXS, Q6K), (Q4K, Q4K, Q4K)] {
-            self.cache.get_pipeline(self.key("q4q_moe_gate_up", gu, sh, 1))?;
+            let mut k = self.key("q4q_moe_gate_up", gu, sh, 1);
+            k.fp16_acc = self.grid_const;
+            self.cache.get_pipeline(k)?;
             self.cache.get_pipeline(self.key("q4q_moe_gate_up_grouped", gu, sh, 2))?;
-            self.cache.get_pipeline(self.key("q4q_moe_down_combine", dn, sh, 1))?;
+            let mut k = self.key("q4q_moe_down_combine", dn, sh, 1);
+            k.fp16_acc = self.grid_const;
+            self.cache.get_pipeline(k)?;
             self.cache.get_pipeline(self.key("q4q_moe_down_grouped", dn, sh, 2))?;
         }
         Ok(())
@@ -898,11 +932,11 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         check_x("moe_gate_up", cur, cur_stride)?;
         let p = Self::moe_params(w, cur_stride, n_tok)?;
-        self.bind(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1)?;
+        self.bind_fc2(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, topk_ids);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty));
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
         cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
         Ok(())
     }
@@ -953,7 +987,7 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         let mut p = Self::moe_params(w, 0, n_tok)?;
         Self::set_hc(&mut p, shape);
-        self.bind(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1)?;
+        self.bind_fc2(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1, self.grid_const)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
@@ -963,7 +997,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(6, res_hc);
         cmd.set_view(7, hc_li);
         cmd.set_bytes(8, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty));
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.down_ty));
         cmd.dispatch_threadgroups([w.d / 16, n_tok, 1], TPG);
         Ok(())
     }

@@ -495,6 +495,11 @@ inline void q4q_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
     }
 }
 
+// The IQ grid of `qt` read straight from constant memory (no threadgroup copy).
+inline constant uint* q4q_cgrid(uint qt) {
+    return qt == Q4T_IQ2S ? q4q_iq2s_grid : (qt == Q4T_IQ3XXS ? q4q_iq3xxs_grid : q4q_iq2xs_grid);
+}
+
 inline uint q4q_ld32(device const uchar* p) {
     device const ushort* u = (device const ushort*)p;
     return uint(u[0]) | (uint(u[1]) << 16);
@@ -603,8 +608,8 @@ inline void q4q_offsets(uint sub, thread uint* off) {
     }
 }
 
-template <uint QT>
-inline void q4q_decode(device const uchar* blk, uint sub, threadgroup const uint* grid, thread Q4qW& w) {
+template <uint QT, typename GP>
+inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& w) {
     if (QT == Q4T_Q6K) {
         uint h = sub >> 3, lg = sub & 7u, is = lg >> 2;
         uint ql_off = h * 64u + lg * 4u;
@@ -805,12 +810,12 @@ inline float4 q4q_xld(thread const Q4qXsTg& xs, uint t, uint k) {
 // acc[r * NT + t] accumulates the lane's partial sums.
 // ============================================================================
 
-template <uint QT, uint NT, uint R, typename XS>
+template <uint QT, uint NT, uint R, typename XS, typename GP>
 inline void q4q_core(
     device const uchar* thread const* rp,
     uint kb0, uint kstep, uint nblk,
     thread const XS& xs, uint nt, uint sub,
-    threadgroup const uint* grid,
+    GP grid,
     thread float* acc)
 {
     uint off[4];
@@ -1575,12 +1580,12 @@ inline float q4q_sh_gate_dot(
 }
 
 // Gate+up of one expert for up to NT entries. Each half: 2 rows of gate and the same 2 of up.
-template <uint QT, uint NT>
+template <uint QT, uint NT, typename GP>
 inline void q4q_gate_up_body(
     device const uchar* wg, device const uchar* wu, uint row_bytes,
     device const float* cur, uint x_stride, thread const uint* ents, uint n_ent,
     device float* inter, uint ff, uint d, uint tile, uint sgid, uint lane,
-    threadgroup const uint* grid)
+    GP grid)
 {
     const uint R = 4u;
     uint hid = sgid * 2u + (lane >> 4);
@@ -1615,12 +1620,12 @@ inline void q4q_gate_up_body(
     }
 }
 
-template <uint NT>
+template <uint NT, typename GP>
 inline void q4q_gate_up_dispatch(
     bool shared, device const uchar* wg, device const uchar* wu, device const uchar* shg,
     device const uchar* shu, uint expert, constant Q4qMoeParams& p, device const float* cur,
     thread const uint* ents, uint n_ent, device float* inter, uint tile, uint sgid, uint lane,
-    threadgroup const uint* grid)
+    GP grid)
 {
 #define Q4Q_GU_ROUTED(Q)                                                                         \
     q4q_gate_up_body<Q, NT>(wg + expert * p.gu_expert_stride, wu + expert * p.gu_expert_stride,    \
@@ -1660,11 +1665,18 @@ kernel void q4q_moe_gate_up(
     threadgroup float tmp[4];
     uint tile = tgp.x, k = tgp.y, t = tgp.z;
     bool shared = k >= p.top_k;
-    if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
     uint expert = shared ? 0u : topk_ids[t * p.top_k + k];
     uint ents[1];
     ents[0] = t * 9u + k;
-    q4q_gate_up_dispatch<1u>(shared, wg, wu, shg, shu, expert, p, cur, ents, 1u, inter, tile, sgid, lane, grid);
+    // Function constant 2 (FC_FP16_ACC slot): read the IQ grid from constant memory, no copy.
+    if (FC_FP16_ACC) {
+        q4q_gate_up_dispatch<1u>(shared, wg, wu, shg, shu, expert, p, cur, ents, 1u, inter, tile, sgid, lane,
+                                 q4q_cgrid(FC_QUANT_TYPE));
+    } else {
+        if (!shared) q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_gate_up_dispatch<1u>(shared, wg, wu, shg, shu, expert, p, cur, ents, 1u, inter, tile, sgid, lane,
+                                 (threadgroup const uint*)grid);
+    }
     if (shared && tile == 0u) {
         float g = q4q_sh_gate_dot(sh_inp, cur + t * p.x_stride, p.d, tid, sgid, lane, tmp);
         if (tid == 0u) sh_gate[t] = g;
@@ -1712,10 +1724,10 @@ kernel void q4q_moe_gate_up_grouped(
 }
 
 // Down rows of one expert: y[r][t] for 2 rows per half (ks = 1).
-template <uint QT, uint NT>
+template <uint QT, uint NT, typename GP>
 inline void q4q_down_rows(
     device const uchar* w, uint row_bytes, uint row0, device const float* inter, uint ff,
-    thread const uint* ents, uint nt, uint sub, threadgroup const uint* grid, thread float* acc)
+    thread const uint* ents, uint nt, uint sub, GP grid, thread float* acc)
 {
     const uint R = 2u;
     device const uchar* rp[R];
@@ -1741,23 +1753,13 @@ inline float q4q_moe_ffn(thread const float* y, device const float* w_t, float s
 }
 
 // Per-token fused form. Grid (d / 16, T).
-kernel void q4q_moe_down_combine(
-    device const uchar* wd [[buffer(0)]],
-    device const uchar* shd [[buffer(1)]],
-    device const float* inter [[buffer(2)]],
-    device const uint* topk_ids [[buffer(3)]],
-    device const float* topk_w [[buffer(4)]],
-    device const float* sh_gate [[buffer(5)]],
-    device float* res [[buffer(6)]],
-    device const float* hc_li [[buffer(7)]],
-    constant Q4qMoeParams& p [[buffer(8)]],
-    threadgroup uint* grid [[threadgroup(0)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sgid [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+template <typename GP>
+inline void q4q_moe_down_combine_body(
+    device const uchar* wd, device const uchar* shd, device const float* inter,
+    device const uint* topk_ids, device const float* topk_w, device const float* sh_gate,
+    device float* res, device const float* hc_li, constant Q4qMoeParams& p, GP grid,
+    uint2 tgp, uint sgid, uint lane)
 {
-    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
     uint t = tgp.y;
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
@@ -1790,6 +1792,33 @@ kernel void q4q_moe_down_combine(
                              p.res_stream_stride, p.n_streams);
         q4q_hc_combine_store(res, hc_li, t, row0 + 1u, f1, p.hc_li_stride, p.inj_off,
                              p.res_tok_stride, p.res_stream_stride, p.n_streams);
+    }
+}
+
+kernel void q4q_moe_down_combine(
+    device const uchar* wd [[buffer(0)]],
+    device const uchar* shd [[buffer(1)]],
+    device const float* inter [[buffer(2)]],
+    device const uint* topk_ids [[buffer(3)]],
+    device const float* topk_w [[buffer(4)]],
+    device const float* sh_gate [[buffer(5)]],
+    device float* res [[buffer(6)]],
+    device const float* hc_li [[buffer(7)]],
+    constant Q4qMoeParams& p [[buffer(8)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    // Function constant 2 (FC_FP16_ACC slot): read the IQ grid from constant memory, no copy.
+    if (FC_FP16_ACC) {
+        q4q_moe_down_combine_body(wd, shd, inter, topk_ids, topk_w, sh_gate, res, hc_li, p,
+                                  q4q_cgrid(FC_QUANT_TYPE), tgp, sgid, lane);
+    } else {
+        q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+        q4q_moe_down_combine_body(wd, shd, inter, topk_ids, topk_w, sh_gate, res, hc_li, p,
+                                  (threadgroup const uint*)grid, tgp, sgid, lane);
     }
 }
 

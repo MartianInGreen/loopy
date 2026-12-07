@@ -332,3 +332,36 @@ Control, candidate, control (5 timed runs each, tok/s medians):
 | story_gen | 53.40 / 53.45 / 53.59 | 50.76 / 53.03 / 50.72 |
 
 MTP decode gains 3.8% to 4.5% on every prompt, off mode is within 0.3%. The 2-token window goes from 27.3 to 25.8 ms (1.43x to 1.36x a 1-token forward), the 3-token window from 38.4 to 35.6 ms. All three runs emit the baseline tokens.
+
+### 2026-12-07 06:36 UTC: rows per half of the decode GEMVs (rejected)
+
+More threadgroups per dispatch should shorten the kernel tails the barrier waits for, and the per-row arithmetic does not depend on how many rows a half owns, so I made the rows per half a knob of the MoE gate/up (2 to 1 gate+up row pairs), MoE down (2 to 1), the dense GEMV (2 to 1 or 4) and the fused `hc_down` (4 to 2 or 1). The kernel suites pass bitwise with every setting. Every change made things slower:
+
+| Class, 1 token (2 tokens) | default | fewer rows | 4 rows |
+| --- | ---: | ---: | ---: |
+| MoE gate/up | 2.63 (4.52) | 3.08 (4.56) | |
+| MoE down | 1.99 (3.14) | 2.04 (3.26) | |
+| projections | 3.88 (4.48) | 4.07 (4.83) | 3.96 (6.35) |
+| attention output | 1.73 (2.38) | 1.90 (3.19) | 1.84 (3.22) |
+| hc_down | 1.82 to 2.09 (3.04 to 3.28) | 2.28 at 2 rows, 3.17 at 1 (4.36, 4.84) | |
+
+Fewer rows per thread means less independent work in flight per thread, and that costs more than the shorter tail saves. Reverted.
+
+### 2026-12-07 06:52 UTC: two weight blocks per loop step in the 1-token GEMVs (rejected)
+
+To get more loads in flight per thread, the 1-token path of `q4q_core` decoded two weight blocks per step and then added the two partial sums in block order (same bits; the kernel suites pass). It made every class slower: MoE gate/up 2.5 to 3.7 ms, HC 3.25 to 4.43 ms, projections 3.95 to 4.51 ms, and off-mode decode fell from 53.8 to 44.9 tok/s on short_qa. The extra registers cost more occupancy than the extra loads buy. Together with the rows-per-half result, the decode kernels sit at a balance point between work per thread and threads per core. Removed.
+
+### 2026-12-07 07:04 UTC: IQ grids from constant memory in the per-token MoE kernels (accepted)
+
+`q4q_moe_gate_up` and `q4q_moe_down_combine` copied the IQ grid (4 to 8 KB) into threadgroup memory in every threadgroup, then waited on a barrier, for 18 to 27 threadgroups per expert slot. They now read the program-scope grid tables directly. The dequant code is the same template over the grid pointer type, so the bits do not change. Class bench, MoE per token: 4.26 ms against 4.51 for 1 token, 7.21 against 7.65 for 2. `LOOPY_Q4_GRIDC=0` restores the copy.
+
+Control, candidate, control (5 timed runs each, tok/s medians, HC change above already in):
+
+| Prompt | off C / X / C | MTP k=1 C / X / C |
+| --- | --- | --- |
+| short_qa | 53.81 / 54.60 / 53.63 | 66.95 / 67.98 / 66.91 |
+| code_refactor | 53.01 / 53.69 / 52.72 | 68.14 / 69.13 / 68.13 |
+| long_context | 50.41 / 51.30 / 50.22 | 62.70 / 63.52 / 62.69 |
+| story_gen | 53.76 / 54.43 / 53.47 | 52.96 / 53.77 / 53.00 |
+
+The candidate beats both controls on all 8 cells, by 1.2% to 1.8%, and an earlier run (06:09, 3 timed runs) gave the same direction. The 1-token forward goes from 18.6 to 18.3 ms, the 2-token window from 25.5 to 25.0 ms. Same tokens in every run. One oddity: the control that opened this job, right after the class benches, ran at 55.7 tok/s off on short_qa, faster than anything since. I could not reproduce it and have no explanation; the two controls next to the candidate agree with each other within 0.5%.
