@@ -12,9 +12,10 @@ use loopy_cuda::{
 use crate::cuda::batch::{BatchEngineConfig, BatchRunStats, BatchStepOutput, BatchStreamOutput};
 use crate::cuda::gemma4::{PrefillOutput, SamplingMode};
 use crate::cuda::qwen4::{
-    exact_prefill_max_tokens, gather_ple_rows_parallel, qwen4_fuse_hcup_enabled,
-    qwen4_fuse_router_enabled, qwen4_hcup_ntok_max, qwen4_merge_qkv_enabled,
-    qwen4_router_ntok_max,
+    exact_prefill_max_tokens, gather_ple_rows_parallel, qwen4_dense_gqa8_enabled,
+    qwen4_fuse_gdn_ba_enabled, qwen4_fuse_gdn_conv_enabled, qwen4_fuse_gdn_norm_enabled,
+    qwen4_fuse_hcup_enabled, qwen4_fuse_postnorm_enabled, qwen4_fuse_router_enabled,
+    qwen4_hc_postnorm_down_mode, qwen4_merge_ple_kv_enabled, qwen4_merge_qkv_enabled,
 };
 use crate::cuda::qwen4_weights::{
     Qwen4AttentionWeights, Qwen4GdnBetaAlpha, Qwen4GdnQkvGate, Qwen4GdnWeights, Qwen4HcDownProj,
@@ -44,6 +45,7 @@ fn batch_exact_enabled() -> bool {
 /// anyway, and PX cost the legacy path 2 to 3 percent of batch-8/16 decode throughput).
 struct FastNtokGemmGuard {
     prev: bool,
+    prev_bx16: bool,
     prev_px: Option<i32>,
 }
 
@@ -52,6 +54,7 @@ impl FastNtokGemmGuard {
         let exact = batch_exact_enabled();
         Self {
             prev: CudaKernels::qwen4_set_ntok_exact(exact),
+            prev_bx16: CudaKernels::qwen4_set_batch_x16(true),
             prev_px: if exact { None } else { Some(CudaKernels::qwen4_set_px_override(0)) },
         }
     }
@@ -60,6 +63,7 @@ impl FastNtokGemmGuard {
 impl Drop for FastNtokGemmGuard {
     fn drop(&mut self) {
         CudaKernels::qwen4_set_ntok_exact(self.prev);
+        CudaKernels::qwen4_set_batch_x16(self.prev_bx16);
         if let Some(px) = self.prev_px {
             CudaKernels::qwen4_set_px_override(px);
         }
@@ -100,6 +104,7 @@ struct BatchedQsaCache {
     max_batch: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    #[allow(dead_code)]
     value_dim: usize,
     indexer_head_dim: usize,
     compress_ratio: usize,
@@ -256,6 +261,7 @@ struct BatchQwen4Scratch {
     tok_ids: Arc<CudaBuffer>,
     embd: Arc<CudaBuffer>,
     res_hc: Arc<CudaBuffer>,
+    res_hc_alt: Arc<CudaBuffer>,
     hc_xn: Arc<CudaBuffer>,
     hc_lo_inject: Arc<CudaBuffer>,
     hc_lo: Arc<CudaBuffer>,
@@ -266,6 +272,7 @@ struct BatchQwen4Scratch {
     ple_emb: Option<Arc<CudaBuffer>>,
     ple_key: Option<Arc<CudaBuffer>>,
     ple_val: Option<Arc<CudaBuffer>>,
+    ple_kv_out: Option<Arc<CudaBuffer>>,
     ple_gated: Option<Arc<CudaBuffer>>,
     ple_normed: Option<Arc<CudaBuffer>>,
     gdn_qkvz: Arc<CudaBuffer>,
@@ -276,6 +283,7 @@ struct BatchQwen4Scratch {
     gdn_k: Arc<CudaBuffer>,
     gdn_v: Arc<CudaBuffer>,
     gdn_out: Arc<CudaBuffer>,
+    gdn_done: Arc<CudaBuffer>,
     qsa_qkv: Arc<CudaBuffer>,
     qsa_q_full: Arc<CudaBuffer>,
     qsa_q: Arc<CudaBuffer>,
@@ -301,8 +309,12 @@ struct BatchQwen4Scratch {
     shexp_inter: Arc<CudaBuffer>,
     argmax_partial_vals: Arc<CudaBuffer>,
     argmax_partial_idxs: Arc<CudaBuffer>,
+    lmh_done: Arc<CudaBuffer>,
+    lmh_x_norm: Arc<CudaBuffer>,
+    lmh_lb_u32: Arc<CudaBuffer>,
     out_tokens: Arc<CudaBuffer>,
     logits: Option<Arc<CudaBuffer>>,
+    logits_cap: usize,
     batch_slots: Arc<CudaBuffer>,
     batch_pos: Arc<CudaBuffer>,
     batch_kv_offsets: Arc<CudaBuffer>,
@@ -335,18 +347,19 @@ impl BatchQwen4Scratch {
         let moe_pairs = (max_tok * top_k).min(MOE_PREFILL_MAX_PAIRS);
         let am_toks = max_batch.max(MAX_VERIFY_TOKENS);
 
-        let (ple_emb, ple_key, ple_val, ple_gated, ple_normed, host_ple) = if cfg.has_ple() {
+        let (ple_emb, ple_key, ple_val, ple_kv_out, ple_gated, ple_normed, host_ple) = if cfg.has_ple() {
             let ple_dim = cfg.ple_dim();
             (
                 Some(device.alloc_uninit((max_tok * ple_dim * 4).max(16), Some("q4b_ple_emb"))?),
                 Some(device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_ple_key"))?),
                 Some(device.alloc_uninit((max_tok * d * 4).max(16), Some("q4b_ple_val"))?),
+                Some(device.alloc_uninit((max_tok * (hc_dim + d) * 4).max(16), Some("q4b_ple_kv"))?),
                 Some(device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_ple_gated"))?),
                 Some(device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_ple_normed"))?),
                 Some(PinnedHostBuffer::alloc((max_tok * ple_dim * 4).max(64))?),
             )
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
 
         Ok(Self {
@@ -354,6 +367,7 @@ impl BatchQwen4Scratch {
             tok_ids: device.alloc_uninit((max_tok * 4).max(16), Some("q4b_tok_ids"))?,
             embd: device.alloc_uninit((max_tok * d * 4).max(16), Some("q4b_embd"))?,
             res_hc: device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_res_hc"))?,
+            res_hc_alt: device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_res_hc_alt"))?,
             hc_xn: device.alloc_uninit((max_tok * hc_dim * 4).max(16), Some("q4b_hc_xn"))?,
             hc_lo_inject: device
                 .alloc_uninit((max_tok * (hc_lr + hc) * 4).max(16), Some("q4b_hc_li"))?,
@@ -365,6 +379,7 @@ impl BatchQwen4Scratch {
             ple_emb,
             ple_key,
             ple_val,
+            ple_kv_out,
             ple_gated,
             ple_normed,
             gdn_qkvz: device
@@ -376,6 +391,7 @@ impl BatchQwen4Scratch {
             gdn_k: device.alloc_uninit((max_tok * key_dim * 4).max(16), Some("q4b_gdn_k"))?,
             gdn_v: device.alloc_uninit((max_tok * val_dim * 4).max(16), Some("q4b_gdn_v"))?,
             gdn_out: device.alloc_uninit((max_tok * val_dim * 4).max(16), Some("q4b_gdn_out"))?,
+            gdn_done: device.alloc_zeroed((am_toks * h_v * 4).max(16), Some("q4b_gdn_done"))?,
             qsa_qkv: device.alloc_uninit(
                 (max_tok * (2 * q_dim + 2 * kv_dim) * 4).max(16),
                 Some("q4b_qsa_qkv"),
@@ -423,16 +439,25 @@ impl BatchQwen4Scratch {
                     * 4,
                 Some("q4b_moe_inter"),
             )?,
-            moe_slot_out: device
-                .alloc_uninit((moe_pairs * d * 4).max(16), Some("q4b_moe_out"))?,
+            moe_slot_out: device.alloc_uninit(
+                (moe_pairs * d)
+                    .max(max_tok.min(16) * (top_k + 1) * d)
+                    .max(4)
+                    * 4,
+                Some("q4b_moe_out"),
+            )?,
             shexp_inter: device
                 .alloc_uninit((max_tok * cfg.shared_expert_ff * 4).max(16), Some("q4b_sh_inter"))?,
             argmax_partial_vals: device
                 .alloc_zeroed((am_toks * 2048 * 4).max(16), Some("q4b_am_vals"))?,
             argmax_partial_idxs: device
                 .alloc_zeroed((am_toks * 2048 * 4).max(16), Some("q4b_am_idxs"))?,
+            lmh_done: device.alloc_zeroed(16, Some("q4b_lmh_done"))?,
+            lmh_x_norm: device.alloc_uninit((am_toks * 4).max(16), Some("q4b_lmh_xnorm"))?,
+            lmh_lb_u32: device.alloc_uninit((am_toks * 4).max(16), Some("q4b_lmh_lbu32"))?,
             out_tokens: device.alloc_zeroed((am_toks * 4).max(16), Some("q4b_out_toks"))?,
             logits: None,
+            logits_cap: 0,
             batch_slots: device.alloc_zeroed((max_batch * 4).max(16), Some("q4b_slots"))?,
             batch_pos: device.alloc_zeroed((max_batch * 4).max(16), Some("q4b_pos"))?,
             batch_kv_offsets: device.alloc_zeroed((max_batch * 8).max(16), Some("q4b_kv_offs"))?,
@@ -447,9 +472,11 @@ impl BatchQwen4Scratch {
         })
     }
 
-    fn ensure_logits(&mut self, device: &CudaDevice, vocab_size: usize) -> Result<u64> {
-        if self.logits.is_none() {
-            self.logits = Some(device.alloc_uninit(vocab_size * 4, Some("q4b_logits"))?);
+    fn ensure_logits(&mut self, device: &CudaDevice, needed_floats: usize) -> Result<u64> {
+        if self.logits.is_none() || self.logits_cap < needed_floats {
+            let cap = needed_floats.max(16);
+            self.logits = Some(device.alloc_uninit(cap * 4, Some("q4b_logits"))?);
+            self.logits_cap = cap;
         }
         Ok(self.logits.as_ref().unwrap().dev_ptr())
     }
@@ -500,6 +527,8 @@ pub struct BatchQwen4Engine {
     config: BatchEngineConfig,
     max_batch: usize,
     ple_hasher: Option<PleHasher>,
+    ple_hist: Option<Arc<CudaBuffer>>,
+    ple_hist_slot_elems: usize,
     ple_slot_elems: usize,
     ple_states: Vec<Option<Arc<CudaBuffer>>>,
     gdn_states: Vec<Option<BatchedGdnState>>,
@@ -570,6 +599,15 @@ impl BatchQwen4Engine {
         }
 
         let scratch = BatchQwen4Scratch::alloc(&device, cfg, max_prefill_chunk, max_batch)?;
+        let ple_hist_slot_elems = init_cap.max(4096);
+        let ple_hist = if cfg.has_ple() && weights.ple_gpu().is_some() {
+            Some(device.alloc_zeroed(
+                (max_batch * ple_hist_slot_elems * 4).max(16),
+                Some("q4b_ple_hist"),
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             weights,
@@ -579,6 +617,8 @@ impl BatchQwen4Engine {
             config,
             max_batch,
             ple_hasher,
+            ple_hist,
+            ple_hist_slot_elems,
             ple_slot_elems,
             ple_states,
             gdn_states,
@@ -659,6 +699,29 @@ impl BatchQwen4Engine {
         for cache in self.qsa_caches.iter_mut().flatten() {
             if cache.capacity < needed {
                 cache.grow(&self.device, &self.stream, needed, &self.slot_lens)?;
+                grew = true;
+            }
+        }
+        if let Some(old_hist) = self.ple_hist.as_ref() {
+            if self.ple_hist_slot_elems < needed {
+                let next_cap = needed.max(self.ple_hist_slot_elems * 2);
+                let next_hist = self.device.alloc_zeroed(
+                    (self.max_batch * next_cap * 4).max(16),
+                    Some("q4b_ple_hist"),
+                )?;
+                for (s, &slen) in self.slot_lens.iter().enumerate().take(self.max_batch) {
+                    let copy_len = slen.min(self.ple_hist_slot_elems);
+                    if copy_len > 0 {
+                        next_hist.copy_d2d_async(
+                            s * next_cap * 4,
+                            old_hist.dev_ptr() + (s * self.ple_hist_slot_elems * 4) as u64,
+                            copy_len * 4,
+                            &self.stream,
+                        )?;
+                    }
+                }
+                self.ple_hist = Some(next_hist);
+                self.ple_hist_slot_elems = next_cap;
                 grew = true;
             }
         }
@@ -767,24 +830,18 @@ impl BatchQwen4Engine {
         kernels: &CudaKernels,
         stream: &CudaStream,
         scratch: &BatchQwen4Scratch,
+        res_hc_ptr: u64,
+        res_hc_out_ptr: u64,
+        in_inject_ptr: u64,
+        out_inject_ptr: u64,
         n_tok: u32,
         want_inject: bool,
-    ) -> Result<()> {
+        fuse_post: bool,
+    ) -> Result<bool> {
         let hc = cfg.hc_count as u32;
         let d = cfg.hidden_size as u32;
         let hc_lr = cfg.hc_low_rank as u32;
         let eps = cfg.rms_norm_eps;
-
-        kernels.qwen4_grouped_rmsnorm(
-            stream,
-            scratch.res_hc.dev_ptr(),
-            hc_w.norm.dev_ptr(),
-            n_tok,
-            hc,
-            d,
-            eps,
-            scratch.hc_xn.dev_ptr(),
-        )?;
 
         let try_fused_hcup = |lo_stride: u32, inj_ptr: u64| -> Result<bool> {
             if !qwen4_fuse_hcup_enabled() {
@@ -809,7 +866,7 @@ impl BatchQwen4Engine {
                     scratch.hc_xn.dev_ptr(),
                     scratch.cur.dev_ptr(),
                 )?)
-            } else if n_tok <= qwen4_hcup_ntok_max() {
+            } else if n_tok <= 16 {
                 Ok(kernels.qwen4_hc_up_collapse_q8_0_ntok(
                     stream,
                     up.qs.dev_ptr(),
@@ -829,6 +886,100 @@ impl BatchQwen4Engine {
             }
         };
 
+        let pn_mode = qwen4_hc_postnorm_down_mode();
+        let can_flip = !fuse_post || (res_hc_out_ptr != 0 && res_hc_out_ptr != res_hc_ptr);
+        if pn_mode > 0 && can_flip && (1..=4).contains(&n_tok) && hc == 4 && d == 2048 {
+            let down_match = match &hc_w.down_proj {
+                Qwen4HcDownProj::Merged(Qwen4MatrixWeight::Q8_0(w)) if w.n_cols == 8192 => {
+                    Some((w, hc_lr + hc, if want_inject { out_inject_ptr } else { 0 }))
+                }
+                Qwen4HcDownProj::Split {
+                    down: Qwen4MatrixWeight::Q8_0(w),
+                    inject,
+                } if (!want_inject || inject.is_none()) && w.n_cols == 8192 => {
+                    Some((w, hc_lr, 0))
+                }
+                _ => None,
+            };
+            if let Some((down_w, lo_stride, inj_ptr)) = down_match {
+                if kernels.qwen4_hc_postnorm_down_q8_0(
+                    stream,
+                    res_hc_ptr,
+                    res_hc_out_ptr,
+                    scratch.block_out.dev_ptr(),
+                    in_inject_ptr,
+                    hc_w.norm.dev_ptr(),
+                    down_w.qs.dev_ptr(),
+                    down_w.scales.dev_ptr(),
+                    down_w.n_rows as u32,
+                    n_tok,
+                    hc,
+                    d,
+                    eps,
+                    u32::from(fuse_post),
+                    scratch.hc_xn.dev_ptr(),
+                    scratch.hc_lo_inject.dev_ptr(),
+                    pn_mode,
+                )? {
+                    if try_fused_hcup(lo_stride, inj_ptr)? {
+                        return Ok(fuse_post);
+                    }
+                    kernels.qwen4_hc_silu_scale_split(
+                        stream,
+                        scratch.hc_lo_inject.dev_ptr(),
+                        n_tok,
+                        hc,
+                        hc_lr,
+                        scratch.hc_lo.dev_ptr(),
+                        inj_ptr,
+                    )?;
+                    hc_w.up.encode_gemm(
+                        kernels,
+                        stream,
+                        scratch.hc_lo.dev_ptr(),
+                        n_tok,
+                        scratch.hc_gate.dev_ptr(),
+                    )?;
+                    kernels.qwen4_hc_gate_collapse(
+                        stream,
+                        scratch.hc_xn.dev_ptr(),
+                        scratch.hc_gate.dev_ptr(),
+                        n_tok,
+                        hc,
+                        d,
+                        scratch.cur.dev_ptr(),
+                    )?;
+                    return Ok(fuse_post);
+                }
+            }
+        }
+
+        if fuse_post {
+            kernels.qwen4_hc_post_combine_rmsnorm(
+                stream,
+                res_hc_ptr,
+                scratch.block_out.dev_ptr(),
+                in_inject_ptr,
+                hc_w.norm.dev_ptr(),
+                n_tok,
+                hc,
+                d,
+                eps,
+                scratch.hc_xn.dev_ptr(),
+            )?;
+        } else {
+            kernels.qwen4_grouped_rmsnorm(
+                stream,
+                res_hc_ptr,
+                hc_w.norm.dev_ptr(),
+                n_tok,
+                hc,
+                d,
+                eps,
+                scratch.hc_xn.dev_ptr(),
+            )?;
+        }
+
         match &hc_w.down_proj {
             Qwen4HcDownProj::Merged(w) => {
                 w.encode_gemm(
@@ -838,13 +989,9 @@ impl BatchQwen4Engine {
                     n_tok,
                     scratch.hc_lo_inject.dev_ptr(),
                 )?;
-                let inj_ptr = if want_inject {
-                    scratch.hc_inject.dev_ptr()
-                } else {
-                    0
-                };
+                let inj_ptr = if want_inject { out_inject_ptr } else { 0 };
                 if try_fused_hcup(hc_lr + hc, inj_ptr)? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 kernels.qwen4_hc_silu_scale_split(
                     stream,
@@ -865,7 +1012,7 @@ impl BatchQwen4Engine {
                     scratch.hc_lo_inject.dev_ptr(),
                 )?;
                 if (!want_inject || inject.is_none()) && try_fused_hcup(hc_lr, 0)? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 kernels.qwen4_hc_silu_scale_split(
                     stream,
@@ -892,7 +1039,7 @@ impl BatchQwen4Engine {
                             hc,
                             0,
                             0,
-                            scratch.hc_inject.dev_ptr(),
+                            out_inject_ptr,
                         )?;
                     }
                 }
@@ -915,7 +1062,7 @@ impl BatchQwen4Engine {
             d,
             scratch.cur.dev_ptr(),
         )?;
-        Ok(())
+        Ok(false)
     }
 
     fn encode_moe(
@@ -955,7 +1102,7 @@ impl BatchQwen4Engine {
                             scratch.topk_weights.dev_ptr(),
                             scratch.router_done.dev_ptr(),
                         )?;
-                    } else if (2..=qwen4_router_ntok_max()).contains(&n_tok) {
+                    } else if (2..=16).contains(&n_tok) {
                         routed = kernels.qwen4_router_gemv_topk_f32_ntok(
                             stream,
                             view.dev_ptr(),
@@ -1012,28 +1159,58 @@ impl BatchQwen4Engine {
         })?;
 
 
-        let fused = kernels.qwen4_moe_shexp_fused(
-            stream,
-            scratch.topk_experts.dev_ptr(),
-            scratch.topk_weights.dev_ptr(),
-            n_tok,
-            top_k,
-            n_exp,
-            d,
-            moe_ff,
-            scratch.cur.dev_ptr(),
-            moe_w.gate_exps.as_moe_view()?,
-            moe_w.up_exps.as_moe_view()?,
-            moe_w.down_exps.as_moe_view()?,
-            moe_w.shexp_gate_inp.dev_ptr(),
-            g_qt,
-            (g_p0, g_p1),
-            (u_p0, u_p1),
-            (d_p0, d_p1),
-            sh_ff,
-            scratch.moe_slot_inter.dev_ptr(),
-            scratch.block_out.dev_ptr(),
-        )?;
+        let mut fused = if (5..=16).contains(&n_tok) {
+            kernels.qwen4_moe_shexp_fused_batched(
+                stream,
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+                top_k,
+                n_exp,
+                d,
+                moe_ff,
+                scratch.cur.dev_ptr(),
+                moe_w.gate_exps.as_moe_view()?,
+                moe_w.up_exps.as_moe_view()?,
+                moe_w.down_exps.as_moe_view()?,
+                moe_w.shexp_gate_inp.dev_ptr(),
+                g_qt,
+                (g_p0, g_p1),
+                (u_p0, u_p1),
+                (d_p0, d_p1),
+                sh_ff,
+                scratch.moe_slot_inter.dev_ptr(),
+                scratch.moe_slot_out.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+                scratch.moe_plan.dev_ptr(),
+            )?
+        } else {
+            false
+        };
+        if !fused {
+            fused = kernels.qwen4_moe_shexp_fused(
+                stream,
+                scratch.topk_experts.dev_ptr(),
+                scratch.topk_weights.dev_ptr(),
+                n_tok,
+                top_k,
+                n_exp,
+                d,
+                moe_ff,
+                scratch.cur.dev_ptr(),
+                moe_w.gate_exps.as_moe_view()?,
+                moe_w.up_exps.as_moe_view()?,
+                moe_w.down_exps.as_moe_view()?,
+                moe_w.shexp_gate_inp.dev_ptr(),
+                g_qt,
+                (g_p0, g_p1),
+                (u_p0, u_p1),
+                (d_p0, d_p1),
+                sh_ff,
+                scratch.moe_slot_inter.dev_ptr(),
+                scratch.block_out.dev_ptr(),
+            )?;
+        }
         if fused {
             return Ok(());
         }
@@ -1097,20 +1274,52 @@ impl BatchQwen4Engine {
                 0,
                 false,
             )?,
-            Qwen4MatrixWeight::Q8_0(p) => kernels.lm_head_q8_0_argmax(
-                stream,
-                p.qs.dev_ptr(),
-                p.scales.dev_ptr(),
-                p.n_rows as u32,
-                p.n_cols as u32,
-                cur_ptr,
-                n_tok,
-                scratch.argmax_partial_vals.dev_ptr(),
-                scratch.argmax_partial_idxs.dev_ptr(),
-                scratch.out_tokens.dev_ptr(),
-                0,
-                false,
-            )?,
+            Qwen4MatrixWeight::Q8_0(p) => {
+                if let (true, Some(bp4)) = (
+                    super::qwen4_weights::lmh_exact_prune_enabled()
+                        && (1..=16).contains(&n_tok)
+                        && p.n_cols == 2048,
+                    weights.lm_head_bp4.as_ref(),
+                ) {
+                    let seed_ptr = if n_tok > 1 { scratch.tok_ids.dev_ptr() } else { 0 };
+                    kernels.lm_head_q8_0_argmax_prune4(
+                        stream,
+                        p.qs.dev_ptr(),
+                        p.scales.dev_ptr(),
+                        bp4.w_hi.dev_ptr(),
+                        bp4.r_norm.dev_ptr(),
+                        p.n_rows as u32,
+                        p.n_cols as u32,
+                        cur_ptr,
+                        n_tok,
+                        seed_ptr,
+                        scratch.lmh_x_norm.dev_ptr(),
+                        scratch.lmh_lb_u32.dev_ptr(),
+                        scratch.argmax_partial_vals.dev_ptr(),
+                        scratch.argmax_partial_idxs.dev_ptr(),
+                        scratch.out_tokens.dev_ptr(),
+                        0,
+                        false,
+                        scratch.lmh_done.dev_ptr(),
+                    )?;
+                } else {
+                    kernels.lm_head_q8_0_argmax_fused(
+                        stream,
+                        p.qs.dev_ptr(),
+                        p.scales.dev_ptr(),
+                        p.n_rows as u32,
+                        p.n_cols as u32,
+                        cur_ptr,
+                        n_tok,
+                        scratch.argmax_partial_vals.dev_ptr(),
+                        scratch.argmax_partial_idxs.dev_ptr(),
+                        scratch.out_tokens.dev_ptr(),
+                        0,
+                        false,
+                        scratch.lmh_done.dev_ptr(),
+                    )?;
+                }
+            }
             _ => {
                 let (qt, view) = weights.output_weight_raw.as_ref().ok_or_else(|| {
                     EngineError::Unsupported("missing raw lm_head fallback".into())
@@ -1156,25 +1365,102 @@ impl BatchQwen4Engine {
             0
         };
 
-        Self::encode_embed(
-            &self.weights,
-            &self.kernels,
-            &self.stream,
-            self.scratch.tok_ids.dev_ptr(),
-            n_tok,
-            self.scratch.embd.dev_ptr(),
-        )?;
-        self.kernels.qwen4_hc_init(
-            &self.stream,
-            self.scratch.embd.dev_ptr(),
-            n_tok,
-            hc,
-            d,
-            self.scratch.res_hc.dev_ptr(),
-        )?;
+        if let Qwen4MatrixWeight::Q8_0(p) = &self.weights.token_embd {
+            self.kernels.qwen4_embed_lookup_hc_init_q8_0(
+                &self.stream,
+                p.qs.dev_ptr(),
+                p.scales.dev_ptr(),
+                cfg.vocab_size as u32,
+                d,
+                self.scratch.tok_ids.dev_ptr(),
+                n_tok,
+                0,
+                0,
+                false,
+                self.scratch.embd.dev_ptr(),
+                hc,
+                self.scratch.res_hc.dev_ptr(),
+            )?;
+        } else {
+            Self::encode_embed(
+                &self.weights,
+                &self.kernels,
+                &self.stream,
+                self.scratch.tok_ids.dev_ptr(),
+                n_tok,
+                self.scratch.embd.dev_ptr(),
+            )?;
+            self.kernels.qwen4_hc_init(
+                &self.stream,
+                self.scratch.embd.dev_ptr(),
+                n_tok,
+                hc,
+                d,
+                self.scratch.res_hc.dev_ptr(),
+            )?;
+        }
+
+        if is_batched {
+            if let (Some(pg), Some(hist), Some(hasher), Some(ple_emb)) = (
+                self.weights.ple_gpu(),
+                self.ple_hist.as_ref(),
+                self.ple_hasher.as_ref(),
+                self.scratch.ple_emb.as_ref(),
+            ) {
+                self.kernels.qwen4_ple_gather_batched(
+                    &self.stream,
+                    pg.table_dev,
+                    pg.ggml_type,
+                    pg.row_bytes,
+                    pg.n_rows,
+                    hasher.head_dim() as u32,
+                    hasher.n_heads() as u32,
+                    hasher.heads_per_ngram as u32,
+                    hasher.ngram_size as u32,
+                    hasher.eos_token_id,
+                    pg.params.dev_ptr(),
+                    hist.dev_ptr(),
+                    self.ple_hist_slot_elems as u64,
+                    self.scratch.batch_pos.dev_ptr(),
+                    self.scratch.batch_slots.dev_ptr(),
+                    self.scratch.tok_ids.dev_ptr(),
+                    n_tok,
+                    pg.scale,
+                    ple_emb.dev_ptr(),
+                )?;
+            }
+        }
+
+        let base_res_ptr = self.scratch.res_hc.dev_ptr();
+        let alt_res_ptr = self.scratch.res_hc_alt.dev_ptr();
+        let other_res = |p: u64| if p == base_res_ptr { alt_res_ptr } else { base_res_ptr };
+        let mut active_res_ptr = base_res_ptr;
+        let fuse_post = qwen4_fuse_postnorm_enabled();
+        let mut pending_post = false;
 
         for (il, lw) in self.weights.trunk_layers.iter().enumerate() {
             if let Some(ple_w) = &lw.ple {
+                if active_res_ptr != base_res_ptr {
+                    self.scratch.res_hc.copy_d2d_async(
+                        0,
+                        active_res_ptr,
+                        (n_tok as usize) * cfg.hc_dim() * 4,
+                        &self.stream,
+                    )?;
+                    active_res_ptr = base_res_ptr;
+                }
+                if pending_post {
+                    self.kernels.qwen4_hc_post_combine(
+                        &self.stream,
+                        active_res_ptr,
+                        self.scratch.block_out.dev_ptr(),
+                        self.scratch.hc_inject.dev_ptr(),
+                        n_tok,
+                        hc,
+                        d,
+                    )?;
+                    pending_post = false;
+                }
                 let ple_buf = self.ple_states[il].as_ref().unwrap();
                 let (ple_state_ptr, stride) = match slot_single {
                     Some((slot, _)) => (
@@ -1196,15 +1482,24 @@ impl BatchQwen4Engine {
                 )?;
             }
 
-            Self::encode_hc_pre_mix(
+            let attn_out_ptr = other_res(active_res_ptr);
+            if Self::encode_hc_pre_mix(
                 &lw.hc_attn,
                 cfg,
                 &self.kernels,
                 &self.stream,
                 &self.scratch,
+                active_res_ptr,
+                attn_out_ptr,
+                self.scratch.hc_inject.dev_ptr(),
+                self.scratch.hc_inject.dev_ptr(),
                 n_tok,
                 true,
-            )?;
+                pending_post,
+            )? {
+                active_res_ptr = attn_out_ptr;
+            }
+            pending_post = false;
 
             match &lw.attn {
                 Qwen4AttentionWeights::Gdn(gdn_w) => {
@@ -1257,25 +1552,51 @@ impl BatchQwen4Engine {
                 }
             }
 
-            self.kernels.qwen4_hc_post_combine(
-                &self.stream,
-                self.scratch.res_hc.dev_ptr(),
-                self.scratch.block_out.dev_ptr(),
-                self.scratch.hc_inject.dev_ptr(),
-                n_tok,
-                hc,
-                d,
-            )?;
+            if fuse_post {
+                pending_post = true;
+            } else {
+                self.kernels.qwen4_hc_post_combine(
+                    &self.stream,
+                    active_res_ptr,
+                    self.scratch.block_out.dev_ptr(),
+                    self.scratch.hc_inject.dev_ptr(),
+                    n_tok,
+                    hc,
+                    d,
+                )?;
+            }
 
-            Self::encode_hc_pre_mix(
+            let next_has_ple = self
+                .weights
+                .trunk_layers
+                .get(il + 1)
+                .is_some_and(|next| next.ple.is_some());
+            let ffn_out_ptr = if next_has_ple {
+                if active_res_ptr == base_res_ptr {
+                    0
+                } else {
+                    base_res_ptr
+                }
+            } else {
+                other_res(active_res_ptr)
+            };
+            if Self::encode_hc_pre_mix(
                 &lw.hc_ffn,
                 cfg,
                 &self.kernels,
                 &self.stream,
                 &self.scratch,
+                active_res_ptr,
+                ffn_out_ptr,
+                self.scratch.hc_inject.dev_ptr(),
+                self.scratch.hc_inject.dev_ptr(),
                 n_tok,
                 true,
-            )?;
+                pending_post,
+            )? {
+                active_res_ptr = ffn_out_ptr;
+            }
+            pending_post = false;
 
             Self::encode_moe(
                 &lw.moe,
@@ -1286,26 +1607,46 @@ impl BatchQwen4Engine {
                 n_tok,
             )?;
 
-            self.kernels.qwen4_hc_post_combine(
-                &self.stream,
-                self.scratch.res_hc.dev_ptr(),
-                self.scratch.block_out.dev_ptr(),
-                self.scratch.hc_inject.dev_ptr(),
-                n_tok,
-                hc,
-                d,
-            )?;
+            if fuse_post {
+                pending_post = true;
+            } else {
+                self.kernels.qwen4_hc_post_combine(
+                    &self.stream,
+                    active_res_ptr,
+                    self.scratch.block_out.dev_ptr(),
+                    self.scratch.hc_inject.dev_ptr(),
+                    n_tok,
+                    hc,
+                    d,
+                )?;
+            }
         }
 
-        Self::encode_hc_pre_mix(
+        let final_out_ptr = other_res(active_res_ptr);
+        if Self::encode_hc_pre_mix(
             &self.weights.output_hc,
             cfg,
             &self.kernels,
             &self.stream,
             &self.scratch,
+            active_res_ptr,
+            final_out_ptr,
+            self.scratch.hc_inject.dev_ptr(),
+            self.scratch.hc_inject.dev_ptr(),
             n_tok,
             false,
-        )?;
+            pending_post,
+        )? {
+            active_res_ptr = final_out_ptr;
+        }
+        if active_res_ptr != base_res_ptr {
+            self.scratch.res_hc.copy_d2d_async(
+                0,
+                active_res_ptr,
+                (n_tok as usize) * cfg.hc_dim() * 4,
+                &self.stream,
+            )?;
+        }
         Ok(())
     }
 
@@ -1330,23 +1671,56 @@ impl BatchQwen4Engine {
         let ple_gated = scratch.ple_gated.as_ref().unwrap().dev_ptr();
         let ple_normed = scratch.ple_normed.as_ref().unwrap().dev_ptr();
 
-        ple_w.ple_key.encode_gemm(kernels, stream, ple_emb, n_tok, ple_key)?;
-        ple_w.ple_value.encode_gemm(kernels, stream, ple_emb, n_tok, ple_val)?;
-        kernels.qwen4_ple_gate_norm(
-            stream,
-            ple_key,
-            ple_val,
-            scratch.res_hc.dev_ptr(),
-            ple_w.norm_key.dev_ptr(),
-            ple_w.norm_query.dev_ptr(),
-            ple_w.norm_conv.dev_ptr(),
-            n_tok,
-            hc,
-            d,
-            cfg.rms_norm_eps,
-            ple_gated,
-            ple_normed,
-        )?;
+        let (key_ptr, val_ptr, kv_stride) = match (
+            qwen4_merge_ple_kv_enabled(),
+            &ple_w.ple_kv,
+            &scratch.ple_kv_out,
+        ) {
+            (true, Some(kv_w), Some(kv_buf)) => {
+                let p = kv_buf.dev_ptr();
+                kv_w.encode_gemm(kernels, stream, ple_emb, n_tok, p)?;
+                (p, p + ((hc_dim as usize) * 4) as u64, hc_dim + d)
+            }
+            _ => {
+                ple_w.ple_key.encode_gemm(kernels, stream, ple_emb, n_tok, ple_key)?;
+                ple_w.ple_value.encode_gemm(kernels, stream, ple_emb, n_tok, ple_val)?;
+                (ple_key, ple_val, 0u32)
+            }
+        };
+        if kv_stride > 0 {
+            kernels.qwen4_ple_gate_norm_strided(
+                stream,
+                key_ptr,
+                val_ptr,
+                scratch.res_hc.dev_ptr(),
+                ple_w.norm_key.dev_ptr(),
+                ple_w.norm_query.dev_ptr(),
+                ple_w.norm_conv.dev_ptr(),
+                n_tok,
+                hc,
+                d,
+                kv_stride,
+                cfg.rms_norm_eps,
+                ple_gated,
+                ple_normed,
+            )?;
+        } else {
+            kernels.qwen4_ple_gate_norm(
+                stream,
+                key_ptr,
+                val_ptr,
+                scratch.res_hc.dev_ptr(),
+                ple_w.norm_key.dev_ptr(),
+                ple_w.norm_query.dev_ptr(),
+                ple_w.norm_conv.dev_ptr(),
+                n_tok,
+                hc,
+                d,
+                cfg.rms_norm_eps,
+                ple_gated,
+                ple_normed,
+            )?;
+        }
         kernels.qwen4_ple_dilated_conv1d_add(
             stream,
             ple_normed,
@@ -1413,7 +1787,112 @@ impl BatchQwen4Engine {
             }
         };
 
+        let fuse_conv_ba: Option<(u64, u32, u32)> = match &gdn_w.beta_alpha {
+            Qwen4GdnBetaAlpha::Merged(Qwen4MatrixWeight::F32 {
+                view,
+                n_rows,
+                n_cols,
+                ..
+            }) if hd == 128
+                && qwen4_fuse_gdn_ba_enabled()
+                && qwen4_fuse_gdn_conv_enabled()
+                && ((batch_slots_ptr != 0 && (1..=16).contains(&n_tok))
+                    || (batch_slots_ptr == 0 && (n_tok == 1 || (2..=8).contains(&n_tok)))) =>
+            {
+                Some((view.dev_ptr(), *n_rows as u32, *n_cols as u32))
+            }
+            _ => None,
+        };
+
+        let mut conv_done = false;
+        let mut ba_raw_ready = false;
+        let mut ba_processed_in_conv = false;
+        if let Some((ba_w, ba_rows, ba_cols)) = fuse_conv_ba {
+            if batch_slots_ptr != 0 {
+                conv_done = kernels.qwen4_gdn_conv1d_ba_batched(
+                    stream,
+                    qkv_ptr,
+                    qkv_stride,
+                    gdn_w.conv1d.dev_ptr(),
+                    conv_ptr,
+                    batch_slots_ptr,
+                    conv_stride,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    d_conv,
+                    eps,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    ba_w,
+                    ba_rows,
+                    ba_cols,
+                    scratch.cur.dev_ptr(),
+                    gdn_w.dt_bias.dev_ptr(),
+                    gdn_w.ssm_a.dev_ptr(),
+                    scratch.gdn_beta.dev_ptr(),
+                    scratch.gdn_g.dev_ptr(),
+                )?;
+                ba_processed_in_conv = conv_done;
+            } else if n_tok == 1 {
+                conv_done = kernels.qwen4_gdn_conv1d_ba_1tok(
+                    stream,
+                    qkv_ptr,
+                    gdn_w.conv1d.dev_ptr(),
+                    conv_ptr,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    d_conv,
+                    eps,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    ba_w,
+                    ba_rows,
+                    ba_cols,
+                    scratch.cur.dev_ptr(),
+                    scratch.gdn_ba.dev_ptr(),
+                )?;
+                ba_raw_ready = conv_done;
+            } else {
+                conv_done = kernels.qwen4_gdn_conv1d_ba_ntok(
+                    stream,
+                    qkv_ptr,
+                    qkv_stride,
+                    gdn_w.conv1d.dev_ptr(),
+                    conv_ptr,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    d_conv,
+                    eps,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    ba_w,
+                    ba_rows,
+                    ba_cols,
+                    scratch.cur.dev_ptr(),
+                    gdn_w.dt_bias.dev_ptr(),
+                    gdn_w.ssm_a.dev_ptr(),
+                    scratch.gdn_beta.dev_ptr(),
+                    scratch.gdn_g.dev_ptr(),
+                )?;
+                ba_processed_in_conv = conv_done;
+            }
+        }
+
         let (ba_ptr, alpha_ptr) = match &gdn_w.beta_alpha {
+            Qwen4GdnBetaAlpha::Merged(_) if ba_raw_ready || ba_processed_in_conv => {
+                (scratch.gdn_ba.dev_ptr(), 0u64)
+            }
             Qwen4GdnBetaAlpha::Merged(w) => {
                 w.encode_gemm(
                     kernels,
@@ -1433,69 +1912,128 @@ impl BatchQwen4Engine {
             }
         };
 
-        kernels.qwen4_gdn_beta_decay(
-            stream,
-            ba_ptr,
-            alpha_ptr,
-            gdn_w.dt_bias.dev_ptr(),
-            gdn_w.ssm_a.dev_ptr(),
-            n_tok,
-            h_v,
-            scratch.gdn_beta.dev_ptr(),
-            scratch.gdn_g.dev_ptr(),
-        )?;
+        let fuse_1tok_ba = batch_slots_ptr == 0
+            && n_tok == 1
+            && alpha_ptr == 0
+            && hd == 128
+            && qwen4_fuse_gdn_ba_enabled();
+        if !fuse_1tok_ba && !ba_processed_in_conv {
+            kernels.qwen4_gdn_beta_decay(
+                stream,
+                ba_ptr,
+                alpha_ptr,
+                gdn_w.dt_bias.dev_ptr(),
+                gdn_w.ssm_a.dev_ptr(),
+                n_tok,
+                h_v,
+                scratch.gdn_beta.dev_ptr(),
+                scratch.gdn_g.dev_ptr(),
+            )?;
+        }
 
-        kernels.qwen4_gdn_conv1d_silu_l2norm(
-            stream,
-            qkv_ptr,
-            qkv_stride,
-            gdn_w.conv1d.dev_ptr(),
-            conv_ptr,
-            n_tok,
-            h_k,
-            h_v,
-            hd,
-            hd,
-            d_conv,
-            eps,
-            batch_slots_ptr,
-            conv_stride,
-            scratch.gdn_q.dev_ptr(),
-            scratch.gdn_k.dev_ptr(),
-            scratch.gdn_v.dev_ptr(),
-        )?;
+        if !conv_done {
+            kernels.qwen4_gdn_conv1d_silu_l2norm(
+                stream,
+                qkv_ptr,
+                qkv_stride,
+                gdn_w.conv1d.dev_ptr(),
+                conv_ptr,
+                n_tok,
+                h_k,
+                h_v,
+                hd,
+                hd,
+                d_conv,
+                eps,
+                batch_slots_ptr,
+                conv_stride,
+                scratch.gdn_q.dev_ptr(),
+                scratch.gdn_k.dev_ptr(),
+                scratch.gdn_v.dev_ptr(),
+            )?;
+        }
 
-        kernels.qwen4_gdn_recurrence(
-            stream,
-            scratch.gdn_q.dev_ptr(),
-            scratch.gdn_k.dev_ptr(),
-            scratch.gdn_v.dev_ptr(),
-            scratch.gdn_g.dev_ptr(),
-            scratch.gdn_beta.dev_ptr(),
-            ssm_ptr,
-            n_tok,
-            h_k,
-            h_v,
-            hd,
-            hd,
-            batch_slots_ptr,
-            ssm_stride,
-            scratch.gdn_out.dev_ptr(),
-        )?;
+        let fuse_gdn_norm = qwen4_fuse_gdn_norm_enabled() && hd <= 256;
+        if fuse_gdn_norm {
+            if fuse_1tok_ba {
+                kernels.qwen4_gdn_recurrence_1tok_ba_gated(
+                    stream,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    ba_ptr,
+                    gdn_w.dt_bias.dev_ptr(),
+                    gdn_w.ssm_a.dev_ptr(),
+                    ssm_ptr,
+                    h_k,
+                    h_v,
+                    hd,
+                    scratch.gdn_out.dev_ptr(),
+                    z_ptr,
+                    z_stride,
+                    z_offset,
+                    gdn_w.ssm_norm.dev_ptr(),
+                    eps,
+                    scratch.gdn_done.dev_ptr(),
+                )?;
+            } else {
+                kernels.qwen4_gdn_recurrence_gated(
+                    stream,
+                    scratch.gdn_q.dev_ptr(),
+                    scratch.gdn_k.dev_ptr(),
+                    scratch.gdn_v.dev_ptr(),
+                    scratch.gdn_g.dev_ptr(),
+                    scratch.gdn_beta.dev_ptr(),
+                    ssm_ptr,
+                    n_tok,
+                    h_k,
+                    h_v,
+                    hd,
+                    hd,
+                    batch_slots_ptr,
+                    ssm_stride,
+                    scratch.gdn_out.dev_ptr(),
+                    z_ptr,
+                    z_stride,
+                    z_offset,
+                    gdn_w.ssm_norm.dev_ptr(),
+                    eps,
+                    scratch.gdn_done.dev_ptr(),
+                )?;
+            }
+        } else {
+            kernels.qwen4_gdn_recurrence(
+                stream,
+                scratch.gdn_q.dev_ptr(),
+                scratch.gdn_k.dev_ptr(),
+                scratch.gdn_v.dev_ptr(),
+                scratch.gdn_g.dev_ptr(),
+                scratch.gdn_beta.dev_ptr(),
+                ssm_ptr,
+                n_tok,
+                h_k,
+                h_v,
+                hd,
+                hd,
+                batch_slots_ptr,
+                ssm_stride,
+                scratch.gdn_out.dev_ptr(),
+            )?;
 
-        kernels.qwen4_gdn_sigmoid_gated_rmsnorm(
-            stream,
-            scratch.gdn_out.dev_ptr(),
-            z_ptr,
-            z_stride,
-            z_offset,
-            gdn_w.ssm_norm.dev_ptr(),
-            n_tok,
-            h_v,
-            hd,
-            eps,
-            scratch.gdn_out.dev_ptr(),
-        )?;
+            kernels.qwen4_gdn_sigmoid_gated_rmsnorm(
+                stream,
+                scratch.gdn_out.dev_ptr(),
+                z_ptr,
+                z_stride,
+                z_offset,
+                gdn_w.ssm_norm.dev_ptr(),
+                n_tok,
+                h_v,
+                hd,
+                eps,
+                scratch.gdn_out.dev_ptr(),
+            )?;
+        }
 
         gdn_w.ssm_out.encode_gemm(
             kernels,
@@ -1784,10 +2322,39 @@ impl BatchQwen4Engine {
 
         let n_dense = n_dense.min(n_tok);
         let exact = batch_exact_enabled();
+        let can_gqa8 = qwen4_dense_gqa8_enabled()
+            && hd == 256
+            && vd == 256
+            && n_kv > 0
+            && n_heads == n_kv * 8
+            && n_heads <= 16;
         let mut dense_gate_applied = false;
         if n_dense > 0 {
             if let Some((_, start_pos)) = slot_single {
-                if n_tok == 1 {
+                if can_gqa8 && (n_tok == 1 || (exact && (n_tok as usize) <= MAX_VERIFY_TOKENS)) {
+                    kernels.qwen4_qsa_dense_attn_gqa8_gated(
+                        stream,
+                        scratch.qsa_q.dev_ptr(),
+                        kv_k_ptr,
+                        kv_v_ptr,
+                        n_tok,
+                        n_heads,
+                        n_kv,
+                        hd,
+                        0,
+                        attn_scale,
+                        start_pos,
+                        0,
+                        false,
+                        0,
+                        0,
+                        0,
+                        0,
+                        scratch.qsa_attn_out.dev_ptr(),
+                        scratch.qsa_gate.dev_ptr(),
+                    )?;
+                    dense_gate_applied = true;
+                } else if n_tok == 1 {
                     kernels.flash_decoding_splitk_indirect_mode_gated(
                         stream,
                         scratch.qsa_q.dev_ptr(),
@@ -1869,6 +2436,29 @@ impl BatchQwen4Engine {
                         scratch.qsa_attn_out.dev_ptr(),
                     )?;
                 }
+            } else if can_gqa8 && (n_dense as usize) <= 16 {
+                kernels.qwen4_qsa_dense_attn_gqa8_gated(
+                    stream,
+                    scratch.qsa_q.dev_ptr(),
+                    kv_k_ptr,
+                    kv_v_ptr,
+                    n_dense,
+                    n_heads,
+                    n_kv,
+                    hd,
+                    if exact { 0 } else { dense_splits },
+                    attn_scale,
+                    0,
+                    0,
+                    false,
+                    0,
+                    batch_pos_ptr,
+                    batch_kv_off_ptr,
+                    batch_kv_off_ptr,
+                    scratch.qsa_attn_out.dev_ptr(),
+                    scratch.qsa_gate.dev_ptr(),
+                )?;
+                dense_gate_applied = true;
             } else if exact {
                 // One token per slot: the 256-thread split-K kernel with the single-stream
                 // split count gives each slot the exact arithmetic of 1-token decode.
@@ -2040,7 +2630,38 @@ impl BatchQwen4Engine {
                 chunk_len * 4,
             )?;
 
-            if let Some(hasher) = &self.ple_hasher {
+            if let (Some(pg), Some(hist), Some(hasher), Some(ple_emb)) = (
+                self.weights.ple_gpu(),
+                self.ple_hist.as_ref(),
+                self.ple_hasher.as_ref(),
+                self.scratch.ple_emb.as_ref(),
+            ) {
+                hist.copy_d2d_async(
+                    (slot * self.ple_hist_slot_elems + offset) * 4,
+                    self.scratch.tok_ids.dev_ptr(),
+                    chunk_len * 4,
+                    &self.stream,
+                )?;
+                self.kernels.qwen4_ple_gather(
+                    &self.stream,
+                    pg.table_dev,
+                    pg.ggml_type,
+                    pg.row_bytes,
+                    pg.n_rows,
+                    hasher.head_dim() as u32,
+                    hasher.n_heads() as u32,
+                    hasher.heads_per_ngram as u32,
+                    hasher.ngram_size as u32,
+                    hasher.eos_token_id,
+                    pg.params.dev_ptr(),
+                    hist.dev_ptr() + (slot * self.ple_hist_slot_elems * 4) as u64,
+                    0,
+                    offset as u32,
+                    chunk_len as u32,
+                    pg.scale,
+                    ple_emb.dev_ptr(),
+                )?;
+            } else if let Some(hasher) = &self.ple_hasher {
                 let ple_dim = hasher.output_dim();
                 let host_buf = self.scratch.host_ple.as_mut().unwrap();
                 let dev_buf = self.scratch.ple_emb.as_ref().unwrap();
@@ -2178,26 +2799,59 @@ impl BatchQwen4Engine {
         })
     }
 
-    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<BatchStepOutput> {
-        let _fast_gemm = FastNtokGemmGuard::new();
+    fn encode_lm_head_logits_slice(
+        weights: &Qwen4Weights,
+        kernels: &CudaKernels,
+        stream: &CudaStream,
+        cur_ptr: u64,
+        n_tok: u32,
+        logits_ptr: u64,
+    ) -> Result<()> {
+        let cfg = weights.config();
+        match weights.lm_head() {
+            Qwen4MatrixWeight::Q6_K(p) => kernels.lm_head_q6k_logits(
+                stream,
+                p.as_view(),
+                cur_ptr,
+                n_tok,
+                0.0,
+                logits_ptr,
+            )?,
+            Qwen4MatrixWeight::Q8_0(p) => kernels.lm_head_q8_0_logits(
+                stream,
+                p.qs.dev_ptr(),
+                p.scales.dev_ptr(),
+                p.n_rows as u32,
+                p.n_cols as u32,
+                cur_ptr,
+                n_tok,
+                logits_ptr,
+            )?,
+            _ => {
+                let (qt, view) = weights.output_weight_raw.as_ref().ok_or_else(|| {
+                    EngineError::Unsupported("missing raw lm_head fallback".into())
+                })?;
+                kernels.lm_head_raw_logits(
+                    stream,
+                    *qt,
+                    view.dev_ptr(),
+                    cfg.vocab_size as u32,
+                    cfg.hidden_size as u32,
+                    cur_ptr,
+                    n_tok,
+                    0.0,
+                    logits_ptr,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_batch_step(
+        &mut self,
+        active: &[(usize, u32)],
+    ) -> Result<(Vec<usize>, usize, u32, u32, u32, u64, u64)> {
         let n_active = active.len();
-        if n_active == 0 {
-            return Ok(BatchStepOutput {
-                slot_tokens: Vec::new(),
-                gpu_ms: 0.0,
-                wall_ms: 0.0,
-            });
-        }
-        if n_active > self.max_batch {
-            return Err(EngineError::InvalidArgument(format!(
-                "active batch {n_active} exceeds max_batch={}",
-                self.max_batch
-            )));
-        }
-
-        let wall_start = Instant::now();
-        self.warmup()?;
-
         let mut max_pos = 0usize;
         for &(slot, _) in active {
             if slot >= self.max_batch {
@@ -2279,32 +2933,33 @@ impl BatchQwen4Engine {
             n_active * 8,
         )?;
 
-        if let Some(hasher) = &self.ple_hasher {
-            let ple_dim = hasher.output_dim();
-            let host_buf = self.scratch.host_ple.as_mut().unwrap();
-            let dev_buf = self.scratch.ple_emb.as_ref().unwrap();
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    host_buf.raw_mut_ptr() as *mut f32,
-                    n_active * ple_dim,
-                )
-            };
-            for (b, &i) in order.iter().enumerate() {
-                let slot = active[i].0;
-                let pos = self.slot_lens[slot];
-                hasher.gather_ple_rows_f32(
-                    self.weights.gguf(),
-                    &self.slot_history[slot],
-                    pos,
-                    1,
-                    &mut dst[b * ple_dim..(b + 1) * ple_dim],
-                )?;
+        if self.ple_hist.is_none() || self.weights.ple_gpu().is_none() {
+            if let Some(hasher) = &self.ple_hasher {
+                let ple_dim = hasher.output_dim();
+                let host_buf = self.scratch.host_ple.as_mut().unwrap();
+                let dev_buf = self.scratch.ple_emb.as_ref().unwrap();
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        host_buf.raw_mut_ptr() as *mut f32,
+                        n_active * ple_dim,
+                    )
+                };
+                for (b, &i) in order.iter().enumerate() {
+                    let slot = active[i].0;
+                    let pos = self.slot_lens[slot];
+                    hasher.gather_ple_rows_f32(
+                        self.weights.gguf(),
+                        &self.slot_history[slot],
+                        pos,
+                        1,
+                        &mut dst[b * ple_dim..(b + 1) * ple_dim],
+                    )?;
+                }
+                dev_buf.upload_from_pinned_async(&self.stream, host_buf, n_active * ple_dim * 4)?;
             }
-            dev_buf.upload_from_pinned_async(&self.stream, host_buf, n_active * ple_dim * 4)?;
         }
 
         let dense_splits = Self::batched_n_splits_for_bucket(bucket);
-
         let (max_blocks, scores_ptr, top_ptr) = if use_sparse {
             let cfg = self.weights.config();
             let mb = self
@@ -2337,10 +2992,36 @@ impl BatchQwen4Engine {
             (0, 0, 0)
         };
 
+        Ok((order, n_dense, dense_splits, if exact { 0 } else { bucket as u32 }, max_blocks, scores_ptr, top_ptr))
+    }
+
+    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<BatchStepOutput> {
+        let _fast_gemm = FastNtokGemmGuard::new();
+        let n_active = active.len();
+        if n_active == 0 {
+            return Ok(BatchStepOutput {
+                slot_tokens: Vec::new(),
+                gpu_ms: 0.0,
+                wall_ms: 0.0,
+            });
+        }
+        if n_active > self.max_batch {
+            return Err(EngineError::InvalidArgument(format!(
+                "active batch {n_active} exceeds max_batch={}",
+                self.max_batch
+            )));
+        }
+
+        let wall_start = Instant::now();
+        self.warmup()?;
+
+        let (order, n_dense, dense_splits, bucket_key, max_blocks, scores_ptr, top_ptr) =
+            self.prepare_batch_step(active)?;
+
         self.scratch.ev_start.record(&self.stream)?;
         // CUDA Graph per (batch size, dense slot count, split bucket).
         if n_active <= 16 {
-            let key = (n_active, n_dense, if exact { 0 } else { bucket });
+            let key = (n_active, n_dense, bucket_key as usize);
             if !self.batch_graphs.contains_key(&key) {
                 GraphCapture::begin(&self.stream)?;
                 let res = (|| -> Result<()> {
@@ -2420,6 +3101,72 @@ impl BatchQwen4Engine {
             gpu_ms,
             wall_ms: wall_start.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    /// Runs one batched decode step across `active` slots and returns `(slot, logits)` for host sampling.
+    pub fn step_batch_logits(
+        &mut self,
+        active: &[(usize, u32)],
+    ) -> Result<(Vec<(usize, Vec<f32>)>, f64, f64)> {
+        let _fast_gemm = FastNtokGemmGuard::new();
+        let n_active = active.len();
+        if n_active == 0 {
+            return Ok((Vec::new(), 0.0, 0.0));
+        }
+        if n_active > self.max_batch {
+            return Err(EngineError::InvalidArgument(format!(
+                "active batch {n_active} exceeds max_batch={}",
+                self.max_batch
+            )));
+        }
+
+        let wall_start = Instant::now();
+        self.warmup()?;
+
+        let vocab_size = self.weights.config().vocab_size;
+        let (order, n_dense, dense_splits, _bucket_key, max_blocks, scores_ptr, top_ptr) =
+            self.prepare_batch_step(active)?;
+        let logits_ptr = self.scratch.ensure_logits(&self.device, n_active * vocab_size)?;
+
+        self.scratch.ev_start.record(&self.stream)?;
+        self.encode_layers(
+            n_active as u32,
+            None,
+            dense_splits,
+            n_dense as u32,
+            max_blocks,
+            scores_ptr,
+            top_ptr,
+        )?;
+        Self::encode_lm_head_logits_slice(
+            &self.weights,
+            &self.kernels,
+            &self.stream,
+            self.scratch.cur.dev_ptr(),
+            n_active as u32,
+            logits_ptr,
+        )?;
+        self.scratch.ev_end.record(&self.stream)?;
+        self.stream.synchronize()?;
+
+        let gpu_ms = CudaEvent::elapsed_ms(&self.scratch.ev_start, &self.scratch.ev_end)?;
+        let flat = self
+            .scratch
+            .logits
+            .as_ref()
+            .unwrap()
+            .read_f32(&self.stream, n_active * vocab_size)?;
+        let mut by_input: Vec<Vec<f32>> = vec![Vec::new(); n_active];
+        for (b, &i) in order.iter().enumerate() {
+            by_input[i] = flat[b * vocab_size..(b + 1) * vocab_size].to_vec();
+        }
+        let mut out = Vec::with_capacity(n_active);
+        for (i, &(slot, _)) in active.iter().enumerate() {
+            self.slot_lens[slot] += 1;
+            out.push((slot, std::mem::take(&mut by_input[i])));
+        }
+
+        Ok((out, gpu_ms, wall_start.elapsed().as_secs_f64() * 1000.0))
     }
 
     pub fn generate_batch_greedy(

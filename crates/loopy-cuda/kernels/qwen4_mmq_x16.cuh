@@ -151,14 +151,6 @@ __global__ void __launch_bounds__(WM * WN * 32) q8_0_gemm_x16_kernel(
                 qwen4_mmq::ldmatrix_x4(a[i][0], a[i][1], a[i][2], a[i][3],
                                        &sm.a[st][row][s * 32u + (lane >> 4) * 16u]);
             }
-            uint32_t bh[NT][2], bl[NT][2];
-#pragma unroll
-            for (uint32_t j = 0; j < NT; j += 2u) {
-                const uint32_t tok = wn * WTN + j * 8u + (lane >> 4) * 8u + (lane & 7u);
-                const uint32_t col = s * 32u + ((lane >> 3) & 1u) * 16u;
-                qwen4_mmq::ldmatrix_x4(bh[j][0], bh[j][1], bh[j + 1][0], bh[j + 1][1], &sm.bh[st][tok][col]);
-                qwen4_mmq::ldmatrix_x4(bl[j][0], bl[j][1], bl[j + 1][0], bl[j + 1][1], &sm.bl[st][tok][col]);
-            }
             float ws[MT][2];
 #pragma unroll
             for (uint32_t i = 0; i < MT; ++i) {
@@ -166,31 +158,40 @@ __global__ void __launch_bounds__(WM * WN * 32) q8_0_gemm_x16_kernel(
                 ws[i][1] = __half2float(sm.as[st][wm * WTM + i * 16u + g + 8u][s]);
             }
 #pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                const uint32_t tk = wn * WTN + j * 8u + tig * 2u;
-                const float xs0 = sm.bs[st][tk][s];
-                const float xs1 = sm.bs[st][tk + 1u][s];
+            for (uint32_t j = 0; j < NT; j += 2u) {
+                uint32_t bh[2][2], bl[2][2];
+                const uint32_t tok = wn * WTN + j * 8u + (lane >> 4) * 8u + (lane & 7u);
+                const uint32_t col = s * 32u + ((lane >> 3) & 1u) * 16u;
+                qwen4_mmq::ldmatrix_x4(bh[0][0], bh[0][1], bh[1][0], bh[1][1], &sm.bh[st][tok][col]);
+                qwen4_mmq::ldmatrix_x4(bl[0][0], bl[0][1], bl[1][0], bl[1][1], &sm.bl[st][tok][col]);
 #pragma unroll
-                for (uint32_t i = 0; i < MT; ++i) {
-                    int32_t ch[4] = {0, 0, 0, 0};
-                    qwen4_mmq_i8::mma_s8(ch, a[i], bh[j][0], bh[j][1]);
-                    float v[4];
-                    if constexpr (EPI == 0) {
-                        int32_t cl[4] = {0, 0, 0, 0};
-                        mma_s8u8(cl, a[i], bl[j][0], bl[j][1]);
+                for (uint32_t jj = 0; jj < 2u; ++jj) {
+                    const uint32_t jn = j + jj;
+                    const uint32_t tk = wn * WTN + jn * 8u + tig * 2u;
+                    const float xs0 = sm.bs[st][tk][s];
+                    const float xs1 = sm.bs[st][tk + 1u][s];
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) v[e] = fmaf(small_i2f(ch[e]), 256.0f, small_i2f(cl[e]));
-                    } else {
+                    for (uint32_t i = 0; i < MT; ++i) {
+                        int32_t ch[4] = {0, 0, 0, 0};
+                        qwen4_mmq_i8::mma_s8(ch, a[i], bh[jj][0], bh[jj][1]);
+                        float v[4];
+                        if constexpr (EPI == 0) {
+                            int32_t cl[4] = {0, 0, 0, 0};
+                            mma_s8u8(cl, a[i], bl[jj][0], bl[jj][1]);
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) ch[e] <<= 8;
-                        mma_s8u8(ch, a[i], bl[j][0], bl[j][1]);
+                            for (int e = 0; e < 4; ++e) v[e] = fmaf(small_i2f(ch[e]), 256.0f, small_i2f(cl[e]));
+                        } else {
 #pragma unroll
-                        for (int e = 0; e < 4; ++e) v[e] = static_cast<float>(ch[e]);
+                            for (int e = 0; e < 4; ++e) ch[e] = static_cast<int32_t>(static_cast<uint32_t>(ch[e]) << 8);
+                            mma_s8u8(ch, a[i], bl[jj][0], bl[jj][1]);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) v[e] = static_cast<float>(ch[e]);
+                        }
+                        acc[i][jn][0] = fmaf(v[0], ws[i][0] * xs0, acc[i][jn][0]);
+                        acc[i][jn][1] = fmaf(v[1], ws[i][0] * xs1, acc[i][jn][1]);
+                        acc[i][jn][2] = fmaf(v[2], ws[i][1] * xs0, acc[i][jn][2]);
+                        acc[i][jn][3] = fmaf(v[3], ws[i][1] * xs1, acc[i][jn][3]);
                     }
-                    acc[i][j][0] = fmaf(v[0], ws[i][0] * xs0, acc[i][j][0]);
-                    acc[i][j][1] = fmaf(v[1], ws[i][0] * xs1, acc[i][j][1]);
-                    acc[i][j][2] = fmaf(v[2], ws[i][1] * xs0, acc[i][j][2]);
-                    acc[i][j][3] = fmaf(v[3], ws[i][1] * xs1, acc[i][j][3]);
                 }
             }
         }
@@ -225,10 +226,29 @@ __global__ void reduce_splits_kernel(
     const size_t n = static_cast<size_t>(n_rows) * n_tok;
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float acc = partial[i];
-    for (uint32_t z = 1; z < splits; ++z) acc += partial[static_cast<size_t>(z) * n + i];
+    float acc = loopy_ld_act(&partial[i]);
+    for (uint32_t z = 1; z < splits; ++z) acc += loopy_ld_act(&partial[static_cast<size_t>(z) * n + i]);
     const size_t t = i / n_rows;
     out[t * ldo + (i - t * n_rows)] = acc;
+}
+
+__global__ void reduce_splits_vec4_kernel(
+    const float4* __restrict__ partial, uint32_t splits, uint32_t n_rows4, uint32_t n_tok, uint32_t ldo4,
+    float4* __restrict__ out
+) {
+    const size_t n4 = static_cast<size_t>(n_rows4) * n_tok;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 acc = loopy_ld_act(&partial[i]);
+    for (uint32_t z = 1; z < splits; ++z) {
+        const float4 p = loopy_ld_act(&partial[static_cast<size_t>(z) * n4 + i]);
+        acc.x += p.x;
+        acc.y += p.y;
+        acc.z += p.z;
+        acc.w += p.w;
+    }
+    const size_t t = i / n_rows4;
+    out[t * ldo4 + (i - t * n_rows4)] = acc;
 }
 
 // Per-32 block symmetric 16-bit quantization of x [n_tok][K] (K % 32 == 0) into hi/lo byte planes.
@@ -239,7 +259,7 @@ __global__ void quantize_x16_kernel(
 ) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool valid = i < n_vec4;
-    const float4 v = valid ? reinterpret_cast<const float4*>(x)[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 v = valid ? loopy_ld_act(&reinterpret_cast<const float4*>(x)[i]) : make_float4(0.f, 0.f, 0.f, 0.f);
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
@@ -294,25 +314,42 @@ inline bool launch(
             wq, wd, xh, xl, xd, n_rows, K, n_tok, ldo, out, kps, partial);
     }
     if (splits > 1u) {
-        const size_t n = static_cast<size_t>(n_rows) * n_tok;
-        reduce_splits_kernel<<<static_cast<uint32_t>((n + 255u) / 256u), 256, 0, stream>>>(
-            partial, splits, n_rows, n_tok, ldo, out);
+        if ((n_rows & 3u) == 0u && (ldo & 3u) == 0u
+            && ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(partial)) & 15u) == 0u) {
+            const size_t n4 = static_cast<size_t>(n_rows >> 2) * n_tok;
+            reduce_splits_vec4_kernel<<<static_cast<uint32_t>((n4 + 255u) / 256u), 256, 0, stream>>>(
+                reinterpret_cast<const float4*>(partial), splits, n_rows >> 2, n_tok, ldo >> 2,
+                reinterpret_cast<float4*>(out));
+        } else {
+            const size_t n = static_cast<size_t>(n_rows) * n_tok;
+            reduce_splits_kernel<<<static_cast<uint32_t>((n + 255u) / 256u), 256, 0, stream>>>(
+                partial, splits, n_rows, n_tok, ldo, out);
+        }
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-// Tile configs: 0 = 64 x 32 (n_tok < 64), 1 = 64 x 64, 2 = 128 x 64, 3 = 128 x 128, 4 = 64 x 128.
+// Tile configs: 0 = 64 x 32 (n_tok in 17..63), 1 = 64 x 64, 2 = 128 x 64, 3 = 128 x 128, 4 = 64 x 128,
+// 5 = 64 x 16 (n_tok <= 16), 6 = 128 x 64 NS=2 (2 CTAs/SM for small-M matrices).
 struct TileCfg {
     uint32_t bm, bn, ctas_per_sm;
 };
 
-inline int tile_id(uint32_t n_tok) {
+inline int tile_id_for(uint32_t n_tok, uint32_t n_rows) {
     // LOOPY_QWEN4_X16_TILE=<id> forces a config for n_tok >= 64 (debug / tuning).
     static const int forced = getenv("LOOPY_QWEN4_X16_TILE") ? atoi(getenv("LOOPY_QWEN4_X16_TILE")) : -1;
+    static const bool smallm_ns2 = getenv("LOOPY_QWEN4_X16_SMALLM_NS2") != nullptr
+        && getenv("LOOPY_QWEN4_X16_SMALLM_NS2")[0] == '1';
+    if (n_tok <= 16u) return 5;
     if (n_tok < 64u) return 0;
-    if (forced >= 1 && forced <= 4) return forced;
+    if (forced >= 1 && forced <= 6) return forced;
+    if (smallm_ns2 && n_rows <= 2048u) return 6;
     // Larger tiles cut L2 -> SM traffic (the activation tile is 2 bytes per element here).
     return n_tok >= 1024u ? 3 : 2;
+}
+
+inline int tile_id(uint32_t n_tok) {
+    return tile_id_for(n_tok, 4096u);
 }
 
 inline TileCfg tile_cfg(int id) {
@@ -321,6 +358,8 @@ inline TileCfg tile_cfg(int id) {
         case 2: return {128u, 64u, 1u};
         case 3: return {128u, 128u, 1u};
         case 4: return {64u, 128u, 1u};
+        case 5: return {64u, 16u, 4u};
+        case 6: return {128u, 64u, 2u};
         default: return {64u, 64u, 2u};
     }
 }
@@ -341,7 +380,7 @@ inline uint32_t num_sms() {
 inline uint32_t choose_splits(uint32_t n_rows, uint32_t K, uint32_t n_tok) {
     static const bool on = getenv("LOOPY_QWEN4_X16_SPLITK") == nullptr || getenv("LOOPY_QWEN4_X16_SPLITK")[0] != '0';
     if (!on) return 1u;
-    const TileCfg tc = tile_cfg(tile_id(n_tok));
+    const TileCfg tc = tile_cfg(tile_id_for(n_tok, n_rows));
     const uint32_t ctas = ((n_rows + tc.bm - 1u) / tc.bm) * ((n_tok + tc.bn - 1u) / tc.bn);
     const uint32_t slots = tc.ctas_per_sm * num_sms();
     const uint32_t kt = K / BK;
@@ -420,11 +459,13 @@ inline bool gemm(
     const int8_t* wq = reinterpret_cast<const int8_t*>(w_qs);
     const __half* wd = reinterpret_cast<const __half*>(w_scales);
     const uint32_t splits = partial != nullptr ? choose_splits(n_rows, K, n_tok) : 1u;
-    switch (tile_id(n_tok)) {
+    switch (tile_id_for(n_tok, n_rows)) {
         case 0: return launch<64, 32, 2, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
         case 2: return launch<128, 64, 4, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
         case 3: return launch<128, 128, 4, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
         case 4: return launch<64, 128, 2, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
+        case 5: return launch<64, 16, 4, 1>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
+        case 6: return launch<128, 64, 4, 2, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
         default: return launch<64, 64, 2, 2>(stream, wq, wd, a.xh, a.xl, a.xd, n_rows, K, n_tok, ldo, out, splits, partial);
     }
 }

@@ -35,7 +35,12 @@ pub use device::{profiler_start, profiler_stop, CudaDevice, CudaDeviceInfo, Cuda
 #[cfg(feature = "cuda")]
 pub use qwen4_ref::{gpu_ref_dequant, gpu_ref_math, gpu_ref_matvec, GpuQwen4Ref};
 #[cfg(feature = "cuda")]
-pub use graph::{CudaGraphExec, GraphCapture};
+pub use graph::{CudaCondHandle, CudaCondType, CudaGraph, CudaGraphExec, GraphCapture};
+#[cfg(feature = "cuda")]
+pub use ffi::{
+    Qwen4CondAdaptiveState, Qwen4CondK2State, Qwen4CondLoopState, Qwen4DraftTop2,
+    Qwen4QsaCommitDesc, QWEN4_DRAFT_TOP2_PARTIAL_BYTES,
+};
 #[cfg(feature = "cuda")]
 pub use kernels::{
     CudaKernels, CudaMoeVerifyPlan, CudaPackedQ4View, CudaPackedQ6KView, CudaQuantType,

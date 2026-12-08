@@ -318,6 +318,7 @@ pub struct SpeculativeSession {
     suffix_trials: usize,
     suffix_probe_cooldown: usize,
     shortlist_synced_len: usize,
+    generated_tokens: Vec<u32>,
 }
 
 impl SpeculativeSession {
@@ -326,7 +327,7 @@ impl SpeculativeSession {
         prompt: &[u32],
         cfg: GenerateConfig,
     ) -> Result<(Self, PrefillOutput, usize, StepTokens)> {
-        let sampling_mode = if cfg.sampling.is_greedy() || cfg.sampling.top_k == 1 {
+        let sampling_mode = if cfg.sampling.is_greedy() {
             SamplingMode::Greedy
         } else {
             SamplingMode::Logits
@@ -375,6 +376,7 @@ impl SpeculativeSession {
                 suffix_trials: 0,
                 suffix_probe_cooldown: 0,
                 shortlist_synced_len: 0,
+                generated_tokens: Vec::new(),
             };
             let initial = StepTokens {
                 tokens: Vec::new(),
@@ -393,6 +395,8 @@ impl SpeculativeSession {
             suffix.push_token(first_tok);
         }
 
+        let mut generated_tokens = Vec::with_capacity(cfg.max_tokens);
+        generated_tokens.push(first_tok);
         let session = Self {
             cfg,
             sampler,
@@ -411,6 +415,7 @@ impl SpeculativeSession {
             suffix_trials: 0,
             suffix_probe_cooldown: 0,
             shortlist_synced_len: 0,
+            generated_tokens,
         };
         let initial = StepTokens {
             tokens: vec![first_tok],
@@ -485,7 +490,7 @@ impl SpeculativeSession {
         }
 
         let remaining = self.cfg.max_tokens - self.emitted_count;
-        let is_greedy = self.cfg.sampling.is_greedy() || self.cfg.sampling.top_k == 1;
+        let is_greedy = self.cfg.sampling.is_greedy();
         let use_chained_off = is_greedy
             && remaining >= 2
             && engine.supports_indirect_decode()
@@ -535,6 +540,7 @@ impl SpeculativeSession {
                 self.mtp_gate.consume_pause_steps(consumed);
             }
             self.emitted_count += emitted.len();
+            self.generated_tokens.extend_from_slice(&emitted);
             if let Some(sr) = hit_stop {
                 self.finished = true;
                 self.stop_reason = sr;
@@ -645,7 +651,7 @@ impl SpeculativeSession {
         verify_tokens.push(self.pending_tok);
         verify_tokens.extend_from_slice(&draft);
 
-        let is_greedy = self.cfg.sampling.is_greedy() || self.cfg.sampling.top_k == 1;
+        let is_greedy = self.cfg.sampling.is_greedy();
         let sampling_mode = if is_greedy {
             SamplingMode::Greedy
         } else {
@@ -706,7 +712,9 @@ impl SpeculativeSession {
             }
             if hit_stop.is_none() && bonus_or_correction.is_none() {
                 let logits_last = &logits_all[accepted * vocab..(accepted + 1) * vocab];
-                let bonus = self.sampler.sample(logits_last);
+                let bonus = self
+                    .sampler
+                    .sample_with_history(logits_last, &self.generated_tokens);
                 emitted.push(bonus);
                 bonus_or_correction = Some(bonus);
                 if let Some(sr) = check_stop(bonus, &self.cfg) {
@@ -757,6 +765,7 @@ impl SpeculativeSession {
         }
 
         self.emitted_count += emitted.len();
+        self.generated_tokens.extend_from_slice(&emitted);
         if let Some(sr) = hit_stop {
             self.finished = true;
             self.stop_reason = sr;

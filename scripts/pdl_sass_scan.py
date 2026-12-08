@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pdl_sass_scan.py <obj_dir> [--summary] [--suspects]
+"""pdl_sass_scan.py <obj_dir> [--arch <arch>] [--summary] [--suspects]
 
 Checks the PDL load rule (common.cuh, next to LOOPY_PDL_ENTRY) in the built CUDA objects.
 For every kernel whose SASS contains ACQBULK (griddepcontrol.wait) it lists the global loads by
@@ -13,6 +13,7 @@ source line (nvdisasm -gi line info, innermost frame inside the kernels dir) and
 
 and whether each load comes before (pre) or after (post) the ACQBULK in program order.
 
+--arch      restrict the scan to cubins matching a target SM arch (e.g. sm_120 or 120).
 --summary   one line per kernel: post-wait counts of NC / CA / CG / LD / GEN and pre-wait loads.
 --suspects  only post-wait NC loads and pre-wait loads whose source line does not name a known
             weight or immutable table (WEIGHT_RE below). Exits 1 if there are any, so a new
@@ -37,7 +38,8 @@ WEIGHT_RE = re.compile(
     r"|nk_ptr|nq_ptr|nc_ptr|mult\[|vocab\[|offs\[|_dm\[|dm\[|d_arr\[|scales\[|w_u2|embd_|qp\[sub\]"
     r"|sh_gate_inp|ws\[|w4\[|w8\[|w8_0\[|w_bf16|r_qs0|r_sc0|g_qs|g_sc|u_qs|u_sc|w_reg|pw\[|pq\[|pd\["
     r"|body\(b\)|qwen4_moe_dot_row_warp|qwen4_dot2_q8_row_warp|halfwarp|apply_qwen4_partial_imrope"
-    r"|sc_dm|scdm|qwen4_ldg256"
+    r"|sc_dm|scdm|qwen4_ldg256|kQwen4ImropeInvFreq1e7|qwen4_moe_down_routed_px_acc|qwen4_moe_down_routed_t2_px_acc|qwen4_moe_gate_up_q4_k_nb8_ldg256|qwen4_moe_down_q4_k_direct_ldg256|qwen4_moe_gate_up_q4_k_nb8_direct_ldg256"
+    r"|q4_qs\[|q5_qs\[|q5_qh\[|q8_wq\[|sh_sc\[|sh_w2\["
 )
 
 
@@ -48,6 +50,15 @@ def main():
     objdir = sys.argv[1]
     summary = "--summary" in sys.argv
     suspects = "--suspects" in sys.argv
+    arch_filter = None
+    if "--arch" in sys.argv:
+        idx = sys.argv.index("--arch")
+        if idx + 1 >= len(sys.argv):
+            print("Missing value for --arch", file=sys.stderr)
+            sys.exit(2)
+        raw_arch = sys.argv[idx + 1].strip()
+        arch = raw_arch if raw_arch.startswith("sm_") else (f"sm_{raw_arch}" if raw_arch.isdigit() else raw_arch)
+        arch_filter = f".{arch}.cubin"
     nvd = os.environ.get("NVDISASM", "nvdisasm")
     tmp = tempfile.mkdtemp()
     src_cache = {}
@@ -68,7 +79,10 @@ def main():
         d = os.path.join(tmp, base)
         os.makedirs(d, exist_ok=True)
         subprocess.run(["cuobjdump", "-xelf", "all", os.path.abspath(obj)], cwd=d, capture_output=True)
-        for cubin in glob.glob(os.path.join(d, "*.cubin")):
+        for cubin in sorted(glob.glob(os.path.join(d, "*.cubin"))):
+            cubin_name = os.path.basename(cubin)
+            if arch_filter and not cubin_name.endswith(arch_filter):
+                continue
             out = subprocess.run([nvd, "-gi", cubin], capture_output=True, text=True).stdout
             funcs = collections.OrderedDict()
             func = None
@@ -114,7 +128,7 @@ def main():
                     k = collections.Counter()
                     for (_, kind, ph, _), n in c.items():
                         k[kind if ph == "post" else "pre"] += n
-                    print(f"{base:16s} {f[:90]:90s} post NC={k['NC']:4d} CA={k['CA']:4d} CG={k['CG']:4d} LD={k['LD']:4d} GEN={k['GEN']:4d} pre={k['pre']}")
+                    print(f"{base:16s} {cubin_name:22s} {f[:90]:90s} post NC={k['NC']:4d} CA={k['CA']:4d} CG={k['CG']:4d} LD={k['LD']:4d} GEN={k['GEN']:4d} pre={k['pre']}")
                     continue
                 rows = []
                 for (src, kind, ph, op), n in sorted(c.items(), key=lambda kv: (kv[0][0] or ("", 0), kv[0][1])):
@@ -126,7 +140,7 @@ def main():
                         n_bad += n
                     rows.append(f"   {kind} {ph:4s} {op:22s} x{n:<3d} {where:22s} | {text}")
                 if rows or not suspects:
-                    print(f"## {base} {f}")
+                    print(f"## {base} [{cubin_name}] {f}")
                     print("\n".join(rows))
     if suspects:
         print(f"suspect loads: {n_bad}")

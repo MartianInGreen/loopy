@@ -375,10 +375,8 @@ pub fn print_report(report: &InspectReport) {
     }
 }
 
-pub fn execute(args: InspectArgs) -> anyhow::Result<()> {
-    if !args.model.exists() {
-        anyhow::bail!("Model file not found: {}", args.model.display());
-    }
+pub fn execute(mut args: InspectArgs) -> anyhow::Result<()> {
+    args.model = crate::models::resolve_model_arg(&args.model)?;
     let gguf = GgufFile::open(&args.model)?;
     let report = build_report(args.model.display().to_string(), &gguf, args.ctx_len)?;
     if args.json {

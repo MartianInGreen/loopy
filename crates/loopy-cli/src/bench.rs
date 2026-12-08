@@ -280,6 +280,7 @@ fn profile_range_enabled() -> bool {
 }
 
 /// `LOOPY_BENCH_ONLY=pp512,tg128` restricts synthetic cases (handy under a profiler).
+#[cfg(not(target_os = "macos"))]
 fn synthetic_case_enabled(name: &str) -> bool {
     match std::env::var("LOOPY_BENCH_ONLY") {
         Ok(v) if !v.trim().is_empty() => v.split(',').any(|c| c.trim() == name),
@@ -703,8 +704,30 @@ fn execute_qwen4_bench(
         let vocab = rt.engine.weights().config().vocab_size.max(1);
         let seed_tok = 10u32.min((vocab - 1) as u32);
         let warm_toks = synthetic_tokens(32, vocab, seed_tok);
+        let prepared_prompts = if !args.skip_prompts {
+            prompt_entries
+                .map(|entries| prepare_prompts(ModelArch::Qwen4, &rt.tokenizer, entries))
+                .transpose()?
+        } else {
+            None
+        };
         let warm_mtp = rt.engine.has_mtp()
             && matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
+        if warm_mtp {
+            let max_prompt_plus_gen = prepared_prompts
+                .as_ref()
+                .map(|ps| {
+                    ps.iter()
+                        .map(|p| {
+                            p.tokens.len() + args.max_tokens.or(p.entry.max_tokens).unwrap_or(128) + 64
+                        })
+                        .max()
+                        .unwrap_or(4096)
+                })
+                .unwrap_or(4096)
+                .max(if !args.skip_synthetic { 2048 + 256 + 64 } else { 0 });
+            rt.engine.warmup_mtp_spec_graphs(max_prompt_plus_gen)?;
+        }
         let pf = rt
             .engine
             .prefill_with_mtp(&warm_toks, SamplingMode::Greedy, warm_mtp)?;
@@ -885,8 +908,7 @@ fn execute_qwen4_bench(
         }
 
         if !args.skip_prompts {
-            if let Some(entries) = prompt_entries {
-                let prepared = prepare_prompts(ModelArch::Qwen4, &rt.tokenizer, entries)?;
+            if let Some(prepared) = prepared_prompts {
                 let prof_prompts = args.skip_synthetic && profile_range_enabled();
                 if prof_prompts {
                     loopy_cuda::profiler_start();
@@ -900,6 +922,7 @@ fn execute_qwen4_bench(
                         top_p: 0.95,
                         min_p: 0.0,
                         seed: 0x5EED_1009,
+                        ..SamplingParams::default()
                     };
                     let cfg = rt.generate_config(max_tokens, sampling, spec_mode, draft_len, false);
                     // `LOOPY_BENCH_REPS=N` runs each prompt N times and keeps the median-decode run.
@@ -1259,6 +1282,7 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
                         top_p: 0.95,
                         min_p: 0.0,
                         seed: 0x5EED_1009,
+                        ..SamplingParams::default()
                     };
                     let cfg = rt.generate_config(max_tokens, sampling, spec_mode, draft_len, false);
 

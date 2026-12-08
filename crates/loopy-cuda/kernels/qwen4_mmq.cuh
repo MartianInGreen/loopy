@@ -308,7 +308,8 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
     uint32_t ldo,                   // dense only: output row stride (>= n_rows)
     const Qwen4MoePlan* __restrict__ plan,
     float* __restrict__ out_f32,    // dense out or slot_out
-    __half* __restrict__ out_f16    // GU inter
+    __half* __restrict__ out_f16,   // GU inter
+    const uint2* moe_tiles = nullptr
 ) {
     constexpr uint32_t WARPS_N = 4u / WARPS_M;
     constexpr uint32_t WTM = BM / WARPS_M;      // warp tile rows
@@ -342,6 +343,17 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
         tc = min(BN, n_tok - t0);
         p_begin = static_cast<int32_t>(t0);
         for (uint32_t i = threadIdx.x; i < BN; i += THREADS) s_row_src[i] = static_cast<int32_t>(t0 + i);
+    } else if (moe_tiles != nullptr) {
+        const uint32_t n_tiles = loopy_ld_act(&moe_tiles[0]).x;
+        if (blockIdx.y >= n_tiles) return;
+        const uint2 td = loopy_ld_act(&moe_tiles[1u + blockIdx.y]);
+        expert = static_cast<int32_t>(td.x);
+        p_begin = static_cast<int32_t>(td.y & 0xFFFFFu);
+        tc = td.y >> 20;
+        for (uint32_t i = threadIdx.x; i < BN; i += THREADS) {
+            const int32_t p = p_begin + static_cast<int32_t>(i);
+            s_row_src[i] = (i < tc) ? ((MODE == MODE_MOE_GU) ? plan->pair_token_idx[p] : p) : 0;
+        }
     } else {
         if (!moe_locate_tile(plan, blockIdx.y, BN, s_info)) return;
         expert = plan->active_expert_ids[s_info[0]];
@@ -425,7 +437,7 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
                 }
             }
         } else
-#pragma unroll 4
+#pragma unroll 1
         for (uint32_t task = threadIdx.x; task < BM * LPR; task += THREADS) {
             const uint32_t lr = task / LPR;
             const uint32_t l16 = h * LPR + task % LPR;
@@ -454,20 +466,22 @@ __global__ void __launch_bounds__(THREADS) qwen4_mmq_kernel(
             }
 #pragma unroll
             for (uint32_t j = 0; j < NT16; ++j) {
-                uint32_t b0, b1, b2, b3;
-                const uint32_t n = wn * WTN + j * 16u + (lane & 7u) + (lane >> 4) * 8u;
-                const uint32_t col = k16 * 16u + ((lane >> 3) & 1u) * 8u;
-                ldmatrix_x4(b0, b1, b2, b3, Xs + n * LDSE + col);
+                if (wn * WTN + j * 16u < tc) {
+                    uint32_t b0, b1, b2, b3;
+                    const uint32_t n = wn * WTN + j * 16u + (lane & 7u) + (lane >> 4) * 8u;
+                    const uint32_t col = k16 * 16u + ((lane >> 3) & 1u) * 8u;
+                    ldmatrix_x4(b0, b1, b2, b3, Xs + n * LDSE + col);
 #pragma unroll
-                for (uint32_t i = 0; i < MT; ++i) {
-                    qwen4_mma_m16n8k16_f32(
-                        acc[i][2 * j][0], acc[i][2 * j][1], acc[i][2 * j][2], acc[i][2 * j][3],
-                        a[i][0], a[i][1], a[i][2], a[i][3], b0, b1,
-                        acc[i][2 * j][0], acc[i][2 * j][1], acc[i][2 * j][2], acc[i][2 * j][3]);
-                    qwen4_mma_m16n8k16_f32(
-                        acc[i][2 * j + 1][0], acc[i][2 * j + 1][1], acc[i][2 * j + 1][2], acc[i][2 * j + 1][3],
-                        a[i][0], a[i][1], a[i][2], a[i][3], b2, b3,
-                        acc[i][2 * j + 1][0], acc[i][2 * j + 1][1], acc[i][2 * j + 1][2], acc[i][2 * j + 1][3]);
+                    for (uint32_t i = 0; i < MT; ++i) {
+                        qwen4_mma_m16n8k16_f32(
+                            acc[i][2 * j][0], acc[i][2 * j][1], acc[i][2 * j][2], acc[i][2 * j][3],
+                            a[i][0], a[i][1], a[i][2], a[i][3], b0, b1,
+                            acc[i][2 * j][0], acc[i][2 * j][1], acc[i][2 * j][2], acc[i][2 * j][3]);
+                        qwen4_mma_m16n8k16_f32(
+                            acc[i][2 * j + 1][0], acc[i][2 * j + 1][1], acc[i][2 * j + 1][2], acc[i][2 * j + 1][3],
+                            a[i][0], a[i][1], a[i][2], a[i][3], b2, b3,
+                            acc[i][2 * j + 1][0], acc[i][2 * j + 1][1], acc[i][2 * j + 1][2], acc[i][2 * j + 1][3]);
+                    }
                 }
             }
         }
@@ -538,7 +552,7 @@ template <int MODE, uint32_t BN, uint32_t WARPS_M, uint32_t KH>
 inline bool launch_kh(
     cudaStream_t stream, dim3 grid, const WDesc& w0, const WDesc& w1,
     uint32_t n_rows, uint32_t n_cols, const __half* x, uint32_t n_tok, uint32_t ldo,
-    const Qwen4MoePlan* plan, float* out_f32, __half* out_f16
+    const Qwen4MoePlan* plan, float* out_f32, __half* out_f16, const uint2* moe_tiles = nullptr
 ) {
     const size_t smem = smem_bytes<MODE, BN, WARPS_M, KH>();
     // LOOPY_QWEN4_MMQ_PREFETCH=0 selects the variant without Q4_K / Q6_K register prefetch.
@@ -571,25 +585,25 @@ inline bool launch_kh(
         if (prefetch && prefetch_mixed && prefetch_q6 && !same) {
             if (w0.qtype == LOOPY_QTYPE_Q4_K && w1.qtype == LOOPY_QTYPE_Q6_K) {
                 qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q6_K, KH><<<grid, THREADS, smem, stream>>>(
-                    w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+                    w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
                 return cudaPeekAtLastError() == cudaSuccess;
             }
             if (w0.qtype == LOOPY_QTYPE_Q6_K && w1.qtype == LOOPY_QTYPE_Q4_K) {
                 qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q4_K, KH><<<grid, THREADS, smem, stream>>>(
-                    w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+                    w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
                 return cudaPeekAtLastError() == cudaSuccess;
             }
         }
     }
     if (pf == LOOPY_QTYPE_Q4_K) {
         qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q4_K, LOOPY_QTYPE_Q4_K, KH><<<grid, THREADS, smem, stream>>>(
-            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
     } else if (pf == LOOPY_QTYPE_Q6_K && prefetch_q6) {
         qwen4_mmq_kernel<MODE, BN, WARPS_M, LOOPY_QTYPE_Q6_K, LOOPY_QTYPE_Q6_K, KH><<<grid, THREADS, smem, stream>>>(
-            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
     } else {
         qwen4_mmq_kernel<MODE, BN, WARPS_M, -1, -1, KH><<<grid, THREADS, smem, stream>>>(
-            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+            w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
     }
     return cudaPeekAtLastError() == cudaSuccess;
 }
@@ -600,13 +614,13 @@ template <int MODE, uint32_t BN, uint32_t WARPS_M>
 inline bool launch(
     cudaStream_t stream, dim3 grid, const WDesc& w0, const WDesc& w1,
     uint32_t n_rows, uint32_t n_cols, const __half* x, uint32_t n_tok, uint32_t ldo,
-    const Qwen4MoePlan* plan, float* out_f32, __half* out_f16
+    const Qwen4MoePlan* plan, float* out_f32, __half* out_f16, const uint2* moe_tiles = nullptr
 ) {
     static const int kh = getenv("LOOPY_QWEN4_MMQ_KH") ? atoi(getenv("LOOPY_QWEN4_MMQ_KH")) : 2;
     if (kh == 1) {
-        return launch_kh<MODE, BN, WARPS_M, 1>(stream, grid, w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+        return launch_kh<MODE, BN, WARPS_M, 1>(stream, grid, w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
     }
-    return launch_kh<MODE, BN, WARPS_M, 2>(stream, grid, w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16);
+    return launch_kh<MODE, BN, WARPS_M, 2>(stream, grid, w0, w1, n_rows, n_cols, x, n_tok, ldo, plan, out_f32, out_f16, moe_tiles);
 }
 
 inline bool host_qtype_supported(int qt) {
@@ -629,13 +643,225 @@ inline bool dense(
                                      n_rows, n_cols, x_f16, n_tok, ldo, nullptr, out, nullptr);
 }
 
+// Build flat MoE tile table `(expert_id, p_begin | (tc << 20))` in one block for O(1) lookup.
+__global__ void qwen4_moe_build_tiles_kernel(
+    const Qwen4MoePlan* __restrict__ plan,
+    uint32_t bn,
+    uint2* __restrict__ tiles_out
+) {
+    __shared__ int32_t s_off[QWEN4_MOE_MAX_EXPERTS + 1];
+    __shared__ int32_t s_warp[8];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const int32_t n_act = plan->n_active_experts;
+    const int32_t c = (tid < static_cast<uint32_t>(n_act))
+        ? ((plan->expert_offsets[tid + 1] - plan->expert_offsets[tid] + static_cast<int32_t>(bn) - 1) / static_cast<int32_t>(bn))
+        : 0;
+    int32_t v = c;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int32_t u = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (static_cast<int32_t>(lane) >= off) v += u;
+    }
+    if (lane == 31u) s_warp[warp] = v;
+    __syncthreads();
+    if (warp == 0u) {
+        int32_t wv = (lane < 8u) ? s_warp[lane] : 0;
+        int32_t ws = wv;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int32_t u = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+            if (static_cast<int32_t>(lane) >= off) ws += u;
+        }
+        if (lane < 8u) s_warp[lane] = ws - wv;
+    }
+    __syncthreads();
+    const int32_t excl = (v - c) + s_warp[warp];
+    s_off[tid] = excl;
+    if (tid == 255u) {
+        const int32_t tot = excl + c;
+        s_off[QWEN4_MOE_MAX_EXPERTS] = tot;
+        tiles_out[0] = make_uint2(static_cast<uint32_t>(tot), 0u);
+    }
+    __syncthreads();
+    const int32_t total_tiles = s_off[QWEN4_MOE_MAX_EXPERTS];
+    for (int32_t ti = static_cast<int32_t>(tid); ti < total_tiles; ti += 256) {
+        int32_t lo = 0;
+        int32_t hi = n_act;
+        while (lo + 1 < hi) {
+            const int32_t mid = (lo + hi) >> 1;
+            if (s_off[mid] <= ti) lo = mid;
+            else hi = mid;
+        }
+        const int32_t tile_in_e = ti - s_off[lo];
+        const int32_t pb = plan->expert_offsets[lo] + tile_in_e * static_cast<int32_t>(bn);
+        const int32_t pe = plan->expert_offsets[lo + 1];
+        const uint32_t tc = static_cast<uint32_t>(min(pe, pb + static_cast<int32_t>(bn)) - pb);
+        const uint32_t expert_id = static_cast<uint32_t>(plan->active_expert_ids[lo]);
+        tiles_out[1 + ti] = make_uint2(expert_id, static_cast<uint32_t>(pb) | (tc << 20));
+    }
+}
+
+inline uint32_t moe_choose_bn(uint32_t n_pairs_upper, uint32_t n_experts) {
+    const uint32_t max_act = (n_experts < n_pairs_upper) ? n_experts : n_pairs_upper;
+    const uint32_t avg = (max_act > 0u) ? (n_pairs_upper / max_act) : 0u;
+    if (avg <= 24u) return 16u;
+    if (avg <= 48u) return 32u;
+    static const bool use_bn96 = getenv("LOOPY_QWEN4_MMQ_BN96") != nullptr
+        && getenv("LOOPY_QWEN4_MMQ_BN96")[0] == '1';
+    return use_bn96 ? 96u : 64u;
+}
+
+// Build 3 adaptive-BN tile tables (`BN=64`, `BN=32`, `BN=16`) in one 256-thread CTA.
+// Buffer layout: `tiles64 [1+max64]`, `tiles32 [1+max32]`, `tiles16 [1+max16]`.
+// mode == 1 (Split B): rem >= 33 -> BN64, 17..32 -> BN32, 1..16 -> BN16.
+// mode == 2 (Split A): rem >= 49 -> BN64, 33..48 -> BN32 + BN16, 17..32 -> BN32, 1..16 -> BN16.
+__global__ void qwen4_moe_build_bucket_tiles_kernel(
+    const Qwen4MoePlan* __restrict__ plan,
+    uint32_t max64,
+    uint32_t max32,
+    uint32_t max16,
+    int mode,
+    uint2* __restrict__ buf
+) {
+    __shared__ int32_t s_off64[QWEN4_MOE_MAX_EXPERTS + 1];
+    __shared__ int32_t s_off32[QWEN4_MOE_MAX_EXPERTS + 1];
+    __shared__ int32_t s_off16[QWEN4_MOE_MAX_EXPERTS + 1];
+    __shared__ int32_t s_warp[3][8];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const int32_t n_act = plan->n_active_experts;
+    const int32_t cnt = (tid < static_cast<uint32_t>(n_act))
+        ? (plan->expert_offsets[tid + 1] - plan->expert_offsets[tid])
+        : 0;
+    const int32_t full64 = cnt >> 6;
+    const int32_t rem = cnt & 63;
+    int32_t c64 = full64;
+    int32_t c32 = 0;
+    int32_t c16 = 0;
+    if (cnt > 0) {
+        if (mode == 2) {
+            if (rem >= 49) c64 += 1;
+            else if (rem >= 33) { c32 = 1; c16 = 1; }
+            else if (rem >= 17) { c32 = 1; }
+            else if (rem >= 1)  { c16 = 1; }
+        } else {
+            if (rem >= 33) c64 += 1;
+            else if (rem >= 17) { c32 = 1; }
+            else if (rem >= 1)  { c16 = 1; }
+        }
+    }
+
+    auto excl_scan_256 = [&](int32_t val, int k, int32_t* s_off, uint2* out_tiles, uint32_t cap) {
+        int32_t v = val;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t u = __shfl_up_sync(0xFFFFFFFFu, v, off);
+            if (static_cast<int32_t>(lane) >= off) v += u;
+        }
+        if (lane == 31u) s_warp[k][warp] = v;
+        __syncthreads();
+        if (warp == 0u) {
+            const int32_t wv = (lane < 8u) ? s_warp[k][lane] : 0;
+            int32_t ws = wv;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int32_t u = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+                if (static_cast<int32_t>(lane) >= off) ws += u;
+            }
+            if (lane < 8u) s_warp[k][lane] = ws - wv;
+        }
+        __syncthreads();
+        const int32_t excl = (v - val) + s_warp[k][warp];
+        s_off[tid] = excl;
+        if (tid == 255u) {
+            const int32_t tot = min(excl + val, static_cast<int32_t>(cap));
+            s_off[QWEN4_MOE_MAX_EXPERTS] = tot;
+            out_tiles[0] = make_uint2(static_cast<uint32_t>(tot), 0u);
+        }
+        __syncthreads();
+        return excl;
+    };
+
+    uint2* tiles64 = buf;
+    uint2* tiles32 = buf + (1u + max64);
+    uint2* tiles16 = buf + (2u + max64 + max32);
+
+    excl_scan_256(c64, 0, s_off64, tiles64, max64);
+    const int32_t excl32 = excl_scan_256(c32, 1, s_off32, tiles32, max32);
+    const int32_t excl16 = excl_scan_256(c16, 2, s_off16, tiles16, max16);
+
+    if (tid < static_cast<uint32_t>(n_act)) {
+        const uint32_t expert_id = static_cast<uint32_t>(plan->active_expert_ids[tid]);
+        const int32_t pb0 = plan->expert_offsets[tid] + full64 * 64;
+        const int32_t pe = plan->expert_offsets[tid + 1];
+        if (c32 != 0 && static_cast<uint32_t>(excl32) < max32) {
+            const uint32_t tc = static_cast<uint32_t>(min(32, pe - pb0));
+            tiles32[1 + excl32] = make_uint2(expert_id, static_cast<uint32_t>(pb0) | (tc << 20));
+        }
+        if (c16 != 0 && static_cast<uint32_t>(excl16) < max16) {
+            const int32_t pb16 = (mode == 2 && rem >= 33) ? (pb0 + 32) : pb0;
+            const uint32_t tc = static_cast<uint32_t>(pe - pb16);
+            tiles16[1 + excl16] = make_uint2(expert_id, static_cast<uint32_t>(pb16) | (tc << 20));
+        }
+    }
+
+    const int32_t tot64 = s_off64[QWEN4_MOE_MAX_EXPERTS];
+    for (int32_t ti = static_cast<int32_t>(tid); ti < tot64; ti += 256) {
+        int32_t lo = 0;
+        int32_t hi = n_act;
+        while (lo + 1 < hi) {
+            const int32_t mid = (lo + hi) >> 1;
+            if (s_off64[mid] <= ti) lo = mid;
+            else hi = mid;
+        }
+        const int32_t tile_in_e = ti - s_off64[lo];
+        const int32_t pb = plan->expert_offsets[lo] + tile_in_e * 64;
+        const int32_t pe = plan->expert_offsets[lo + 1];
+        const uint32_t tc = static_cast<uint32_t>(min(pe, pb + 64) - pb);
+        const uint32_t expert_id = static_cast<uint32_t>(plan->active_expert_ids[lo]);
+        tiles64[1 + ti] = make_uint2(expert_id, static_cast<uint32_t>(pb) | (tc << 20));
+    }
+}
+
+inline int moe_bucket_mode() {
+    static const int mode = getenv("LOOPY_QWEN4_MMQ_BUCKET") ? atoi(getenv("LOOPY_QWEN4_MMQ_BUCKET")) : 1;
+    return mode;
+}
+
+inline void moe_bucket_caps(
+    uint32_t n_pairs_upper, uint32_t n_experts, int mode,
+    uint32_t& max64, uint32_t& max32, uint32_t& max16
+) {
+    const uint32_t max_act = (n_experts < n_pairs_upper) ? n_experts : n_pairs_upper;
+    max64 = (n_pairs_upper / ((mode == 2) ? 49u : 33u)) + 1u;
+    max32 = max_act;
+    max16 = max_act;
+}
+
+inline size_t moe_tiles_bytes(uint32_t n_pairs_upper, uint32_t n_experts) {
+    const uint32_t max_act = (n_experts < n_pairs_upper) ? n_experts : n_pairs_upper;
+    const uint32_t avg = (max_act > 0u) ? (n_pairs_upper / max_act) : 0u;
+    const int bmode = moe_bucket_mode();
+    if (bmode != 0 && avg > 24u && n_pairs_upper >= 64u) {
+        uint32_t max64 = 0u, max32 = 0u, max16 = 0u;
+        moe_bucket_caps(n_pairs_upper, n_experts, bmode, max64, max32, max16);
+        return qwen4_align256(static_cast<size_t>(3u + max64 + max32 + max16) * sizeof(uint2));
+    }
+    const uint32_t bn = moe_choose_bn(n_pairs_upper, n_experts);
+    const uint32_t max_tiles = 1u + (n_pairs_upper + bn - 1u) / bn + max_act;
+    return qwen4_align256(static_cast<size_t>(max_tiles) * sizeof(uint2));
+}
+
 // Grouped MoE: gate/up + SwiGLU into inter_f16 [pairs, moe_ff], then down into slot_out.
 // `x_f16` is the layer input [n_tok, d] cast to FP16. The plan must already be built on `stream`.
 inline bool moe(
     cudaStream_t stream, const Qwen4MoePlan* plan, uint32_t n_pairs_upper, uint32_t n_experts,
     uint32_t d, uint32_t moe_ff, const __half* x_f16,
     const WDesc& gate, const WDesc& up, const WDesc& down,
-    __half* inter_f16, float* slot_out
+    __half* inter_f16, float* slot_out, uint2* moe_tiles = nullptr
 ) {
     if (!host_qtype_supported(gate.qtype) || !host_qtype_supported(up.qtype) || !host_qtype_supported(down.qtype)) return false;
     if ((d % BK) != 0u || (moe_ff % BK) != 0u || (moe_ff % (BM / 2u)) != 0u || (d % BM) != 0u) return false;
@@ -643,22 +869,53 @@ inline bool moe(
     const uint32_t avg = (max_act > 0u) ? (n_pairs_upper / max_act) : 0u;
     const uint32_t gx_gu = moe_ff / (BM / 2u);
     const uint32_t gx_dn = d / BM;
-    if (avg <= 24u) {
-        const dim3 g_gu(gx_gu, (n_pairs_upper + 15u) / 16u + max_act);
-        const dim3 g_dn(gx_dn, (n_pairs_upper + 15u) / 16u + max_act);
-        return launch<MODE_MOE_GU, 16, 4>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16)
-            && launch<MODE_MOE_DOWN, 16, 4>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr);
+
+    const int bmode = moe_bucket_mode();
+    static const bool build_tiles = getenv("LOOPY_QWEN4_MMQ_TILES") == nullptr
+        || getenv("LOOPY_QWEN4_MMQ_TILES")[0] != '0';
+    if (moe_tiles != nullptr && build_tiles && bmode != 0 && avg > 24u && n_pairs_upper >= 64u) {
+        uint32_t max64 = 0u, max32 = 0u, max16 = 0u;
+        moe_bucket_caps(n_pairs_upper, n_experts, bmode, max64, max32, max16);
+        qwen4_moe_build_bucket_tiles_kernel<<<1, 256, 0, stream>>>(
+            plan, max64, max32, max16, bmode, moe_tiles
+        );
+        const uint2* t64 = moe_tiles;
+        const uint2* t32 = moe_tiles + (1u + max64);
+        const uint2* t16 = moe_tiles + (2u + max64 + max32);
+        if (max64 > 0u && !launch<MODE_MOE_GU, 64, 2>(stream, dim3(gx_gu, max64), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t64)) return false;
+        if (max32 > 0u && !launch<MODE_MOE_GU, 32, 2>(stream, dim3(gx_gu, max32), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t32)) return false;
+        if (max16 > 0u && !launch<MODE_MOE_GU, 16, 4>(stream, dim3(gx_gu, max16), gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, t16)) return false;
+        if (max64 > 0u && !launch<MODE_MOE_DOWN, 64, 2>(stream, dim3(gx_dn, max64), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t64)) return false;
+        if (max32 > 0u && !launch<MODE_MOE_DOWN, 32, 2>(stream, dim3(gx_dn, max32), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t32)) return false;
+        if (max16 > 0u && !launch<MODE_MOE_DOWN, 16, 4>(stream, dim3(gx_dn, max16), down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, t16)) return false;
+        return true;
     }
-    if (avg <= 48u) {
-        const dim3 g_gu(gx_gu, (n_pairs_upper + 31u) / 32u + max_act);
-        const dim3 g_dn(gx_dn, (n_pairs_upper + 31u) / 32u + max_act);
-        return launch<MODE_MOE_GU, 32, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16)
-            && launch<MODE_MOE_DOWN, 32, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr);
+
+    const uint32_t bn = moe_choose_bn(n_pairs_upper, n_experts);
+    if (moe_tiles != nullptr) {
+        if (build_tiles) {
+            qwen4_moe_build_tiles_kernel<<<1, 256, 0, stream>>>(plan, bn, moe_tiles);
+        } else {
+            moe_tiles = nullptr;
+        }
     }
-    const dim3 g_gu(gx_gu, (n_pairs_upper + 63u) / 64u + max_act);
-    const dim3 g_dn(gx_dn, (n_pairs_upper + 63u) / 64u + max_act);
-    return launch<MODE_MOE_GU, 64, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16)
-        && launch<MODE_MOE_DOWN, 64, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr);
+    const uint32_t gy = (n_pairs_upper + bn - 1u) / bn + max_act;
+    const dim3 g_gu(gx_gu, gy);
+    const dim3 g_dn(gx_dn, gy);
+    if (bn == 16u) {
+        return launch<MODE_MOE_GU, 16, 4>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
+            && launch<MODE_MOE_DOWN, 16, 4>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+    }
+    if (bn == 32u) {
+        return launch<MODE_MOE_GU, 32, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
+            && launch<MODE_MOE_DOWN, 32, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+    }
+    if (bn == 96u) {
+        return launch<MODE_MOE_GU, 96, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
+            && launch<MODE_MOE_DOWN, 96, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
+    }
+    return launch<MODE_MOE_GU, 64, 2>(stream, g_gu, gate, up, moe_ff, d, x_f16, 0, 0, plan, nullptr, inter_f16, moe_tiles)
+        && launch<MODE_MOE_DOWN, 64, 2>(stream, g_dn, down, down, d, moe_ff, inter_f16, 0, 0, plan, slot_out, nullptr, moe_tiles);
 }
 
 // LOOPY_QWEN4_MMQ: a bitmask (1 = dense, 2 = MoE, 4 = shared expert). When unset, all three

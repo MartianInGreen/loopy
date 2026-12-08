@@ -486,6 +486,110 @@ __global__ void gemm_ntok_q4_packed_h2_kernel(
     }
 }
 
+template <uint32_t KC_COLS = 2048u>
+__global__ void __launch_bounds__(128) gemm_ntok8_q4_fast_h2_kernel(
+    CudaPackedQ4ViewD w,
+    const float* __restrict__ x,
+    uint32_t n_tok,
+    uint32_t q_dim,
+    uint32_t k_dim,
+    uint32_t v_dim,
+    uint32_t split_qkv,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    float* __restrict__ out2
+) {
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp;
+    const uint32_t cols = w.n_cols;
+    const uint32_t n_blocks = cols / 32u;
+    const size_t row_off = static_cast<size_t>(row) * n_blocks;
+    const uint4* w_qs = w.qs;
+    const __half* w_scales = w.scales;
+
+    uint4 q_pre = make_uint4(0u, 0u, 0u, 0u);
+    __half s_pre = __float2half_rn(0.0f);
+    if (row < w.n_rows && lane < n_blocks) {
+        q_pre = __ldg(&w_qs[row_off + lane]);
+        s_pre = __ldg(&w_scales[row_off + lane]);
+    }
+    LOOPY_PDL_ENTRY();
+
+    constexpr uint32_t KC_H2 = KC_COLS >> 1;
+    __shared__ __half2 smem_h2[8u * KC_H2];
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k0 = 0u; k0 < cols; k0 += KC_COLS) {
+        const uint32_t kc = min(KC_COLS, cols - k0);
+        const uint32_t kc4 = kc >> 2;
+        const uint32_t kc_h2 = kc >> 1;
+        const uint32_t k0_4 = k0 >> 2;
+        const uint32_t cols4 = cols >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        uint2* d2 = reinterpret_cast<uint2*>(smem_h2);
+        const uint32_t total4 = n_tok * kc4;
+        for (uint32_t idx = threadIdx.x; idx < total4; idx += 128u) {
+            const uint32_t ti = idx / kc4;
+            const uint32_t j4 = idx - ti * kc4;
+            const float4 v = loopy_ld_act(&x4[static_cast<size_t>(ti) * cols4 + k0_4 + j4]);
+            Half2U32 u0, u1;
+            u0.h2 = __floats2half2_rn(v.x, v.y);
+            u1.h2 = __floats2half2_rn(v.z, v.w);
+            d2[static_cast<size_t>(ti) * (kc_h2 >> 1) + j4] = make_uint2(u0.u32, u1.u32);
+        }
+        __syncthreads();
+
+        if (row < w.n_rows) {
+            const uint32_t nb = kc / 32u;
+            const uint32_t b0 = k0 / 32u;
+            for (uint32_t bl = lane; bl < nb; bl += 32u) {
+                const uint32_t b = b0 + bl;
+                const uint4 qv = (k0 == 0u && bl == lane) ? q_pre : __ldg(&w_qs[row_off + b]);
+                const __half sc = (k0 == 0u && bl == lane) ? s_pre : __ldg(&w_scales[row_off + b]);
+                __half2 wh[16];
+                unpack_cuda_q4_to_h2_16(qv, wh);
+                const float df = __half2float(sc);
+                if (n_tok == 8u) {
+#pragma unroll
+                    for (uint32_t ti = 0u; ti < 8u; ++ti) {
+                        acc[ti] += dot_cuda_q4_unpacked_h2_smem(wh, df, smem_h2 + static_cast<size_t>(ti) * kc_h2 + bl * 16u);
+                    }
+                } else if (n_tok == 4u) {
+#pragma unroll
+                    for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                        acc[ti] += dot_cuda_q4_unpacked_h2_smem(wh, df, smem_h2 + static_cast<size_t>(ti) * kc_h2 + bl * 16u);
+                    }
+                } else {
+                    for (uint32_t ti = 0u; ti < n_tok; ++ti) {
+                        acc[ti] += dot_cuda_q4_unpacked_h2_smem(wh, df, smem_h2 + static_cast<size_t>(ti) * kc_h2 + bl * 16u);
+                    }
+                }
+            }
+        }
+        if (k0 + KC_COLS < cols) {
+            __syncthreads();
+        }
+    }
+
+    if (row < w.n_rows) {
+        for (uint32_t ti = 0u; ti < n_tok; ++ti) {
+            const float val = warp_reduce_sum(acc[ti]);
+            if (lane == 0u) {
+                if (!split_qkv) {
+                    out0[static_cast<size_t>(ti) * w.n_rows + row] = val;
+                } else if (row < q_dim) {
+                    out0[static_cast<size_t>(ti) * q_dim + row] = val;
+                } else if (row < q_dim + k_dim) {
+                    out1[static_cast<size_t>(ti) * k_dim + (row - q_dim)] = val;
+                } else if (row < q_dim + k_dim + v_dim) {
+                    out2[static_cast<size_t>(ti) * v_dim + (row - q_dim - k_dim)] = val;
+                }
+            }
+        }
+    }
+}
+
 __global__ void gemm_ntok_gate_up_geglu_q4_h2_kernel(
     CudaPackedQ4ViewD gate,
     CudaPackedQ4ViewD up,
@@ -2080,6 +2184,20 @@ void launch_gemm_q4_packed(
     // Dense prefill (n_tok > 16, outside CUDA Graph): pre-warmed Blackwell cuBLAS Tensor Cores (195 TFLOPS).
     if (n_tok > 16u && !is_stream_capturing(stream)) {
         if (try_launch_dense_cublas_prefill(stream, w, x, n_tok, q_dim, k_dim, v_dim, split_qkv, out0, out1, out2)) {
+            return;
+        }
+    }
+
+    static const int mtp_fast_q4 = [] {
+        const char* e = getenv("LOOPY_QWEN4_MTP_FAST_Q4");
+        return (e != nullptr && e[0] != '\0') ? atoi(e) : 1;
+    }();
+    if (mtp_fast_q4 > 0 && n_tok <= 8u && (w.n_cols & 31u) == 0u) {
+        if ((n_tok == 8u && w.n_rows >= 256u) || (mtp_fast_q4 >= 2 && n_tok <= 4u && w.n_rows <= 512u)) {
+            const uint32_t blocks = (w.n_rows + 3u) / 4u;
+            loopy_launch_pdl(gemm_ntok8_q4_fast_h2_kernel<2048u>, blocks, 128, 0, stream,
+                w, x, n_tok, q_dim, k_dim, v_dim, static_cast<uint32_t>(split_qkv), out0, out1, out2
+            );
             return;
         }
     }

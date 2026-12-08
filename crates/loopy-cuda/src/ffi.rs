@@ -34,6 +34,126 @@ pub struct LoopyCudaPackedQ4View {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Qwen4DraftTop2 {
+    pub tok0: u32,
+    pub tok1: u32,
+    pub p0: f32,
+    pub p1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4QsaCommitDesc {
+    pub kv_k: u64,
+    pub kv_v: u64,
+    pub k_raw: u64,
+    pub k_pool: u64,
+    pub idx_k_norm: u64,
+}
+
+pub const QWEN4_DRAFT_TOP2_PARTIAL_BYTES: usize = 2048 * 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4CondLoopState {
+    pub cur_tok: u32,
+    pub cur_pos: u32,
+    pub parity: u32,
+    pub has_pending_refresh: u32,
+    pub pending_refresh_tok: u32,
+    pub steps_done: u32,
+    pub max_steps: u32,
+    pub max_emit: u32,
+    pub emitted_len: u32,
+    pub committed_len: u32,
+    pub drafted_total: u32,
+    pub accepted_total: u32,
+    pub stopped: u32,
+    pub stop_token: u32,
+    pub n_stop_tokens: u32,
+    pub _pad: u32,
+    pub stop_tokens: [u32; 8],
+    pub emitted_tokens: [u32; 64],
+    pub committed_tokens: [u32; 64],
+}
+
+impl Default for Qwen4CondLoopState {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4CondAdaptiveState {
+    pub cur_tok: u32,
+    pub cur_pos: u32,
+    pub active_bank: u32,
+    pub has_pending_refresh: u32,
+    pub pending_refresh_tok: u32,
+    pub steps_done: u32,
+    pub max_steps: u32,
+    pub max_emit: u32,
+    pub emitted_len: u32,
+    pub committed_len: u32,
+    pub drafted_total: u32,
+    pub accepted_total: u32,
+    pub stopped: u32,
+    pub stop_token: u32,
+    pub n_stop_tokens: u32,
+    pub last_mode: u32,
+    pub k2_pending_commit: u32,
+    pub k2_n_keep: u32,
+    pub k2_accepted: u32,
+    pub k2_start_pos: u32,
+    pub k2_d1: u32,
+    pub k2_d2: u32,
+    pub max_pos_in_bucket: u32,
+    pub allow_tree3: u32,
+    pub allow_k2: u32,
+    pub mtp_accept_ema: f32,
+    pub min_p_k1: f32,
+    pub min_p_tree2: f32,
+    pub min_p_multi: f32,
+    pub min_ema_multi: f32,
+    pub stop_tokens: [u32; 8],
+    pub emitted_tokens: [u32; 64],
+    pub committed_tokens: [u32; 64],
+}
+
+impl Default for Qwen4CondAdaptiveState {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4CondK2State {
+    pub cur_tok: u32,
+    pub start_pos: u32,
+    pub start_mtp_pos: u32,
+    pub has_refresh: u32,
+    pub refresh_tok: u32,
+    pub refresh_tok2: u32,
+    pub p1_min: f32,
+    pub p2_min: f32,
+    pub did_k2: u32,
+    pub d1: u32,
+    pub d2: u32,
+    pub p1: f32,
+    pub p2: f32,
+    pub verify_tokens: [u32; 3],
+}
+
+impl Default for Qwen4CondK2State {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopyCudaPackedQ6KView {
     pub ql_ptr: u64,
@@ -140,6 +260,20 @@ extern "C" {
     pub fn loopy_cuda_graph_end_capture_instantiate(stream: u64, out_graph_exec: *mut u64) -> i32;
     pub fn loopy_cuda_graph_launch(graph_exec: u64, stream: u64) -> i32;
     pub fn loopy_cuda_graph_destroy(graph_exec: u64) -> i32;
+    pub fn loopy_cuda_graph_create(out_graph: *mut u64) -> i32;
+    pub fn loopy_cuda_graph_destroy_raw(graph: u64) -> i32;
+    pub fn loopy_cuda_graph_end_capture_raw(stream: u64, out_graph: *mut u64) -> i32;
+    pub fn loopy_cuda_graph_instantiate(graph: u64, out_graph_exec: *mut u64) -> i32;
+    pub fn loopy_cuda_graph_add_child_node(
+        graph: u64, child_graph: u64, deps: *const u64, n_deps: u32, out_node: *mut u64,
+    ) -> i32;
+    pub fn loopy_cuda_graph_cond_handle_create(
+        graph: u64, default_val: u32, flags: u32, out_handle: *mut u64,
+    ) -> i32;
+    pub fn loopy_cuda_graph_add_cond_node(
+        graph: u64, cond_handle: u64, cond_type: i32, n_bodies: u32,
+        deps: *const u64, n_deps: u32, out_node: *mut u64, out_body_graphs: *mut u64,
+    ) -> i32;
 
     pub fn loopy_cuda_repack_q4_0(
         stream: u64, raw_src: u64, dst_qs: u64, dst_scales: u64,
@@ -234,6 +368,7 @@ extern "C" {
         batch_pos: u64, batch_k_offsets: u64, batch_v_offsets: u64,
     ) -> i32;
     pub fn loopy_cuda_qwen4_set_ntok_exact(on: i32) -> i32;
+    pub fn loopy_cuda_qwen4_set_batch_x16(on: i32) -> i32;
     pub fn loopy_cuda_qwen4_set_px_override(flags: i32) -> i32;
     pub fn loopy_cuda_flash_decoding_splitk(
         stream: u64, q: u64, kv_k: u64, kv_v: u64,
@@ -351,10 +486,35 @@ extern "C" {
         stream: u64, embd_qs: u64, embd_scales: u64, vocab_size: u32, d: u32,
         tok_ids: u64, n_tok: u32, state_ptr: u64, imm_tok_id: u32, indirect: i32, out: u64,
     ) -> i32;
+    pub fn loopy_cuda_qwen4_embed_lookup_hc_init_q8_0(
+        stream: u64, embd_qs: u64, embd_scales: u64, vocab_size: u32, d: u32,
+        tok_ids: u64, n_tok: u32, state_ptr: u64, imm_tok_id: u32, indirect: i32, out: u64,
+        hc_count: u32, res_hc: u64,
+    ) -> i32;
     pub fn loopy_cuda_lm_head_q8_0_argmax(
         stream: u64, w_qs: u64, w_scales: u64, n_rows: u32, n_cols: u32,
         x: u64, n_tok: u32, partial_vals: u64, partial_idxs: u64,
         out_tokens: u64, state_ptr: u64, update_state: i32,
+    ) -> i32;
+    pub fn loopy_cuda_lm_head_q8_0_argmax_fused(
+        stream: u64, w_qs: u64, w_scales: u64, n_rows: u32, n_cols: u32,
+        x: u64, n_tok: u32, partial_vals: u64, partial_idxs: u64,
+        out_tokens: u64, state_ptr: u64, update_state: i32, lmh_done: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_split_q8_0_bitplane4(
+        stream: u64, w_qs: u64, w_scales: u64, n_rows: u32, n_cols: u32,
+        w_hi_out: u64, r_norm_out: u64,
+    ) -> i32;
+    pub fn loopy_cuda_lm_head_q8_0_argmax_prune4(
+        stream: u64, w_qs: u64, w_scales: u64, w_hi: u64, w_r_norm: u64,
+        n_rows: u32, n_cols: u32, x: u64, n_tok: u32, seed_tok_ids: u64,
+        x_norm_tmp: u64, lb_u32_tmp: u64, partial_vals: u64, partial_idxs: u64,
+        out_tokens: u64, state_ptr: u64, update_state: i32, lmh_done: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_qkvg_ba_q8_0_f32(
+        stream: u64, qkvg_qs: u64, qkvg_scales: u64, n_qkvg_rows: u32,
+        ba_w_f32: u64, n_ba_rows: u32, n_cols: u32,
+        x: u64, qkvg_out: u64, ba_out: u64,
     ) -> i32;
     pub fn loopy_cuda_lm_head_q8_0_logits(
         stream: u64, w_qs: u64, w_scales: u64, n_rows: u32, n_cols: u32,
@@ -397,6 +557,28 @@ extern "C" {
         sh_g_p0: u64, sh_g_p1: u64, sh_u_p0: u64, sh_u_p1: u64, sh_d_p0: u64, sh_d_p1: u64,
         shexp_ff: u32, slot_inter: u64, moe_out: u64,
     ) -> i32;
+    pub fn loopy_cuda_qwen4_moe_shexp_fused_d4(
+        stream: u64, topk_experts: u64, topk_weights: u64,
+        n_tok: u32, top_k: u32, n_experts: u32, d: u32, moe_ff: u32,
+        x: u64,
+        gate_qtype: i32, gate_p0: u64, gate_p1: u64, gate_p2: u64, gate_p3: u64,
+        up_qtype: i32, up_p0: u64, up_p1: u64, up_p2: u64, up_p3: u64,
+        down_qtype: i32, down_p0: u64, down_p1: u64, down_p2: u64, down_p3: u64,
+        sh_gate_inp: u64, sh_qtype: i32,
+        sh_g_p0: u64, sh_g_p1: u64, sh_u_p0: u64, sh_u_p1: u64, sh_d_p0: u64, sh_d_p1: u64,
+        shexp_ff: u32, slot_inter: u64, moe_out: u64, d4_scratch: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_moe_shexp_fused_batched(
+        stream: u64, topk_experts: u64, topk_weights: u64,
+        n_tok: u32, top_k: u32, n_experts: u32, d: u32, moe_ff: u32,
+        x: u64,
+        gate_qtype: i32, gate_p0: u64, gate_p1: u64, gate_p2: u64, gate_p3: u64,
+        up_qtype: i32, up_p0: u64, up_p1: u64, up_p2: u64, up_p3: u64,
+        down_qtype: i32, down_p0: u64, down_p1: u64, down_p2: u64, down_p3: u64,
+        sh_gate_inp: u64, sh_qtype: i32,
+        sh_g_p0: u64, sh_g_p1: u64, sh_u_p0: u64, sh_u_p1: u64, sh_d_p0: u64, sh_d_p1: u64,
+        shexp_ff: u32, slot_inter: u64, slot_out: u64, moe_out: u64, plan_buf: u64,
+    ) -> i32;
     pub fn loopy_cuda_qwen4_shexp_swiglu_add(
         stream: u64, x: u64, gate_inp_shexp: u64,
         qtype: i32, g_p0: u64, g_p1: u64, u_p0: u64, u_p1: u64, d_p0: u64, d_p1: u64,
@@ -414,6 +596,19 @@ extern "C" {
         head_dim: u32, n_heads: u32, heads_per_ngram: u32, ngram_size: u32, eos: u32,
         params: u64, hist: u64, state: u64, start_pos: u32, n_tok: u32, scale: f32, out: u64,
         tok_ids: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_gather_tree3(
+        stream: u64, table: u64, ggml_type: i32, row_bytes: u64, n_rows: u64,
+        head_dim: u32, n_heads: u32, heads_per_ngram: u32, ngram_size: u32, eos: u32,
+        params: u64, hist: u64, state: u64, start_pos: u32, scale: f32, out: u64,
+        tok_ids: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_gather_batched(
+        stream: u64, table: u64, ggml_type: i32, row_bytes: u64, n_rows: u64,
+        head_dim: u32, n_heads: u32, heads_per_ngram: u32, ngram_size: u32, eos: u32,
+        params: u64, hist: u64, hist_slot_stride: u64,
+        batch_pos: u64, batch_slots: u64, tok_ids: u64,
+        n_tok: u32, scale: f32, out: u64,
     ) -> i32;
     pub fn loopy_cuda_host_register_readonly(
         ptr: *const libc::c_void, bytes: u64, out_dev_ptr: *mut u64,
@@ -499,10 +694,40 @@ extern "C" {
         ba_w: u64, n_ba_rows: u32, n_cols: u32, x: u64,
         dt_bias: u64, ssm_a: u64, beta_out: u64, g_out: u64, conv_state_mid: u64,
     ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_conv1d_ba_ntok_pp2(
+        stream: u64, qkv_in: u64, qkv_stride: u32, conv_w: u64, conv_state: u64, n_tok: u32,
+        h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32, conv_kernel: u32, eps: f32,
+        q_out: u64, k_out: u64, v_out: u64,
+        ba_w: u64, n_ba_rows: u32, n_cols: u32, x: u64,
+        dt_bias: u64, ssm_a: u64, beta_out: u64, g_out: u64,
+        conv_state_mid: u64, conv_state_mid1: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_conv1d_ba_batched(
+        stream: u64, qkv_in: u64, qkv_stride: u32, conv_w: u64, conv_state: u64,
+        batch_slots: u64, batch_state_stride: u64, n_tok: u32,
+        h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32, conv_kernel: u32, eps: f32,
+        q_out: u64, k_out: u64, v_out: u64,
+        ba_w: u64, n_ba_rows: u32, n_cols: u32, x: u64,
+        dt_bias: u64, ssm_a: u64, beta_out: u64, g_out: u64,
+    ) -> i32;
     pub fn loopy_cuda_qwen4_ple_gate_norm(
         stream: u64, key_raw: u64, value: u64, res_hc: u64,
         norm_key: u64, norm_query: u64, norm_conv: u64,
         n_tok: u32, hc: u32, d: u32, eps: f32, gated_out: u64, normed_out: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_gate_norm_strided(
+        stream: u64, key_raw: u64, value: u64, res_hc: u64,
+        norm_key: u64, norm_query: u64, norm_conv: u64,
+        n_tok: u32, hc: u32, d: u32, kv_tok_stride: u32, eps: f32,
+        gated_out: u64, normed_out: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_gate_norm_conv1d_add(
+        stream: u64, key_raw: u64, value: u64, res_hc: u64,
+        norm_key: u64, norm_query: u64, norm_conv: u64,
+        conv_w_f16: u64, ple_conv_state: u64, ple_conv_state_mid: u64,
+        gated_scratch: u64, normed_scratch: u64,
+        n_tok: u32, hc: u32, d: u32, conv_kernel: u32, dilation: u32,
+        kv_tok_stride: u32, eps: f32,
     ) -> i32;
     pub fn loopy_cuda_qwen4_ple_dilated_conv1d_add(
         stream: u64, normed: u64, gated: u64, conv_w_f16: u64, ple_conv_state: u64,
@@ -513,6 +738,12 @@ extern "C" {
         stream: u64, normed: u64, gated: u64, conv_w_f16: u64, ple_conv_state: u64,
         n_tok: u32, channels: u32, conv_kernel: u32, dilation: u32,
         batch_slots: u64, batch_state_stride: u64, res_hc: u64, ple_conv_state_mid: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_dilated_conv1d_add_pp2(
+        stream: u64, normed: u64, gated: u64, conv_w_f16: u64, ple_conv_state: u64,
+        n_tok: u32, channels: u32, conv_kernel: u32, dilation: u32,
+        batch_slots: u64, batch_state_stride: u64, res_hc: u64,
+        ple_conv_state_mid: u64, ple_conv_state_mid1: u64,
     ) -> i32;
     pub fn loopy_cuda_qwen4_gdn_beta_decay(
         stream: u64, ba_or_beta: u64, alpha_in: u64, dt_bias: u64, ssm_a: u64,
@@ -529,6 +760,16 @@ extern "C" {
         n_tok: u32, h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32,
         conv_kernel: u32, eps: f32, batch_slots: u64, batch_state_stride: u64,
         q_out: u64, k_out: u64, v_out: u64, conv_state_mid: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_conv1d_silu_l2norm_pp2(
+        stream: u64, qkv_in: u64, qkv_stride: u32, conv_w: u64, conv_state: u64,
+        n_tok: u32, h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32,
+        conv_kernel: u32, eps: f32, batch_slots: u64, batch_state_stride: u64,
+        q_out: u64, k_out: u64, v_out: u64, conv_state_mid: u64, conv_state_mid1: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_wy_prefill(
+        stream: u64, q: u64, k: u64, v: u64, g: u64, beta: u64, ssm_state: u64,
+        n_tok: u32, h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32, out: u64,
     ) -> i32;
     pub fn loopy_cuda_qwen4_gdn_recurrence(
         stream: u64, q: u64, k: u64, v: u64, g: u64, beta: u64, ssm_state: u64,
@@ -547,6 +788,13 @@ extern "C" {
         batch_slots: u64, batch_state_stride: u64, out: u64,
         z: u64, z_stride: u32, z_offset: u32, ssm_norm: u64, eps: f32, gdn_done: u64,
         ssm_state_mid: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_recurrence_gated_pp2(
+        stream: u64, q: u64, k: u64, v: u64, g: u64, beta: u64, ssm_state: u64,
+        n_tok: u32, h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32,
+        batch_slots: u64, batch_state_stride: u64, out: u64,
+        z: u64, z_stride: u32, z_offset: u32, ssm_norm: u64, eps: f32, gdn_done: u64,
+        ssm_state_mid: u64, ssm_state_mid1: u64,
     ) -> i32;
     pub fn loopy_cuda_qwen4_gdn_sigmoid_gated_rmsnorm(
         stream: u64, out: u64, z: u64, z_stride: u32, z_offset: u32, ssm_norm: u64,
@@ -619,6 +867,140 @@ extern "C" {
         stream: u64, w_qs: u64, w_scales: u64, n_base: u32, n_cols: u32,
         x: u64, extra_ids: u64, n_extra_ptr: u64,
         partial_vals: u64, partial_idxs: u64, partial_sums: u64,
+        out_tokens: u64, state: u64, probs: u64, tok_window: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_draft_head_q8_0_fused(
+        stream: u64, w_qs: u64, w_scales: u64, n_base: u32, n_cols: u32,
+        x: u64, extra_ids: u64, n_extra_ptr: u64,
+        partial_vals: u64, partial_idxs: u64, partial_sums: u64, done_counter: u64,
+        out_tokens: u64, state: u64, probs: u64, tok_window: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_repack_q8_0_to_q4_0(
+        stream: u64, q8_qs: u64, q8_scales: u64,
+        n_rows: u32, n_cols: u32, q4_qs: u64, q4_scales: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_draft_head_q4_0(
+        stream: u64, q4_qs: u64, q4_scales: u64,
+        q8_qs: u64, q8_scales: u64, n_base: u32, n_cols: u32,
+        x: u64, extra_ids: u64, n_extra_ptr: u64,
+        partial_vals: u64, partial_idxs: u64, partial_sums: u64, done_counter: u64,
+        out_tokens: u64, state: u64, probs: u64, tok_window: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_repack_q8_0_to_q5_0(
+        stream: u64, q8_qs: u64, q8_scales: u64,
+        n_rows: u32, n_cols: u32, q5_qs: u64, q5_qh: u64, q5_scales: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_draft_head_q5_0(
+        stream: u64, q5_qs: u64, q5_qh: u64, q5_scales: u64,
+        q8_qs: u64, q8_scales: u64, n_base: u32, n_cols: u32,
+        x: u64, extra_ids: u64, n_extra_ptr: u64,
+        partial_vals: u64, partial_idxs: u64, partial_sums: u64, done_counter: u64,
+        out_tokens: u64, state: u64, probs: u64, tok_window: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_qsa_dense_attn_gqa8_gated(
+        stream: u64, q_attn: u64, kv_k: u64, kv_v: u64,
+        n_tok: u32, n_heads: u32, n_kv: u32, head_dim: u32, n_splits: u32,
+        attn_scale: f32, imm_start_pos: u32, state: u64, indirect_pos: i32, tree3_mode: i32,
+        batch_pos: u64, batch_k_offsets: u64, batch_v_offsets: u64,
+        attn_out: u64, gate: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_draft_head_q8_0_top2(
+        stream: u64, w_qs: u64, w_scales: u64, n_base: u32, n_cols: u32,
+        x: u64, extra_ids: u64, n_extra_ptr: u64,
+        partial_top2: u64, out_top2: u64, state: u64, tok_window: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_ple_dilated_conv1d_add_tree3(
+        stream: u64, normed: u64, gated: u64, conv_w_f16: u64,
+        ple_conv_state_in: u64, ple_conv_state_mid: u64, ple_conv_state_a: u64, ple_conv_state_b: u64,
+        channels: u32, conv_kernel: u32, dilation: u32, res_hc: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_conv1d_ba_tree3(
+        stream: u64, qkv_in: u64, qkv_stride: u32, conv_w: u64,
+        conv_state_in: u64, conv_state_mid: u64, conv_state_a: u64, conv_state_b: u64,
+        h_k: u32, h_v: u32, head_k_dim: u32, head_v_dim: u32,
+        conv_kernel: u32, eps: f32, q_out: u64, k_out: u64, v_out: u64,
+        ba_w: u64, n_ba_rows: u32, n_cols: u32, x: u64,
+        dt_bias: u64, ssm_a: u64, beta_out: u64, g_out: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_gdn_recurrence_k128_tree3(
+        stream: u64, q: u64, k: u64, v: u64, g: u64, beta: u64,
+        ssm_state_in: u64, ssm_state_mid: u64, ssm_state_a: u64, ssm_state_b: u64,
+        h_k: u32, h_v: u32, head_v_dim: u32, out: u64,
+        z: u64, z_stride: u32, z_offset: u32,
+        ssm_norm: u64, eps: f32, gdn_done: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_qsa_tree3_commit_kv(
+        stream: u64, descs: u64, n_layers: u32,
+        n_kv: u32, head_dim: u32, value_dim: u32,
+        idx_head_dim: u32, kpool: u32, rope_dim: u32, rope_theta: f32, eps: f32,
+        imm_base_pos: u32, state: u64, indirect_pos: i32,
+        branch_choice_ptr: u64, imm_branch_choice: u32,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k1_init(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64, mtp_tok_ids: u64,
+        cond_while: u64, cond_refresh: u64, cond_parity: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k1_prep_verify(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k1_commit_step(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64, mtp_tok_ids: u64,
+        out_tokens: u64, mtp_h_saved: u64, mtp_h_draft: u64, hc_dim: u32,
+        cond_while: u64, cond_refresh: u64, cond_parity: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_adaptive_init(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64, mtp_tok_ids: u64,
+        cond_while: u64, cond_refresh: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_adaptive_prep_verify(
+        stream: u64, cond_state: u64, draft_top2: u64, step_state: u64, tok_ids: u64,
+        cond_verify_case: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_adaptive_prep_k2_verify(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_adaptive_commit_step(
+        stream: u64, cond_state: u64, step_state: u64, commit_step_state: u64,
+        tok_ids: u64, mtp_tok_ids: u64, out_tokens: u64,
+        mtp_h_saved: u64, mtp_h_draft: u64, ple_hist: u64, branch_choice_dev: u64,
+        hc_dim: u32, cond_while: u64, cond_refresh: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k2_init(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64, mtp_tok_ids: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k2_check_p1(
+        stream: u64, cond_state: u64, step_state: u64, probs: u64, cond_run_d2: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k2_prep_verify(
+        stream: u64, cond_state: u64, step_state: u64, tok_ids: u64, probs: u64,
+        cond_use_k2: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_cond_k2_finish(
+        stream: u64, cond_state: u64, out_tokens: u64,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_hc_mega_q8_0(
+        stream: u64, res_hc: u64, block_out: u64, in_inject: u64, norm_w: u64,
+        down_qs: u64, down_scales: u64, down_rows: u32, lo_stride: u32,
+        up_qs: u64, up_scales: u64,
+        lo_inject: u64, out_inject: u64, xn: u64, cur_out: u64,
+        n_tok: u32, hc: u32, d: u32, hc_lr: u32, eps: f32, fuse_post: u32,
+        router_w: u64, n_experts: u32, top_k: u32,
+        router_logits: u64, topk_experts: u64, topk_weights: u64,
+        grid_mult: u32,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_hc_postnorm_down_q8_0(
+        stream: u64, res_hc_in: u64, res_hc_out: u64,
+        block_out: u64, in_inject: u64, norm_w: u64,
+        w_qs: u64, w_scales: u64, n_rows: u32, n_tok: u32,
+        hc: u32, d: u32, eps: f32, fuse_post: u32,
+        hc_xn: u64, out: u64, mode: u32,
+    ) -> i32;
+    pub fn loopy_cuda_qwen4_draft_head_prune4(
+        stream: u64, w_qs: u64, w_scales: u64, w_hi: u64, w_r_norm: u64,
+        n_base: u32, n_rows_total: u32, n_cols: u32,
+        x: u64, extra_ids: u64, n_extra_ptr: u64,
+        x_norm_tmp: u64, lb_u32_tmp: u64,
+        partial_vals: u64, partial_idxs: u64, partial_sums: u64, done_counter: u64,
         out_tokens: u64, state: u64, probs: u64, tok_window: u64,
     ) -> i32;
 }

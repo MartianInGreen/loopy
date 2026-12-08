@@ -19,6 +19,7 @@
 //!   Qwen4-35B-A3B-Q4_K_M its logits equal the CPU reference's bit for bit. A full four-prompt
 //!   run takes about 4.5 minutes on the 5090 (0.06 s per token, prompt tokens included).
 //!   `--accum f32` and `LOOPY_REF_KV_F16` are CPU-only.
+//!
 //! Both devices write the same JSON (plus a `device` field).
 
 use std::collections::BTreeMap;
@@ -403,9 +404,8 @@ pub fn execute(args: ReferenceArgs) -> anyhow::Result<()> {
                 let n = other.len().min(max_tokens);
                 let mut agree = 0usize;
                 let mut dis = Vec::new();
-                for i in 0..n {
+                for (i, &t) in other.iter().enumerate().take(n) {
                     let am = top_k(&lg, 2);
-                    let t = other[i];
                     if am[0].0 == t {
                         agree += 1;
                     } else {

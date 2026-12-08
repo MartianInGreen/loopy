@@ -9,8 +9,10 @@ pub mod tokenizer;
 mod unicode_tables;
 
 pub use chat_template::{
-    format_gemma4_chat, format_qwen4_chat, format_qwen4_chat_with_options, strip_qwen4_thinking,
-    strip_thinking, ChatFormatOptions, ChatMessage, ChatRole,
+    format_gemma4_chat, format_gemma4_openai_chat, format_qwen4_chat,
+    format_qwen4_chat_with_options, format_qwen4_openai_chat, strip_qwen4_thinking,
+    strip_thinking, ChatFormatOptions, ChatMessage, ChatRole, ChatToolCall, ChatToolDef,
+    OpenAiChatFormatOptions, ReasoningEffort, RichChatMessage,
 };
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};

@@ -1,8 +1,8 @@
 # loopy vs llama.cpp Benchmark Comparison
 
 - Timestamp (UTC): `2026-12-05T02:49:56.265238+00:00`
-- Model: `/data/home/.cache/loopy/models/gemma-4-26B_q4_0-it.gguf`
-- Assistant MTP model: `/data/home/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf`
+- Model: `~/.cache/loopy/models/gemma-4-26B_q4_0-it.gguf`
+- Assistant MTP model: `~/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf`
 - Interleaved rounds: `2`
 - Max generated tokens per prompt: `128`
 - Draft length: `native defaults (loopy K_max=6, suffix=4; llama.cpp 3)`
