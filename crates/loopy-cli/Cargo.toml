@@ -3,6 +3,11 @@ name = "loopy-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI, OpenAI/Anthropic HTTP server, embedded Web UI, and benchmark suite for loopy."
 
 [[bin]]
 name = "loopy"
