@@ -189,6 +189,23 @@ pub struct Q4oGdnParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Q4oGdnChunkParams {
+    pub n_tok: u32,
+    pub n_chunks: u32,
+    pub qkvz_stride: u32,
+    pub ba_stride: u32,
+    pub out_stride: u32,
+    pub n_k_heads: u32,
+    pub n_v_heads: u32,
+    pub tok_offset: u32,
+    pub eps: f32,
+    pub scale: f32,
+    pub write_conv_out: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Q4oQsaPrepParams {
     pub n_tok: u32,
     pub start_pos: u32,
@@ -203,7 +220,8 @@ pub struct Q4oQsaPrepParams {
     pub has_indexer: u32,
     pub kpool: u32,
     pub eps: f32,
-    pub _pad: [u32; 3],
+    pub kv_only: u32,
+    pub _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -225,6 +243,16 @@ pub struct Q4oAttnParams {
     pub scale: f32,
     /// `q4o_qsa_attn` only: skip tokens that do not use the selection.
     pub only_sparse: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Q4oAttnFusedParams {
+    pub a: Q4oAttnParams,
+    pub rope_half: u32,
+    pub eps: f32,
+    pub sync_base: u32,
     pub _pad: u32,
 }
 
@@ -301,6 +329,12 @@ pub struct GdnBufs<'a> {
     pub gdn_out: &'a BufferView,
 }
 
+/// Caller scratch buffers reused by chunkwise-parallel WY GDN (`gdn_chunk`).
+pub struct GdnChunkScratch<'a> {
+    pub ys: &'a BufferView,
+    pub moe_inter: &'a BufferView,
+}
+
 /// Inputs and outputs of `qsa_prep` for one QSA layer.
 pub struct QsaPrepBufs<'a> {
     /// `[T][8192]`, per head `[q(256) | gate(256)]`.
@@ -340,6 +374,15 @@ pub struct QsaAttnBufs<'a> {
     pub part: &'a BufferView,
     /// `[T][4096]` output.
     pub attn_out: &'a BufferView,
+}
+
+/// Extra buffers needed when `qsa_attn` folds `qsa_prep` Q norm/RoPE and/or last-TG split merge.
+pub struct QsaAttnFusedBufs<'a> {
+    pub a: QsaAttnBufs<'a>,
+    pub q_norm: &'a BufferView,
+    pub inv_freq: &'a BufferView,
+    /// Zeroed atomic u32 counters (`sync_base + n_tok * n_kv` u32s).
+    pub sync: &'a BufferView,
 }
 
 /// Inputs and outputs of `indexer_select`.
@@ -408,6 +451,18 @@ pub struct Qwen4OpsKernels {
     /// Keys per load step of `q4o_qsa_attn` (`LOOPY_Q4O_ATTN_U`: 4 by default, or 1; both give
     /// the same bits).
     pub attn_unroll: u32,
+    /// Fold split merge into the last split threadgroup of `q4o_qsa_attn_lpk`
+    /// (`LOOPY_Q4O_ATTN_FUSE_MERGE=1`). Default `false` until A/B confirms.
+    pub attn_fuse_merge: bool,
+    /// Fold Q RMSNorm + RoPE into `q4o_qsa_attn_lpk` and run K/V-only `qsa_prep_kv`
+    /// (`LOOPY_Q4O_ATTN_FUSE_PREP=1`). Default `false` until A/B confirms.
+    pub attn_fuse_prep: bool,
+    /// Use tiled `simdgroup_float8x8` FlashAttention prefill kernel (`LOOPY_Q4O_ATTN_PF_MMA=1`,
+    /// default off to preserve exact f64 `long_context` parity).
+    pub attn_pf_mma: bool,
+    /// Use 3-kernel chunkwise-parallel WY GDN (`LOOPY_Q4O_GDN_CHUNK=1`, default off after A/B
+    /// favored single-kernel register-resident `q4o_gdn` on M4).
+    pub gdn_chunk: bool,
 }
 
 fn check_len(op: &str, what: &str, view: &BufferView, bytes: usize) -> Result<(), MetalError> {
@@ -438,7 +493,11 @@ impl Qwen4OpsKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
         let attn_unroll = std::env::var("LOOPY_Q4O_ATTN_U").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4);
         let attn_lpk = std::env::var("LOOPY_Q4O_ATTN_LPK").map_or(true, |v| v.trim() != "0");
-        Self { cache, attn_lpk, attn_unroll }
+        let attn_fuse_merge = std::env::var("LOOPY_Q4O_ATTN_FUSE_MERGE").is_ok_and(|v| v.trim() == "1");
+        let attn_fuse_prep = std::env::var("LOOPY_Q4O_ATTN_FUSE_PREP").is_ok_and(|v| v.trim() == "1");
+        let attn_pf_mma = std::env::var("LOOPY_Q4O_ATTN_PF_MMA").is_ok_and(|v| v.trim() == "1");
+        let gdn_chunk = std::env::var("LOOPY_Q4O_GDN_CHUNK").is_ok_and(|v| v.trim() == "1");
+        Self { cache, attn_lpk, attn_unroll, attn_fuse_merge, attn_fuse_prep, attn_pf_mma, gdn_chunk }
     }
 
     pub fn cache(&self) -> &Arc<PipelineCache> {
@@ -478,10 +537,14 @@ impl Qwen4OpsKernels {
             "q4o_qsa_attn_lpk",
             "q4o_qsa_attn_merge",
             "q4o_qsa_attn_prefill",
+            "q4o_gdn_chunk_prep",
+            "q4o_gdn_chunk_scan",
+            "q4o_gdn_chunk_norm_out",
             "q4o_indexer_score",
         ] {
             self.pso_threads(name, 256)?;
         }
+        self.pso_threads("q4o_qsa_attn_prefill_mma", 512)?;
         self.pso_threads("q4o_ple_fusion", 1024)?;
         self.pso_threads("q4o_gdn", Q4O_GDN_THREADS)?;
         self.pso_threads("q4o_indexer_select", 1024)?;
@@ -853,6 +916,192 @@ impl Qwen4OpsKernels {
         Ok(())
     }
 
+    /// Chunkwise-parallel WY GDN (`C = 64`): 3 kernels (`prep`, `scan`, `norm_out`) reusing
+    /// caller-provided `ys` and `moe_inter` scratch buffers. Automatically sub-slices if `n_tok`
+    /// exceeds scratch chunk capacity without mutating `ssm_in` / `conv_in`. Returns dispatches encoded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_chunk(
+        &self,
+        cmd: &CommandBatch<'_>,
+        b: &GdnBufs<'_>,
+        sc: &GdnChunkScratch<'_>,
+        n_tok: u32,
+        n_k_heads: u32,
+        n_v_heads: u32,
+        eps: f32,
+        replay: bool,
+    ) -> Result<u32, MetalError> {
+        if n_tok == 0 {
+            return Ok(0);
+        }
+        const CHUNK: usize = 64;
+        let hd = Q4O_GDN_HEAD_DIM;
+        let key_dim = n_k_heads as usize * hd;
+        let value_dim = n_v_heads as usize * hd;
+        let conv_ch = 2 * key_dim + value_dim;
+        let qkvz_stride = conv_ch + value_dim;
+        let t = n_tok as usize;
+        if n_v_heads % n_k_heads != 0 {
+            return Err(invalid(format!("gdn_chunk: n_v_heads={n_v_heads} % n_k_heads={n_k_heads} != 0")));
+        }
+        check_len("gdn_chunk", "qkvz", b.qkvz, t * qkvz_stride * 4)?;
+        check_len("gdn_chunk", "ba", b.ba, t * 2 * n_v_heads as usize * 4)?;
+        check_len("gdn_chunk", "conv_in", b.conv_in, 3 * conv_ch * 4)?;
+        check_len("gdn_chunk", "conv_out", b.conv_out, 3 * conv_ch * 4)?;
+        let state_floats = n_v_heads as usize * hd * hd;
+        let state_bytes = state_floats * 4;
+        check_len("gdn_chunk", "ssm_in", b.ssm_in, state_bytes)?;
+        check_len("gdn_chunk", "ssm_out", b.ssm_out, state_bytes)?;
+        for (what, v) in [
+            ("ssm_in", b.ssm_in),
+            ("ssm_out", b.ssm_out),
+            ("qkvz", b.qkvz),
+            ("ys", sc.ys),
+            ("moe_inter", sc.moe_inter),
+        ] {
+            check_align16("gdn_chunk", what, v)?;
+        }
+        if !replay {
+            check_len("gdn_chunk", "gdn_out", b.gdn_out, t * value_dim * 4)?;
+            check_align16("gdn_chunk", "gdn_out", b.gdn_out)?;
+        }
+
+        let moe_floats = sc.moe_inter.len / 4;
+        let ys_floats = sc.ys.len / 4;
+        let qk_floats_per_c = 2 * n_k_heads as usize * CHUNK * hd;
+        let ys_floats_per_c = n_v_heads as usize * (hd * hd + 2 * CHUNK * hd + CHUNK);
+        let max_c_moe = moe_floats / qk_floats_per_c;
+        let single_max_c_ys = ys_floats / ys_floats_per_c;
+        let total_c = t.div_ceil(CHUNK);
+
+        let conv_floats = 3 * conv_ch;
+        let (max_c, need_tmp) = if total_c <= max_c_moe && total_c <= single_max_c_ys {
+            (total_c, false)
+        } else {
+            let ys_rem = ys_floats.saturating_sub(state_floats + conv_floats);
+            let mc = max_c_moe.min(ys_rem / ys_floats_per_c);
+            if mc == 0 {
+                return Err(invalid(format!(
+                    "gdn_chunk: scratch too small (ys_floats={ys_floats}, moe_floats={moe_floats})"
+                )));
+            }
+            (mc, true)
+        };
+
+        let s_chk_bytes = n_v_heads as usize * max_c * hd * hd * 4;
+        let vu_bytes = n_v_heads as usize * max_c * CHUNK * hd * 4;
+        let g_bytes = n_v_heads as usize * max_c * CHUNK * 4;
+        let qk_bytes = n_k_heads as usize * max_c * CHUNK * hd * 4;
+
+        let q_buf = sc.moe_inter.slice(0, qk_bytes);
+        let k_buf = sc.moe_inter.slice(qk_bytes, qk_bytes);
+        let s_chk = sc.ys.slice(0, s_chk_bytes);
+        let w_buf = sc.ys.slice(s_chk_bytes, vu_bytes);
+        let u_buf = sc.ys.slice(s_chk_bytes + vu_bytes, vu_bytes);
+        let g_buf = sc.ys.slice(s_chk_bytes + 2 * vu_bytes, g_bytes);
+        let (ssm_tmp, conv_tmp) = if need_tmp {
+            let tail = (ys_floats - state_floats - conv_floats) * 4;
+            (
+                Some(sc.ys.slice(tail, state_floats * 4)),
+                Some(sc.ys.slice(tail + state_floats * 4, conv_floats * 4)),
+            )
+        } else {
+            (None, None)
+        };
+
+        let pso_prep = self.pso_threads("q4o_gdn_chunk_prep", 256)?;
+        let pso_scan = self.pso_threads("q4o_gdn_chunk_scan", 256)?;
+        let pso_norm = if replay { None } else { Some(self.pso_threads("q4o_gdn_chunk_norm_out", 256)?) };
+
+        let step_tok = max_c * CHUNK;
+        let n_slices = t.div_ceil(step_tok);
+        let mut cur_ssm = b.ssm_in;
+        let mut cur_conv = b.conv_in;
+        let mut nd = 0u32;
+
+        for si in 0..n_slices {
+            if si > 0 {
+                cmd.memory_barrier_buffers();
+            }
+            let t0 = si * step_tok;
+            let sub_n = (t - t0).min(step_tok);
+            let sub_c = sub_n.div_ceil(CHUNK) as u32;
+            let remaining = n_slices - si;
+            let (dst_ssm, dst_conv) = if remaining == 1 {
+                (b.ssm_out, b.conv_out)
+            } else if remaining % 2 == 0 {
+                (ssm_tmp.as_ref().unwrap(), conv_tmp.as_ref().unwrap())
+            } else {
+                (b.ssm_out, b.conv_out)
+            };
+
+            let p = Q4oGdnChunkParams {
+                n_tok: sub_n as u32,
+                n_chunks: sub_c,
+                qkvz_stride: qkvz_stride as u32,
+                ba_stride: (2 * n_v_heads) as u32,
+                out_stride: value_dim as u32,
+                n_k_heads,
+                n_v_heads,
+                tok_offset: t0 as u32,
+                eps,
+                scale: 1.0f32 / (hd as f32).sqrt(),
+                write_conv_out: 1,
+                _pad0: 0,
+            };
+
+            cmd.set_pipeline(&pso_prep);
+            cmd.set_view(0, b.qkvz);
+            cmd.set_view(1, b.ba);
+            cmd.set_view(2, b.conv_w);
+            cmd.set_view(3, b.dt_bias);
+            cmd.set_view(4, b.ssm_a);
+            cmd.set_view(5, cur_conv);
+            cmd.set_view(6, dst_conv);
+            cmd.set_view(7, &q_buf);
+            cmd.set_view(8, &k_buf);
+            cmd.set_view(9, &w_buf);
+            cmd.set_view(10, &u_buf);
+            cmd.set_view(11, &g_buf);
+            cmd.set_bytes(12, &p);
+            cmd.dispatch_threadgroups([sub_c, n_v_heads, 1], [256, 1, 1]);
+            cmd.memory_barrier_buffers();
+            nd += 1;
+
+            cmd.set_pipeline(&pso_scan);
+            cmd.set_view(0, cur_ssm);
+            cmd.set_view(1, dst_ssm);
+            cmd.set_view(2, &s_chk);
+            cmd.set_view(3, &k_buf);
+            cmd.set_view(4, &w_buf);
+            cmd.set_view(5, &u_buf);
+            cmd.set_view(6, &g_buf);
+            cmd.set_bytes(7, &p);
+            cmd.dispatch_threadgroups([n_v_heads, 1, 1], [256, 1, 1]);
+            nd += 1;
+
+            if let Some(ref pso_n) = pso_norm {
+                cmd.memory_barrier_buffers();
+                cmd.set_pipeline(pso_n);
+                cmd.set_view(0, b.qkvz);
+                cmd.set_view(1, b.ssm_norm);
+                cmd.set_view(2, &s_chk);
+                cmd.set_view(3, &q_buf);
+                cmd.set_view(4, &k_buf);
+                cmd.set_view(5, &u_buf);
+                cmd.set_view(6, &g_buf);
+                cmd.set_view(7, b.gdn_out);
+                cmd.set_bytes(8, &p);
+                cmd.dispatch_threadgroups([sub_c, n_v_heads, 1], [256, 1, 1]);
+                nd += 1;
+            }
+
+            cur_ssm = dst_ssm;
+            cur_conv = dst_conv;
+        }
+        Ok(nd)
+    }
+
     /// QSA prep for `n_tok` tokens at positions `start_pos..`: normed and roped q into `qsa_q`,
     /// f16 K/V appended, `k_raw` stored and `k_pool` written for every completed block.
     pub fn qsa_prep(
@@ -863,6 +1112,34 @@ impl Qwen4OpsKernels {
         start_pos: u32,
         n_tok: u32,
         has_indexer: bool,
+    ) -> Result<(), MetalError> {
+        self.qsa_prep_mode(cmd, b, shape, start_pos, n_tok, has_indexer, false)
+    }
+
+    /// K/V + indexer-only QSA prep: skips RMSNorm + RoPE + store of `qsa_q` (`kv_only = 1`),
+    /// dispatching `[shape.n_kv + has_indexer, n_tok, 1]` instead of `shape.n_heads + ...`.
+    /// Pair with `qsa_attn_fused(..., fuse_prep = true, ...)`.
+    pub fn qsa_prep_kv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        b: &QsaPrepBufs<'_>,
+        shape: &QsaShape,
+        start_pos: u32,
+        n_tok: u32,
+        has_indexer: bool,
+    ) -> Result<(), MetalError> {
+        self.qsa_prep_mode(cmd, b, shape, start_pos, n_tok, has_indexer, true)
+    }
+
+    fn qsa_prep_mode(
+        &self,
+        cmd: &CommandBatch<'_>,
+        b: &QsaPrepBufs<'_>,
+        shape: &QsaShape,
+        start_pos: u32,
+        n_tok: u32,
+        has_indexer: bool,
+        kv_only: bool,
     ) -> Result<(), MetalError> {
         if n_tok == 0 {
             return Ok(());
@@ -878,7 +1155,9 @@ impl Qwen4OpsKernels {
         let kv_bytes = (shape.n_kv * shape.cap * hd) as usize * 2;
         check_len("qsa_prep", "k_cache", b.k_cache, kv_bytes)?;
         check_len("qsa_prep", "v_cache", b.v_cache, kv_bytes)?;
-        check_len("qsa_prep", "qsa_q", b.qsa_q, (n_tok * shape.n_heads * hd) as usize * 4)?;
+        if !kv_only {
+            check_len("qsa_prep", "qsa_q", b.qsa_q, (n_tok * shape.n_heads * hd) as usize * 4)?;
+        }
         if has_indexer {
             check_len("qsa_prep", "k_raw", b.k_raw, shape.cap as usize * Q4O_IDX_HEAD_DIM * 4)?;
             check_len(
@@ -902,7 +1181,8 @@ impl Qwen4OpsKernels {
             has_indexer: has_indexer as u32,
             kpool: shape.kpool,
             eps: shape.eps,
-            _pad: [0; 3],
+            kv_only: kv_only as u32,
+            _pad: [0; 2],
         };
         let pso = self.pso("q4o_qsa_prep")?;
         cmd.set_pipeline(&pso);
@@ -920,7 +1200,11 @@ impl Qwen4OpsKernels {
         cmd.set_view(11, b.k_pool);
         cmd.set_view(12, b.qsa_q);
         cmd.set_bytes(13, &p);
-        let n_tg = shape.n_heads + shape.n_kv + has_indexer as u32;
+        let n_tg = if kv_only {
+            shape.n_kv + has_indexer as u32
+        } else {
+            shape.n_heads + shape.n_kv + has_indexer as u32
+        };
         cmd.dispatch_threadgroups([n_tg, n_tok, 1], [256, 1, 1]);
         Ok(())
     }
@@ -1013,6 +1297,115 @@ impl Qwen4OpsKernels {
         Ok(())
     }
 
+    /// QSA attention with optional folded Q RMSNorm/RoPE (`fuse_prep`) and/or last-TG split
+    /// merge (`fuse_merge`). Requires `self.attn_lpk`; falls back to `qsa_attn` when both flags
+    /// are false or `!self.attn_lpk`. Returns the number of dispatches encoded (`1` or `2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_attn_fused(
+        &self,
+        cmd: &CommandBatch<'_>,
+        b: &QsaAttnFusedBufs<'_>,
+        shape: &QsaShape,
+        start_pos: u32,
+        n_tok: u32,
+        use_sel: bool,
+        split_keys: u32,
+        sync_base: u32,
+        fuse_prep: bool,
+        fuse_merge: bool,
+    ) -> Result<u32, MetalError> {
+        if n_tok == 0 {
+            return Ok(0);
+        }
+        let max_splits = q4o_attn_max_splits(start_pos, n_tok, split_keys);
+        let do_merge = fuse_merge && max_splits > 1;
+        if !self.attn_lpk || (!fuse_prep && !do_merge) {
+            self.qsa_attn(cmd, &b.a, shape, start_pos, n_tok, use_sel, split_keys)?;
+            return Ok(if max_splits > 1 { 2 } else { 1 });
+        }
+        if split_keys == 0 || !split_keys.is_multiple_of(32) {
+            return Err(invalid(format!("qsa_attn_fused: split_keys={split_keys} must be a multiple of 32")));
+        }
+        if shape.n_heads / shape.n_kv != 8 {
+            return Err(invalid("qsa_attn_fused: kernel assumes 8 query heads per kv head".into()));
+        }
+        let hd = Q4O_QSA_HEAD_DIM as u32;
+        if max_splits > 1 {
+            check_len(
+                "qsa_attn_fused",
+                "part",
+                b.a.part,
+                q4o_attn_partial_floats(n_tok as usize, max_splits as usize, shape.n_heads as usize) * 4,
+            )?;
+        }
+        check_len("qsa_attn_fused", "attn_out", b.a.attn_out, (n_tok * shape.n_heads * hd) as usize * 4)?;
+        if use_sel {
+            check_len("qsa_attn_fused", "sel", b.a.sel, n_tok as usize * shape.sel_stride() * 4)?;
+        }
+        if do_merge {
+            check_len("qsa_attn_fused", "sync", b.sync, (sync_base + n_tok * shape.n_kv) as usize * 4)?;
+        }
+        for (what, v) in [("k_cache", b.a.k_cache), ("v_cache", b.a.v_cache)] {
+            check_align16("qsa_attn_fused", what, v)?;
+        }
+        if !fuse_prep {
+            check_align16("qsa_attn_fused", "qsa_q", b.a.qsa_q)?;
+        }
+        let a = Q4oAttnParams {
+            n_tok,
+            start_pos,
+            cap: shape.cap,
+            split_keys,
+            max_splits,
+            n_heads: shape.n_heads,
+            n_kv: shape.n_kv,
+            qg_stride: shape.n_heads * 2 * hd,
+            out_stride: shape.n_heads * hd,
+            use_sel: use_sel as u32,
+            sparse_min_len: shape.sparse_min_len(),
+            sel_stride: shape.sel_stride() as u32,
+            kpool: shape.kpool,
+            scale: 1.0f32 / (hd as f32).sqrt(),
+            only_sparse: 0,
+            _pad: 0,
+        };
+        let fp = Q4oAttnFusedParams { a, rope_half: shape.rope_half, eps: shape.eps, sync_base, _pad: 0 };
+        let fn_name = match (fuse_prep, do_merge) {
+            (false, true) => "q4o_qsa_attn_lpk_m",
+            (true, false) => "q4o_qsa_attn_lpk_p",
+            (true, true) => "q4o_qsa_attn_lpk_pm",
+            (false, false) => unreachable!(),
+        };
+        let pso = self.pso(fn_name)?;
+        cmd.set_pipeline(&pso);
+        cmd.set_view(0, b.a.qsa_q);
+        cmd.set_view(1, b.a.qsa_qg);
+        cmd.set_view(2, b.a.k_cache);
+        cmd.set_view(3, b.a.v_cache);
+        cmd.set_view(4, b.a.sel);
+        cmd.set_view(5, b.a.part);
+        cmd.set_view(6, b.a.attn_out);
+        cmd.set_bytes(7, &fp);
+        cmd.set_view(8, b.q_norm);
+        cmd.set_view(9, b.inv_freq);
+        cmd.set_view(10, b.sync);
+        cmd.dispatch_threadgroups([max_splits, shape.n_kv, n_tok], [256, 1, 1]);
+        if max_splits > 1 && !do_merge {
+            cmd.memory_barrier_buffers();
+            let pso = self.pso("q4o_qsa_attn_merge")?;
+            cmd.set_pipeline(&pso);
+            cmd.set_view(0, b.a.qsa_qg);
+            cmd.set_view(1, b.a.sel);
+            cmd.set_view(2, b.a.part);
+            cmd.set_view(3, b.a.attn_out);
+            cmd.set_bytes(4, &a);
+            cmd.dispatch_threadgroups([shape.n_heads, n_tok, 1], [256, 1, 1]);
+            Ok(2)
+        } else {
+            Ok(1)
+        }
+    }
+
     /// Causal prefill attention for `n_tok` query tokens at `start_pos..`. Dense tokens go through
     /// the tiled kernel (4 query tokens share each K/V row load); when `use_sel`, tokens with
     /// `L >= sparse_min_len` then run the per-token kernel over their selection in one split.
@@ -1062,15 +1455,27 @@ impl Qwen4OpsKernels {
         };
         let has_dense = !use_sel || start_pos + 1 < shape.sparse_min_len();
         if has_dense {
-            let pso = self.pso("q4o_qsa_attn_prefill")?;
-            cmd.set_pipeline(&pso);
-            cmd.set_view(0, b.qsa_q);
-            cmd.set_view(1, b.qsa_qg);
-            cmd.set_view(2, b.k_cache);
-            cmd.set_view(3, b.v_cache);
-            cmd.set_view(4, b.attn_out);
-            cmd.set_bytes(5, &p);
-            cmd.dispatch_threadgroups([n_tok.div_ceil(4), shape.n_kv, 1], [256, 1, 1]);
+            if self.attn_pf_mma {
+                let pso = self.pso_threads("q4o_qsa_attn_prefill_mma", 512)?;
+                cmd.set_pipeline(&pso);
+                cmd.set_view(0, b.qsa_q);
+                cmd.set_view(1, b.qsa_qg);
+                cmd.set_view(2, b.k_cache);
+                cmd.set_view(3, b.v_cache);
+                cmd.set_view(4, b.attn_out);
+                cmd.set_bytes(5, &p);
+                cmd.dispatch_threadgroups([n_tok.div_ceil(4), shape.n_kv, 1], [512, 1, 1]);
+            } else {
+                let pso = self.pso("q4o_qsa_attn_prefill")?;
+                cmd.set_pipeline(&pso);
+                cmd.set_view(0, b.qsa_q);
+                cmd.set_view(1, b.qsa_qg);
+                cmd.set_view(2, b.k_cache);
+                cmd.set_view(3, b.v_cache);
+                cmd.set_view(4, b.attn_out);
+                cmd.set_bytes(5, &p);
+                cmd.dispatch_threadgroups([n_tok.div_ceil(4), shape.n_kv, 1], [256, 1, 1]);
+            }
         }
         if any_sparse {
             p.only_sparse = 1;

@@ -1008,6 +1008,71 @@ fn gdn_matches_cpu_reference() {
 }
 
 #[test]
+fn gdn_chunk_matches_seq_and_cpu() {
+    let c = ctx();
+    let mut rng = Lcg::new(71);
+    let fx = GdnFixture::new(&c, &mut rng);
+    for &(t, cap_chunks, replay) in &[(64usize, 4usize, false), (65, 4, false), (128, 4, false), (256, 8, false), (512, 8, false), (130, 1, false), (128, 2, true)] {
+        let (qkvz, ba) = gdn_inputs(&mut rng, t);
+        let conv0 = rng.gauss(3 * CONV_CH, 1.0);
+        let ssm0 = rng.gauss(SSM_LEN, 0.05);
+
+        let (qb, bb) = (c.up(&qkvz), c.up(&ba));
+        let (ci, co) = (c.up(&conv0), c.zeros(3 * CONV_CH * 4));
+        let (si, so) = (c.up(&ssm0), c.zeros(SSM_LEN * 4));
+        let out_b = c.zeros(t * VDIM * 4);
+        // Allocate enough ys for cap_chunks + spare temp state if cap_chunks forces sub-slicing.
+        let ys_floats = cap_chunks * HV * (16384 + 2 * 64 * 128 + 64) + SSM_LEN + 3 * CONV_CH;
+        let moe_floats = cap_chunks * 2 * HK * 64 * 128;
+        let ys = c.zeros(ys_floats * 4);
+        let moe_inter = c.zeros(moe_floats * 4);
+        c.run(|cmd| {
+            c.ops.gdn_chunk(
+                cmd,
+                &GdnBufs {
+                    qkvz: &qb,
+                    ba: &bb,
+                    conv_w: &fx.wb[0],
+                    dt_bias: &fx.wb[1],
+                    ssm_a: &fx.wb[2],
+                    ssm_norm: &fx.wb[3],
+                    conv_in: &ci,
+                    conv_out: &co,
+                    ssm_in: &si,
+                    ssm_out: &so,
+                    gdn_out: &out_b,
+                },
+                &GdnChunkScratch { ys: &ys, moe_inter: &moe_inter },
+                t as u32,
+                HK as u32,
+                HV as u32,
+                EPS,
+                replay,
+            ).map(|_| ())
+        });
+        let out: Vec<f32> = read(&out_b, t * VDIM);
+        let conv: Vec<f32> = read(&co, 3 * CONV_CH);
+        let ssm: Vec<f32> = read(&so, SSM_LEN);
+
+        let (seq_out, seq_conv, seq_ssm) = fx.call(&c, &qkvz, &ba, &conv0, &ssm0, t, replay);
+        let (mut cc64, mut cs64) = (to64(&conv0), to64(&ssm0));
+        let mut cout64 = Vec::new();
+        for tt in 0..t {
+            let q = &qkvz[tt * QKVZ..(tt + 1) * QKVZ];
+            let b = &ba[tt * 64..(tt + 1) * 64];
+            cout64.extend(cpu_gdn_step64(q, b, &fx.w, &mut cc64, &mut cs64));
+        }
+        let cssm32: Vec<f32> = cs64.iter().map(|&v| v as f32).collect();
+        check_vs_f64(&format!("gdn_chunk ssm T={t} mc={cap_chunks} r={replay}"), &ssm, &seq_ssm, &cs64, 5e-5);
+        check_vs_f64(&format!("gdn_chunk seq_ssm ref T={t}"), &seq_ssm, &cssm32, &cs64, 5e-5);
+        bits_eq(&format!("gdn_chunk conv T={t} mc={cap_chunks} r={replay}"), &conv, &seq_conv);
+        if !replay {
+            check_vs_f64(&format!("gdn_chunk out T={t} mc={cap_chunks}"), &out, &seq_out, &cout64, 5e-5);
+        }
+    }
+}
+
+#[test]
 fn gdn_token_invariance_and_verify_replay() {
     let c = ctx();
     let mut rng = Lcg::new(8);
@@ -1258,6 +1323,71 @@ fn gate_of(qg: &[f32], t: usize) -> Vec<f32> {
         g.extend_from_slice(&qg[t * 8192 + h * 512 + 256..t * 8192 + h * 512 + 512]);
     }
     g
+}
+
+#[test]
+fn qsa_attn_prefill_mma_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg::new(141);
+    let cap = 2304usize;
+    let (st, kc, vc) = random_kv(&c, &mut rng, cap, cap);
+    let shape = qsa_shape(cap as u32);
+    let stride = shape.sel_stride();
+    let mut ops_scalar = Qwen4OpsKernels::new(c.ops.cache().clone());
+    ops_scalar.attn_pf_mma = false;
+    let mut ops_mma = Qwen4OpsKernels::new(c.ops.cache().clone());
+    ops_mma.attn_pf_mma = true;
+
+    for &(start, t, use_sel) in &[(0usize, 4usize, false), (37, 13, false), (0, 40, false), (64, 128, false), (128, 512, false), (2040, 23, true)] {
+        let q = rng.gauss(t * 4096, 0.6);
+        let qg = rng.gauss(t * 8192, 2.0);
+        let mut sel = vec![0u32; t * stride];
+        let mut key_sets = Vec::new();
+        for tt in 0..t {
+            let l = start + tt + 1;
+            if !use_sel || l < shape.sparse_min_len() as usize {
+                key_sets.push((0..l).collect::<Vec<usize>>());
+                continue;
+            }
+            let nb = l / 4;
+            let mut blocks: Vec<u32> = (0..nb as u32).collect();
+            for i in (1..blocks.len()).rev() {
+                let j = rng.next_u32() as usize % (i + 1);
+                blocks.swap(i, j);
+            }
+            blocks.truncate(512);
+            blocks.sort_unstable();
+            let row = &mut sel[tt * stride..(tt + 1) * stride];
+            row[0] = 512;
+            row[1] = (nb * 4) as u32;
+            row[2] = (l - nb * 4) as u32;
+            row[4..4 + 512].copy_from_slice(&blocks);
+            let mut keys: Vec<usize> = blocks.iter().flat_map(|&b| (0..4).map(move |m| b as usize * 4 + m)).collect();
+            keys.extend(nb * 4..l);
+            key_sets.push(keys);
+        }
+        let (qb, qgb, sb) = (c.up(&q), c.up(&qg), c.up(&sel));
+        let part = c.zeros(16);
+        let out_m = c.zeros(t * 4096 * 4);
+        let out_s = c.zeros(t * 4096 * 4);
+        c.run(|cmd| {
+            ops_mma.qsa_attn_prefill(cmd, &QsaAttnBufs {
+                qsa_q: &qb, qsa_qg: &qgb, k_cache: &st.kc, v_cache: &st.vc, sel: &sb, part: &part, attn_out: &out_m,
+            }, &shape, start as u32, t as u32, use_sel)
+        });
+        c.run(|cmd| {
+            ops_scalar.qsa_attn_prefill(cmd, &QsaAttnBufs {
+                qsa_q: &qb, qsa_qg: &qgb, k_cache: &st.kc, v_cache: &st.vc, sel: &sb, part: &part, attn_out: &out_s,
+            }, &shape, start as u32, t as u32, use_sel)
+        });
+        let gm: Vec<f32> = read(&out_m, t * 4096);
+        let gs: Vec<f32> = read(&out_s, t * 4096);
+        for tt in [0usize, t / 2, t - 1] {
+            let (cpu, c64) = cpu_attn(&q[tt * 4096..(tt + 1) * 4096], &gate_of(&qg, tt), &kc, &vc, cap, &key_sets[tt]);
+            check_vs_f64(&format!("prefill_mma T={t} L={}", start + tt + 1), &gm[tt * 4096..(tt + 1) * 4096], &cpu, &c64, 2e-6);
+            check_vs_f64(&format!("prefill_scalar T={t} L={}", start + tt + 1), &gs[tt * 4096..(tt + 1) * 4096], &cpu, &c64, 2e-6);
+        }
+    }
 }
 
 #[test]
@@ -1588,6 +1718,113 @@ fn qsa_prep_attn_against_cpu_cache_semantics() {
             assert!(eg < 1e-3, "prep+attn pos {p}: {eg:e}");
         }
         start += t;
+    }
+}
+
+/// Fused QSA decode (`qsa_prep_kv` + `qsa_attn_fused` with `fuse_prep` / `fuse_merge`) must match
+/// unfused `qsa_prep` + `qsa_attn` + `merge` bit for bit across single-split, split-boundary, and
+/// multi-split positions, `n_tok = 1, 2`, with and without indexer K.
+#[test]
+fn qsa_fused_matches_unfused_bits() {
+    let mut c = ctx();
+    c.ops.attn_lpk = true;
+    let mut rng = Lcg::new(29);
+    let cap = 512usize;
+    let shape = qsa_shape(cap as u32);
+    let nw = qsa_norms(&mut rng);
+    let nb = [c.up(&nw.q), c.up(&nw.k), c.up(&nw.idx_k), c.up(&nw.idx_q)];
+    let invf = c.up(&inv_freq());
+    let (init_st, _kc_init, _vc_init) = random_kv(&c, &mut rng, cap, cap);
+    let k_raw_init = rng.gauss(cap * 128, 1.0);
+    let k_pool_init = rng.gauss((cap / 4) * 128, 1.0);
+    let sel_buf = c.zeros(16 * shape.sel_stride() * 4);
+    let qg_all = rng.gauss(2 * 8192, 1.5);
+    let k_all = rng.gauss(2 * 512, 1.5);
+    let v_all = rng.gauss(2 * 512, 1.5);
+    let ik_all = rng.gauss(2 * 128, 1.0);
+    let kc_init_read = read::<u16>(&init_st.kc, 2 * cap * 256);
+    let vc_init_read = read::<u16>(&init_st.vc, 2 * cap * 256);
+
+    for &has_indexer in &[false, true] {
+        for &(start_pos, n_tok) in &[(0usize, 1usize), (0, 2), (126, 2), (127, 1), (127, 2), (128, 1), (128, 2), (300, 1), (300, 2)] {
+            let qgb = c.up(&qg_all[..n_tok * 8192]);
+            let kb = c.up(&k_all[..n_tok * 512]);
+            let vb = c.up(&v_all[..n_tok * 512]);
+            let ikb = c.up(&ik_all[..n_tok * 128]);
+            let max_splits = q4o_attn_max_splits(start_pos as u32, n_tok as u32, Q4O_ATTN_SPLIT_KEYS) as usize;
+            let part = c.zeros(q4o_attn_partial_floats(n_tok, max_splits, 16) * 4);
+
+            let run_mode = |fuse_prep: bool, fuse_merge: bool| -> (Vec<f32>, Vec<u16>, Vec<u16>, Vec<f32>, Vec<f32>, Vec<u32>) {
+                let kc = c.up(&kc_init_read);
+                let vc = c.up(&vc_init_read);
+                let k_raw = c.up(&k_raw_init);
+                let k_pool = c.up(&k_pool_init);
+                let qsa_q = c.zeros(n_tok * 4096 * 4);
+                let out = c.zeros(n_tok * 4096 * 4);
+                let sync = c.zeros(256 * 4);
+                c.run(|cmd| {
+                    let pb = QsaPrepBufs {
+                        qsa_qg: &qgb,
+                        qsa_k: &kb,
+                        qsa_v: &vb,
+                        idx_k: &ikb,
+                        q_norm: &nb[0],
+                        k_norm: &nb[1],
+                        idx_k_norm: &nb[2],
+                        inv_freq: &invf,
+                        k_cache: &kc,
+                        v_cache: &vc,
+                        k_raw: &k_raw,
+                        k_pool: &k_pool,
+                        qsa_q: &qsa_q,
+                    };
+                    if fuse_prep {
+                        c.ops.qsa_prep_kv(cmd, &pb, &shape, start_pos as u32, n_tok as u32, has_indexer)?;
+                    } else {
+                        c.ops.qsa_prep(cmd, &pb, &shape, start_pos as u32, n_tok as u32, has_indexer)?;
+                    }
+                    cmd.memory_barrier_buffers();
+                    let ab = QsaAttnFusedBufs {
+                        a: QsaAttnBufs {
+                            qsa_q: &qsa_q,
+                            qsa_qg: &qgb,
+                            k_cache: &kc,
+                            v_cache: &vc,
+                            sel: &sel_buf,
+                            part: &part,
+                            attn_out: &out,
+                        },
+                        q_norm: &nb[0],
+                        inv_freq: &invf,
+                        sync: &sync,
+                    };
+                    c.ops.qsa_attn_fused(cmd, &ab, &shape, start_pos as u32, n_tok as u32, false, Q4O_ATTN_SPLIT_KEYS, 16, fuse_prep, fuse_merge)?;
+                    Ok(())
+                });
+                (
+                    read::<f32>(&out, n_tok * 4096),
+                    read::<u16>(&kc, 2 * cap * 256),
+                    read::<u16>(&vc, 2 * cap * 256),
+                    read::<f32>(&k_raw, cap * 128),
+                    read::<f32>(&k_pool, (cap / 4) * 128),
+                    read::<u32>(&sync, 256),
+                )
+            };
+
+            let (out0, kc0, vc0, kr0, kp0, _) = run_mode(false, false);
+            for &(fp, fm) in &[(false, true), (true, false), (true, true)] {
+                let (out1, kc1, vc1, kr1, kp1, sync1) = run_mode(fp, fm);
+                let tag = format!("qsa_fused(fp={fp},fm={fm},idx={has_indexer},pos={start_pos},t={n_tok})");
+                bits_eq(&format!("{tag} out"), &out1, &out0);
+                assert_eq!(kc1, kc0, "{tag} k_cache");
+                assert_eq!(vc1, vc0, "{tag} v_cache");
+                if has_indexer {
+                    bits_eq(&format!("{tag} k_raw"), &kr1, &kr0);
+                    bits_eq(&format!("{tag} k_pool"), &kp1, &kp0);
+                }
+                assert!(sync1.iter().all(|&z| z == 0), "{tag} sync must reset to 0");
+            }
+        }
     }
 }
 

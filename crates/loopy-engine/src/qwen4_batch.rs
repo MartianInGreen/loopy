@@ -5,8 +5,8 @@
 //! projections, HC, router, MoE and the LM head run once over all rows with the same `T = n`
 //! kernels as verify windows (bitwise equal per row), while GDN, PLE fusion and attention run
 //! per slot on that slot's state. Prefill runs per slot through the single-stream prefill path
-//! with 1024-token chunks (`LOOPY_QWEN4_BATCH_PREFILL_CHUNK`; the single-stream default is 2048,
-//! whose scratch does not fit next to 16 slots). On the bench prompts every slot emits the tokens
+//! with 2048-token chunks (`LOOPY_QWEN4_BATCH_PREFILL_CHUNK`, matching the single-stream default)
+//! thanks to shared sublayer scratch aliasing. On the bench prompts every slot emits the tokens
 //! a single-stream run of its prompt emits (`bench/mac/jobs/qwen4_batch_parity.sh`).
 //!
 //! Slots update their SSM states in place (no rollback is needed without speculation), which
@@ -164,6 +164,7 @@ impl BatchQwen4Engine {
         // slot gets an exact copy of the first slot's state (LOOPY_QWEN4_BATCH_SHARE=0 prefills
         // every slot). A donor is only valid until the batch steps, which advances its state.
         let share = std::env::var("LOOPY_QWEN4_BATCH_SHARE").map_or(true, |v| v.trim() != "0");
+        let pack_pf = std::env::var("LOOPY_QWEN4_BATCH_PACK_PF").is_ok_and(|v| v.trim() == "1");
         let mut donors: Vec<(usize, usize, u32)> = Vec::new(); // (request, slot, first token)
         let mut next_req = 0usize;
         let mut active: Vec<(usize, usize, u32)> = Vec::with_capacity(self.max_batch);
@@ -172,42 +173,163 @@ impl BatchQwen4Engine {
         let mut decode_tokens = 0usize;
         let run_start = Instant::now();
         loop {
+            let mut wave: Vec<(usize, usize)> = Vec::new();
             while next_req < n_req && !free_slots.is_empty() {
                 let slot = free_slots.pop().unwrap();
                 let req = admit[next_req];
                 next_req += 1;
-                let t_pf = Instant::now();
-                let donor = donors.iter().find(|&&(r, _, _)| prompts[r] == prompts[req]).copied();
-                let first = if let Some((_, dslot, tok)) = donor {
-                    self.eng.copy_seq(dslot, slot)?;
-                    self.shared_prefills += 1;
-                    tok
-                } else {
-                    self.ensure_slot_capacity(slot, prompts[req].len() + max_tokens + SLOT_KV_SLACK)?;
-                    let pf = self.prefill_slot(slot, prompts[req], chunk_size, SamplingMode::Greedy)?;
-                    if share {
-                        donors.push((req, slot, pf.next_token_id));
+                wave.push((slot, req));
+            }
+            if !wave.is_empty() {
+                let mut unique: Vec<(usize, usize, &[u32])> = Vec::new();
+                let mut copied: Vec<(usize, usize, usize)> = Vec::new(); // (slot, req, dslot_or_donor_req_slot)
+                for &(slot, req) in &wave {
+                    if let Some(&(_, dslot, tok)) = donors.iter().find(|&&(r, _, _)| prompts[r] == prompts[req]) {
+                        let t_pf = Instant::now();
+                        self.eng.copy_seq(dslot, slot)?;
+                        prefill_wall_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                        self.shared_prefills += 1;
+                        let st = &mut streams[req];
+                        st.slot = slot;
+                        st.ttft_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(r) = is_stop(tok) {
+                            st.finished = true;
+                            st.stop_reason = r;
+                            free_slots.push(slot);
+                            donors.retain(|d| d.1 != slot);
+                        } else {
+                            st.generated.push(tok);
+                            if st.generated.len() >= max_tokens {
+                                st.finished = true;
+                                free_slots.push(slot);
+                                donors.retain(|d| d.1 != slot);
+                            } else {
+                                active.push((slot, req, tok));
+                            }
+                        }
+                    } else if share {
+                        if let Some(&(dslot, _, _)) = unique.iter().find(|&&(_, dr, _)| prompts[dr] == prompts[req]) {
+                            copied.push((slot, req, dslot));
+                        } else {
+                            unique.push((slot, req, prompts[req]));
+                        }
+                    } else {
+                        unique.push((slot, req, prompts[req]));
                     }
-                    pf.next_token_id
-                };
-                prefill_wall_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
-                let st = &mut streams[req];
-                st.slot = slot;
-                st.ttft_ms = run_start.elapsed().as_secs_f64() * 1000.0;
-                if let Some(r) = is_stop(first) {
-                    st.finished = true;
-                    st.stop_reason = r;
-                    free_slots.push(slot);
-                    // The next request may reuse the slot, so it can no longer be a donor.
-                    donors.retain(|d| d.1 != slot);
-                } else {
-                    st.generated.push(first);
-                    if st.generated.len() >= max_tokens {
+                }
+                if !unique.is_empty() {
+                    let t_pf = Instant::now();
+                    if pack_pf && unique.len() >= 2 {
+                        self.eng.warmup()?;
+                        for &(slot, req, _) in &unique {
+                            let need = prompts[req].len() + max_tokens + SLOT_KV_SLACK;
+                            if self.eng.kv_cap_of(slot) < prompts[req].len() + 1 {
+                                self.eng.ensure_seq_capacity(slot, need)?;
+                            }
+                            self.eng.reset_seq(slot)?;
+                        }
+                        let cap = self.eng.prefill_cap();
+                        let mut first_toks = vec![0u32; unique.len()];
+                        let mut i = 0usize;
+                        while i < unique.len() {
+                            if unique[i].2.len() >= cap {
+                                let (slot, _, toks) = unique[i];
+                                first_toks[i] = self.eng.prefill_seq(slot, toks, SamplingMode::Greedy, false)?.next_token_id;
+                                i += 1;
+                            } else {
+                                let mut sum = 0usize;
+                                let start_i = i;
+                                while i < unique.len() && (sum == 0 || sum + unique[i].2.len() <= cap) {
+                                    sum += unique[i].2.len();
+                                    i += 1;
+                                }
+                                let batch: Vec<(usize, &[u32])> = unique[start_i..i].iter().map(|&(s, _, p)| (s, p)).collect();
+                                let toks = self.eng.prefill_seqs(&batch)?;
+                                for (k, tok) in toks.into_iter().enumerate() {
+                                    first_toks[start_i + k] = tok;
+                                }
+                            }
+                        }
+                        prefill_wall_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                        let ttft = run_start.elapsed().as_secs_f64() * 1000.0;
+                        for (idx, &(slot, req, _)) in unique.iter().enumerate() {
+                            let first = first_toks[idx];
+                            if share {
+                                donors.push((req, slot, first));
+                            }
+                            let st = &mut streams[req];
+                            st.slot = slot;
+                            st.ttft_ms = ttft;
+                            if let Some(r) = is_stop(first) {
+                                st.finished = true;
+                                st.stop_reason = r;
+                                free_slots.push(slot);
+                                donors.retain(|d| d.1 != slot);
+                            } else {
+                                st.generated.push(first);
+                                if st.generated.len() >= max_tokens {
+                                    st.finished = true;
+                                    free_slots.push(slot);
+                                    donors.retain(|d| d.1 != slot);
+                                } else {
+                                    active.push((slot, req, first));
+                                }
+                            }
+                        }
+                    } else {
+                        for &(slot, req, _) in &unique {
+                            let tp = Instant::now();
+                            self.ensure_slot_capacity(slot, prompts[req].len() + max_tokens + SLOT_KV_SLACK)?;
+                            let pf = self.prefill_slot(slot, prompts[req], chunk_size, SamplingMode::Greedy)?;
+                            let first = pf.next_token_id;
+                            if share {
+                                donors.push((req, slot, first));
+                            }
+                            prefill_wall_ms += tp.elapsed().as_secs_f64() * 1000.0;
+                            let st = &mut streams[req];
+                            st.slot = slot;
+                            st.ttft_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+                            if let Some(r) = is_stop(first) {
+                                st.finished = true;
+                                st.stop_reason = r;
+                                free_slots.push(slot);
+                                donors.retain(|d| d.1 != slot);
+                            } else {
+                                st.generated.push(first);
+                                if st.generated.len() >= max_tokens {
+                                    st.finished = true;
+                                    free_slots.push(slot);
+                                    donors.retain(|d| d.1 != slot);
+                                } else {
+                                    active.push((slot, req, first));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (slot, req, dslot) in copied {
+                    let t_pf = Instant::now();
+                    let first = donors.iter().find(|&&(_, ds, _)| ds == dslot).map(|d| d.2).unwrap();
+                    self.eng.copy_seq(dslot, slot)?;
+                    prefill_wall_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                    self.shared_prefills += 1;
+                    let st = &mut streams[req];
+                    st.slot = slot;
+                    st.ttft_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(r) = is_stop(first) {
                         st.finished = true;
+                        st.stop_reason = r;
                         free_slots.push(slot);
                         donors.retain(|d| d.1 != slot);
                     } else {
-                        active.push((slot, req, first));
+                        st.generated.push(first);
+                        if st.generated.len() >= max_tokens {
+                            st.finished = true;
+                            free_slots.push(slot);
+                            donors.retain(|d| d.1 != slot);
+                        } else {
+                            active.push((slot, req, first));
+                        }
                     }
                 }
             }

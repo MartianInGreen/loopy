@@ -817,3 +817,164 @@ fn test_synthetic_mini_qwen4_gguf_roundtrip() {
         GgmlType::Q5_0
     );
 }
+
+#[test]
+fn test_qwen4_pack_layouts_roundtrip_bit_exact() {
+    fn deterministic_blocks(ty: GgmlType, total_elems: usize, mut seed: u64) -> Vec<u8> {
+        let be = ty.block_size();
+        let bb = ty.type_size();
+        let nb = total_elems / be;
+        let mut out = vec![0u8; nb * bb];
+        let d_bits = f16::from_f32(0.0625).to_le_bytes();
+        let dmin_bits = f16::from_f32(0.03125).to_le_bytes();
+        for b in 0..nb {
+            let blk = &mut out[b * bb..(b + 1) * bb];
+            for byte in blk.iter_mut() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *byte = (seed >> 32) as u8;
+            }
+            match ty {
+                GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS | GgmlType::Q4_0 => {
+                    blk[0..2].copy_from_slice(&d_bits);
+                }
+                GgmlType::Q4_K | GgmlType::Q5_K => {
+                    blk[0..2].copy_from_slice(&d_bits);
+                    blk[2..4].copy_from_slice(&dmin_bits);
+                }
+                GgmlType::Q6_K => {
+                    blk[208..210].copy_from_slice(&d_bits);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "qwen4exp")
+        .kv_u32("qwen4exp.embedding_length", 256);
+
+    // CPU-only PLE must be excluded from Qwen4 packs.
+    let ple_bytes = deterministic_blocks(GgmlType::Q4_0, 32 * 4, 1);
+    b.add_raw_tensor("per_layer_token_embd.weight", &[32, 4], GgmlType::Q4_0, ple_bytes);
+
+    // HC down stream-major (Q5_K & Q6_K)
+    let hc_dn_q5k = deterministic_blocks(GgmlType::Q5_K, 1024 * 8, 2);
+    let hc_dn_q6k = deterministic_blocks(GgmlType::Q6_K, 1024 * 4, 3);
+    let hc_dn_q4k = deterministic_blocks(GgmlType::Q4_K, 1024 * 4, 4);
+    b.add_raw_tensor("blk.0.hc_attn_down_inject.weight", &[1024, 8], GgmlType::Q5_K, hc_dn_q5k);
+    b.add_raw_tensor("output_hc_down.weight", &[1024, 4], GgmlType::Q6_K, hc_dn_q6k);
+    b.add_raw_tensor("blk.1.nextn.hc_head_down.weight", &[1024, 4], GgmlType::Q4_K, hc_dn_q4k);
+
+    // HC up column-major (Q5_K & Q6_K)
+    let hc_up_q5k = deterministic_blocks(GgmlType::Q5_K, 256 * 16, 5);
+    let hc_up_q6k = deterministic_blocks(GgmlType::Q6_K, 256 * 16, 6);
+    b.add_raw_tensor("blk.0.hc_attn_up.weight", &[256, 16], GgmlType::Q5_K, hc_up_q5k);
+    b.add_raw_tensor("output_hc_up.weight", &[256, 16], GgmlType::Q6_K, hc_up_q6k);
+
+    // MoE layer 0: IQ2_S gate+up, IQ3_XXS down, F32 router (must stay F32 Raw), Q6_K shared expert
+    let n_exp = 3usize;
+    let d = 256usize;
+    let ff = 4usize;
+    let g0 = deterministic_blocks(GgmlType::IQ2_S, d * ff * n_exp, 7);
+    let u0 = deterministic_blocks(GgmlType::IQ2_S, d * ff * n_exp, 8);
+    let dn0 = deterministic_blocks(GgmlType::IQ3_XXS, d * ff * n_exp, 9);
+    let router0: Vec<u8> = (0..(d * n_exp))
+        .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
+        .collect();
+    let sh0 = deterministic_blocks(GgmlType::Q6_K, d * ff, 10);
+    b.add_raw_tensor(
+        "blk.0.ffn_gate_exps.weight",
+        &[d as u64, ff as u64, n_exp as u64],
+        GgmlType::IQ2_S,
+        g0,
+    );
+    b.add_raw_tensor(
+        "blk.0.ffn_up_exps.weight",
+        &[d as u64, ff as u64, n_exp as u64],
+        GgmlType::IQ2_S,
+        u0,
+    );
+    b.add_raw_tensor(
+        "blk.0.ffn_down_exps.weight",
+        &[d as u64, ff as u64, n_exp as u64],
+        GgmlType::IQ3_XXS,
+        dn0,
+    );
+    b.add_raw_tensor("blk.0.ffn_gate_inp.weight", &[d as u64, n_exp as u64], GgmlType::F32, router0);
+    b.add_raw_tensor("blk.0.ffn_gate_shexp.weight", &[d as u64, ff as u64], GgmlType::Q6_K, sh0);
+
+    // MoE layer 1: IQ2_XS gate+up and down
+    let g1 = deterministic_blocks(GgmlType::IQ2_XS, d * ff * 2, 11);
+    let u1 = deterministic_blocks(GgmlType::IQ2_XS, d * ff * 2, 12);
+    let dn1 = deterministic_blocks(GgmlType::IQ2_XS, d * ff * 2, 13);
+    b.add_raw_tensor(
+        "blk.1.ffn_gate_exps.weight",
+        &[d as u64, ff as u64, 2],
+        GgmlType::IQ2_XS,
+        g1,
+    );
+    b.add_raw_tensor(
+        "blk.1.ffn_up_exps.weight",
+        &[d as u64, ff as u64, 2],
+        GgmlType::IQ2_XS,
+        u1,
+    );
+    b.add_raw_tensor(
+        "blk.1.ffn_down_exps.weight",
+        &[d as u64, ff as u64, 2],
+        GgmlType::IQ2_XS,
+        dn1,
+    );
+
+    let gguf = GgufFile::from_bytes(b.build()).unwrap();
+    let packed_bytes = LoopyPack::build_to_bytes(&gguf).unwrap();
+    let pack = LoopyPack::from_bytes(packed_bytes).unwrap();
+
+    assert!(pack.entry("per_layer_token_embd.weight").is_none());
+    assert!(matches!(
+        pack.entry("blk.0.ffn_gate_inp.weight").unwrap().layout,
+        PackedLayout::Raw { ggml_type: GgmlType::F32, .. }
+    ));
+
+    for name in [
+        "blk.0.hc_attn_down_inject.weight",
+        "output_hc_down.weight",
+        "blk.1.nextn.hc_head_down.weight",
+    ] {
+        assert!(matches!(pack.entry(name).unwrap().layout, PackedLayout::Qwen4HcDownStream { .. }));
+        assert_eq!(gguf.dequantize_tensor(name).unwrap(), pack.dequantize_entry_to_f32(name).unwrap());
+    }
+    for name in ["blk.0.hc_attn_up.weight", "output_hc_up.weight"] {
+        assert!(matches!(pack.entry(name).unwrap().layout, PackedLayout::Qwen4HcUpColMajor { .. }));
+        assert_eq!(gguf.dequantize_tensor(name).unwrap(), pack.dequantize_entry_to_f32(name).unwrap());
+    }
+    assert_eq!(
+        gguf.dequantize_tensor("blk.0.ffn_gate_inp.weight").unwrap(),
+        pack.dequantize_entry_to_f32("blk.0.ffn_gate_inp.weight").unwrap()
+    );
+    assert_eq!(
+        gguf.dequantize_tensor("blk.0.ffn_gate_shexp.weight").unwrap(),
+        pack.dequantize_entry_to_f32("blk.0.ffn_gate_shexp.weight").unwrap()
+    );
+
+    for (layer, ne) in [(0usize, 3usize), (1usize, 2usize)] {
+        let raw_g = gguf.dequantize_tensor(&format!("blk.{layer}.ffn_gate_exps.weight")).unwrap();
+        let raw_u = gguf.dequantize_tensor(&format!("blk.{layer}.ffn_up_exps.weight")).unwrap();
+        let raw_dn = gguf.dequantize_tensor(&format!("blk.{layer}.ffn_down_exps.weight")).unwrap();
+        let mat_elems = d * ff;
+        for e in 0..ne {
+            let (pg, pu) = pack.dequantize_qwen4_moe_gate_up(layer, e).unwrap();
+            let pdn = pack.dequantize_qwen4_moe_down(layer, e).unwrap();
+            assert_eq!(pg.as_slice(), &raw_g[e * mat_elems..(e + 1) * mat_elems]);
+            assert_eq!(pu.as_slice(), &raw_u[e * mat_elems..(e + 1) * mat_elems]);
+            assert_eq!(pdn.as_slice(), &raw_dn[e * mat_elems..(e + 1) * mat_elems]);
+        }
+    }
+
+    // Packing MiniQwen4Spec also excludes PLE and preserves every GPU tensor.
+    let mini_gguf = GgufFile::from_bytes(build_mini_qwen4_gguf(&MiniQwen4Spec::default())).unwrap();
+    let mini_pack = LoopyPack::from_bytes(LoopyPack::build_to_bytes(&mini_gguf).unwrap()).unwrap();
+    assert!(mini_pack.entry("per_layer_token_embd.weight").is_none());
+    assert!(mini_pack.entry("token_embd.weight").is_some());
+}

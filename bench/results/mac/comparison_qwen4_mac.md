@@ -1,6 +1,6 @@
 # loopy vs llama.cpp Benchmark Comparison
 
-- Timestamp (UTC): `2026-12-08T03:48:37.765734+00:00`
+- Timestamp (UTC): `2026-12-08T12:49:10.871633+00:00`
 - Model: `/Users/admin/.cache/loopy/models/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf`
 - Assistant MTP model: `built-in (nextn_predict_layers)`
 - Greedy parity reference: `bench/results/mac/llama_qwen4_mac_baseline.json`
@@ -13,11 +13,11 @@
 
 | Case | llama.cpp tok/s | loopy tok/s | Speedup | llama.cpp ms | loopy ms | loopy GB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp128` | 268.84 | 486.66 | 1.81x | 476.12 | 263.02 | 48.6 |
-| `pp512` | 314.97 | 558.06 | 1.77x | 1625.57 | 917.46 | 13.9 |
-| `pp2048` | 474.34 | 547.45 | 1.15x | 4317.55 | 3740.99 | 3.4 |
-| `tg128` | 43.56 | 57.25 | 1.31x | 2938.62 | 2235.94 | 129.1 |
-| `tg256` | 43.54 | 57.11 | 1.31x | 5879.19 | 4482.90 | 128.8 |
+| `pp128` | 268.84 | 502.22 | 1.87x | 476.12 | 254.87 | 50.2 |
+| `pp512` | 314.97 | 566.62 | 1.80x | 1625.57 | 903.60 | 14.1 |
+| `pp2048` | 474.34 | 554.90 | 1.17x | 4317.55 | 3690.73 | 3.4 |
+| `tg128` | 43.56 | 59.39 | 1.36x | 2938.62 | 2155.34 | 133.9 |
+| `tg256` | 43.54 | 59.18 | 1.36x | 5879.19 | 4325.95 | 133.5 |
 
 ## End-to-End Prompt Suite (Median Across Interleaved Rounds)
 
@@ -26,27 +26,27 @@
 | `short_qa` | `llama:none` | 36 | 528.0 | 69.4 | 43.63 | 1.00 | 0.0% | 12.55 | PASS 128/128 | DIFF @92 (m 0.10, gap 0.10) near-tie |
 | `short_qa` | `llama:ngram-simple` | 36 | 447.9 | 81.4 | 46.25 | 1.00 | 0.0% | 12.90 | PASS 128/128 | DIFF @92 (m 0.10, gap 0.10) near-tie |
 | `short_qa` | `llama:draft-mtp` | 36 | 548.4 | 66.3 | 46.51 | 2.29 | 43.9% | 13.60 | PASS 128/128 | DIFF @92 (m 0.10, gap 0.10) near-tie |
-| `short_qa` | `loopy:off` | 36 | 170.5 | 211.1 | 57.08 | 1.00 | 0.0% | 1.46 | FAIL 127/128 @117 (303!=383) | DIFF @92 (m 0.10, gap 0.10) near-tie |
-| `short_qa` | `loopy:mtp` | 36 | 175.4 | 205.3 | 78.31 | 1.91 | 90.9% | 1.46 | FAIL 127/128 @117 (303!=383) | DIFF @92 (m 0.10, gap 0.10) near-tie |
-| `short_qa` | `loopy:auto` | 36 | 190.1 | 189.3 | 78.28 | 1.91 | 90.9% | 1.48 | FAIL 127/128 @117 (303!=383) | DIFF @92 (m 0.10, gap 0.10) near-tie |
+| `short_qa` | `loopy:off` | 36 | 132.9 | 270.9 | 59.34 | 1.00 | 0.0% | 1.06 | FAIL 92/128 @92 (28495!=41776) | MATCH 128/128 |
+| `short_qa` | `loopy:mtp` | 36 | 137.7 | 261.5 | 79.92 | 1.90 | 89.6% | 1.01 | FAIL 92/128 @92 (28495!=41776) | MATCH 128/128 |
+| `short_qa` | `loopy:auto` | 36 | 151.0 | 238.3 | 79.92 | 1.90 | 89.6% | 1.07 | FAIL 92/128 @92 (28495!=41776) | MATCH 128/128 |
 | `code_refactor` | `llama:none` | 571 | 1775.3 | 323.0 | 44.32 | 1.00 | 0.0% | 12.55 | PASS 128/128 | DIFF @103 (m 0.38, gap 0.38) |
 | `code_refactor` | `llama:ngram-simple` | 571 | 1330.0 | 432.4 | 36.94 | 1.06 | 7.3% | 12.90 | PASS 128/128 | DIFF @103 (m 0.38, gap 0.38) |
 | `code_refactor` | `llama:draft-mtp` | 571 | 1372.7 | 416.3 | 51.32 | 2.51 | 52.4% | 13.71 | PASS 128/128 | DIFF @103 (m 0.38, gap 0.38) |
-| `code_refactor` | `loopy:off` | 571 | 1125.8 | 507.2 | 56.62 | 1.00 | 0.0% | 1.46 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
-| `code_refactor` | `loopy:mtp` | 571 | 1161.5 | 491.6 | 70.23 | 1.74 | 73.6% | 1.46 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
-| `code_refactor` | `loopy:auto` | 571 | 1161.3 | 491.7 | 70.24 | 1.74 | 73.6% | 1.60 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
+| `code_refactor` | `loopy:off` | 571 | 1081.1 | 528.2 | 58.80 | 1.00 | 0.0% | 1.15 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
+| `code_refactor` | `loopy:mtp` | 571 | 1116.7 | 511.3 | 73.28 | 1.77 | 77.1% | 1.09 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
+| `code_refactor` | `loopy:auto` | 571 | 1117.0 | 511.2 | 73.16 | 1.77 | 77.1% | 1.19 | FAIL 103/128 @103 (2490!=12966) | MATCH 128/128 |
 | `long_context` | `llama:none` | 3029 | 6860.9 | 442.5 | 43.35 | 1.00 | 0.0% | 12.94 | PASS 128/128 | DIFF @113 (m 0.95, gap 1.71) |
 | `long_context` | `llama:ngram-simple` | 3029 | 5867.9 | 517.4 | 45.25 | 1.00 | 0.0% | 13.46 | PASS 128/128 | DIFF @113 (m 0.95, gap 1.71) |
 | `long_context` | `llama:draft-mtp` | 3029 | 6375.6 | 475.9 | 48.05 | 2.42 | 49.0% | 14.06 | PASS 128/128 | DIFF @113 (m 0.95, gap 1.71) |
-| `long_context` | `loopy:off` | 3029 | 6298.2 | 480.9 | 54.08 | 1.00 | 0.0% | 1.74 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
-| `long_context` | `loopy:mtp` | 3029 | 6546.7 | 462.7 | 72.47 | 1.92 | 92.1% | 1.95 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
-| `long_context` | `loopy:auto` | 3029 | 6480.7 | 467.4 | 72.49 | 1.92 | 92.1% | 2.11 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
+| `long_context` | `loopy:off` | 3029 | 6119.5 | 495.0 | 55.94 | 1.00 | 0.0% | 1.65 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
+| `long_context` | `loopy:mtp` | 3029 | 6341.6 | 477.6 | 74.63 | 1.92 | 92.2% | 1.63 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
+| `long_context` | `loopy:auto` | 3029 | 6314.6 | 479.7 | 74.65 | 1.92 | 92.2% | 1.69 | FAIL 113/128 @113 (4496!=318) | MATCH 128/128 |
 | `story_gen` | `llama:none` | 47 | 291.9 | 167.1 | 43.38 | 1.00 | 0.0% | 13.05 | PASS 128/128 | DIFF @11 (m 0.09, gap 0.09) near-tie |
 | `story_gen` | `llama:ngram-simple` | 47 | 238.0 | 208.2 | 45.97 | 1.00 | 0.0% | 13.50 | PASS 128/128 | DIFF @11 (m 0.09, gap 0.09) near-tie |
 | `story_gen` | `llama:draft-mtp` | 47 | 258.5 | 197.1 | 35.46 | 1.78 | 26.9% | 14.06 | FAIL 119/128 @116 (9770!=46810) | DIFF @11 (m 0.09, gap 0.09) near-tie |
-| `story_gen` | `loopy:off` | 47 | 181.5 | 258.9 | 56.95 | 1.00 | 0.0% | 1.76 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
-| `story_gen` | `loopy:mtp` | 47 | 187.2 | 251.1 | 65.28 | 1.69 | 68.9% | 2.00 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
-| `story_gen` | `loopy:auto` | 47 | 186.1 | 252.6 | 65.32 | 1.69 | 68.9% | 2.14 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
+| `story_gen` | `loopy:off` | 47 | 143.6 | 327.2 | 59.09 | 1.00 | 0.0% | 1.69 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
+| `story_gen` | `loopy:mtp` | 47 | 148.4 | 316.8 | 67.41 | 1.69 | 68.9% | 1.68 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
+| `story_gen` | `loopy:auto` | 47 | 148.4 | 316.7 | 67.41 | 1.69 | 68.9% | 1.74 | FAIL 12/128 @11 (2783!=488) | DIFF @107 (m 0.01, gap 0.01) near-tie |
 
 ## Precision Reference Parity
 
@@ -56,7 +56,7 @@ Reference: `bench/results/mac/qwen4_iq2xs_f64_reference.json`. Method: CpuQwen4M
 
 | Prompt | Ref min margin | Ref near-ties | `llama:none` | `llama:ngram-simple` | `llama:draft-mtp` | `loopy:off` | `loopy:mtp` | `loopy:auto` |
 | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |
-| `short_qa` | 0.004 | 7 | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie |
+| `short_qa` | 0.004 | 7 | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | DIFF @92 (m 0.10, gap 0.10) near-tie | MATCH 128/128 | MATCH 128/128 | MATCH 128/128 |
 | `code_refactor` | 0.075 | 3 | DIFF @103 (m 0.38, gap 0.38) | DIFF @103 (m 0.38, gap 0.38) | DIFF @103 (m 0.38, gap 0.38) | MATCH 128/128 | MATCH 128/128 | MATCH 128/128 |
 | `long_context` | 0.036 | 3 | DIFF @113 (m 0.95, gap 1.71) | DIFF @113 (m 0.95, gap 1.71) | DIFF @113 (m 0.95, gap 1.71) | MATCH 128/128 | MATCH 128/128 | MATCH 128/128 |
 | `story_gen` | 0.005 | 12 | DIFF @11 (m 0.09, gap 0.09) near-tie | DIFF @11 (m 0.09, gap 0.09) near-tie | DIFF @11 (m 0.09, gap 0.09) near-tie | DIFF @107 (m 0.01, gap 0.01) near-tie | DIFF @107 (m 0.01, gap 0.01) near-tie | DIFF @107 (m 0.01, gap 0.01) near-tie |
@@ -64,9 +64,9 @@ Reference: `bench/results/mac/qwen4_iq2xs_f64_reference.json`. Method: CpuQwen4M
 - `llama:none`: 0/4 prompts match the reference; 2 of the divergences are near-ties
 - `llama:ngram-simple`: 0/4 prompts match the reference; 2 of the divergences are near-ties
 - `llama:draft-mtp`: 0/4 prompts match the reference; 2 of the divergences are near-ties
-- `loopy:off`: 2/4 prompts match the reference; 2 of the divergences are near-ties
-- `loopy:mtp`: 2/4 prompts match the reference; 2 of the divergences are near-ties
-- `loopy:auto`: 2/4 prompts match the reference; 2 of the divergences are near-ties
+- `loopy:off`: 3/4 prompts match the reference; 1 of the divergences are near-ties
+- `loopy:mtp`: 3/4 prompts match the reference; 1 of the divergences are near-ties
+- `loopy:auto`: 3/4 prompts match the reference; 1 of the divergences are near-ties
 
 ## Concurrent Batch-8 Throughput (Median Across Interleaved Rounds)
 
@@ -75,7 +75,7 @@ Slot parity compares every slot with the same engine's single-stream greedy outp
 | Engine | Slots | Total Wall (ms) | Aggregate Decode (tok/s) | E2E Gen (tok/s) | Aggregate Total (tok/s) | Per-Stream Decode (tok/s) | Mean TTFT (ms) | Eff GB/s | Peak RSS (GB) | Slot Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `llama:np8` | 8 | 27144.9 | 79.08 | 37.72 | 309.08 | 9.88 | 14868.3 | N/A | 14.17 | NO_REF |
-| `loopy:batch8` | 8 | 16236.2 | 118.67 | 63.07 | 516.75 | 14.83 | 2426.5 | 36.4 | 2.09 | PASS 40/40 |
+| `loopy:batch8` | 8 | 16087.5 | 118.56 | 63.65 | 521.52 | 14.82 | 4927.3 | 36.2 | 2.03 | PASS 40/40 |
 
 ## Concurrent Batch-16 Throughput (Median Across Interleaved Rounds)
 
@@ -84,4 +84,4 @@ Slot parity compares every slot with the same engine's single-stream greedy outp
 | Engine | Slots | Total Wall (ms) | Aggregate Decode (tok/s) | E2E Gen (tok/s) | Aggregate Total (tok/s) | Per-Stream Decode (tok/s) | Mean TTFT (ms) | Eff GB/s | Peak RSS (GB) | Slot Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `llama:np16` | 16 | 604948.5 | 3.62 | 3.39 | 27.74 | 0.23 | 96528.7 | N/A | 14.29 | NO_REF |
-| `loopy:batch16` | 16 | 27775.1 | 116.40 | 73.74 | 604.14 | 7.28 | 3303.1 | 18.6 | 2.28 | PASS 80/80 |
+| `loopy:batch16` | 16 | 28407.7 | 120.94 | 72.09 | 590.69 | 7.56 | 9469.5 | 19.2 | 2.23 | PASS 80/80 |

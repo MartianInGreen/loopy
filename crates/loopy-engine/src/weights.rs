@@ -2005,7 +2005,12 @@ fn load_pack_quant_weight(
                     packed_q4: None,
                 });
             }
-            PackedLayout::LoopyQ6_K { .. } | PackedLayout::LoopyMoeQ4_0 { .. } => {}
+            PackedLayout::LoopyQ6_K { .. }
+            | PackedLayout::LoopyMoeQ4_0 { .. }
+            | PackedLayout::Qwen4HcDownStream { .. }
+            | PackedLayout::Qwen4HcUpColMajor { .. }
+            | PackedLayout::Qwen4MoeGateUpPair { .. }
+            | PackedLayout::Qwen4MoeDownPacked { .. } => {}
         }
     }
     load_gguf_raw_slice_weight(device, gguf, extra_backings, data_offset, name)

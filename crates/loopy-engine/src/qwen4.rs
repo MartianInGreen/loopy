@@ -31,15 +31,16 @@ use std::time::Instant;
 
 use loopy_core::{Qwen4Config, Sampler, SuffixDrafter, SuffixDrafterConfig};
 use loopy_metal::qwen4_ops::{
-    q4o_attn_partial_floats, qwen4_rope_inv_freq, GdnBufs, IndexerBufs, PleFusionBufs, QsaAttnBufs,
-    QsaPrepBufs, QsaShape, Qwen4OpsKernels, Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS,
-    Q4O_PLE_HIST,
+    q4o_attn_partial_floats, qwen4_rope_inv_freq, GdnBufs, GdnChunkScratch, IndexerBufs,
+    PleFusionBufs, QsaAttnBufs, QsaAttnFusedBufs, QsaPrepBufs, QsaShape, Qwen4OpsKernels,
+    Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS, Q4O_PLE_HIST,
 };
 use loopy_metal::qwen4_quant::{
     Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_MOE_SLOTS, Q4Q_PLAN_WORDS,
 };
 use loopy_metal::{
-    BufferView, CommandBatch, MetalBuffer, MetalDevice, PendingCommandBatch, QuantType, ResidencySet, StageStats,
+    BufferView, CommandBatch, MetalBuffer, MetalDevice, PendingCommandBatch, PreparedCommandBatch,
+    QuantType, ResidencySet, StageStats,
 };
 
 use crate::error::{EngineError, Result};
@@ -58,7 +59,7 @@ pub const QWEN4_METAL_MAX_WINDOW: usize = 16;
 /// 0.3 MB per token, so the batch engine uses `DEFAULT_BATCH_PREFILL_CHUNK` to leave room for
 /// 16 slots under the 14 GiB wired limit.
 const DEFAULT_PREFILL_CHUNK: usize = 2048;
-pub(crate) const DEFAULT_BATCH_PREFILL_CHUNK: usize = 1024;
+pub(crate) const DEFAULT_BATCH_PREFILL_CHUNK: usize = 2048;
 const MOE_RENORM_EPS: f32 = 6.103_515_6e-5; // 2^-14
 /// Leading vocabulary rows the MTP draft LM head scans (`LOOPY_QWEN4_DRAFT_VOCAB`, 0 = all).
 /// The head also scans the rows of every context token outside it (`DraftCtx`). Verify
@@ -73,8 +74,10 @@ const AUTO_MIN_MTP_STEPS: usize = 12;
 /// Prefill MoE experts with at most this many (token, slot) pairs run the GEMV class.
 const DEFAULT_MOE_GV_MAX: u32 = 4;
 /// Prefill windows up to this many rows run hc_down with narrow row tiles (more threadgroups).
-/// Past about 200 rows the 32-row kernel has enough threadgroups and is faster.
-const DEFAULT_HC_NARROW_MAX: usize = 192;
+/// `hc_down_pf_split` beats `hc_down_narrow` across pp40..pp512, so narrow tiles default off (0).
+const DEFAULT_HC_NARROW_MAX: usize = 0;
+/// Largest prefill window where stream-split `hc_down_pf_split` beats `hc_down_prefill` (1024).
+const DEFAULT_HC_PF_SPLIT_MAX: usize = 1024;
 
 /// Counter slots of the split decode HC (one per call, round robin), and the poll cap of one
 /// wait in the one-dispatch form.
@@ -164,6 +167,8 @@ struct Scratch {
     /// Wait counters of the one-dispatch split HC (`HC_SYNC_SLOTS` slots of 4 u32).
     hc_sync: BufferView,
     cur: BufferView,
+    /// Shared scratch arena aliasing disjoint QSA, PLE prefill, MoE and (unless `gdn_chunk`) GDN buffers.
+    _sub_arena: Arc<MetalBuffer>,
     qkvz: BufferView,
     ba: BufferView,
     /// Per-GDN-layer inputs of windows of up to 16 tokens, kept for verify replay.
@@ -180,6 +185,8 @@ struct Scratch {
     attn_part: BufferView,
     /// Floats of `attn_part` per window row.
     attn_part_row: usize,
+    /// Atomic u32 counters for fused QSA last-TG split merge (256 u32s).
+    attn_sync: BufferView,
     scores: BufferView,
     score_row: usize,
     sel: BufferView,
@@ -197,7 +204,11 @@ struct Scratch {
     ple_emb: BufferView,
     ple_key: BufferView,
     ple_val: BufferView,
-    ple_normed: BufferView,
+    /// Dedicated PLE normed buffer for decode/verify/replay (`<= QWEN4_METAL_MAX_WINDOW` rows),
+    /// never aliased with prefill intermediates.
+    ple_normed_seq: BufferView,
+    /// Aliased PLE normed buffer for prefill (`n > QWEN4_METAL_MAX_WINDOW`).
+    ple_normed_pf: BufferView,
     tok_ids: BufferView,
     out_tok: BufferView,
     lm_scratch: BufferView,
@@ -229,6 +240,7 @@ impl Scratch {
         shape: &QsaShape,
         n_gdn: usize,
         with_mtp: bool,
+        gdn_uses_moe_scratch: bool,
     ) -> Result<Self> {
         let c = cap_tok;
         let w = QWEN4_METAL_MAX_WINDOW;
@@ -263,6 +275,64 @@ impl Scratch {
         } else {
             None
         };
+
+        struct ArenaLayout {
+            cur: usize,
+            max: usize,
+        }
+        impl ArenaLayout {
+            fn new() -> Self {
+                Self { cur: 0, max: 0 }
+            }
+            fn reset(&mut self) {
+                self.cur = 0;
+            }
+            fn alloc_floats(&mut self, floats: usize) -> (usize, usize) {
+                let off = loopy_metal::align_up(self.cur, 256);
+                let len = (floats * 4).max(16);
+                self.cur = off + len;
+                self.max = self.max.max(self.cur);
+                (off, len)
+            }
+        }
+
+        let mut al = ArenaLayout::new();
+        // QSA region
+        let qg_r = al.alloc_floats(c * 2 * n_head_q);
+        let k_r = al.alloc_floats(c * cfg.n_kv_heads * cfg.head_dim);
+        let v_r = al.alloc_floats(c * cfg.n_kv_heads * cfg.value_dim);
+        let idx_q_r = al.alloc_floats(c * cfg.indexer_n_heads * cfg.indexer_head_dim);
+        let idx_k_r = al.alloc_floats(c * cfg.indexer_head_dim);
+        let qsa_q_r = al.alloc_floats(c * n_head_q);
+        let attn_out_r = al.alloc_floats(c * cfg.n_heads * cfg.value_dim);
+        let scores_r = al.alloc_floats(c * score_row);
+        let sel_r = al.alloc_floats(c * shape.sel_stride());
+
+        // PLE prefill region
+        al.reset();
+        let ple_key_r = al.alloc_floats(c * hcd);
+        let ple_val_r = al.alloc_floats(c * d);
+        let ple_normed_pf_r = al.alloc_floats(c * hcd);
+
+        // MoE region (also reused by hc_down_pf_split `ys`)
+        al.reset();
+        let router_logits_r = al.alloc_floats(c * cfg.n_experts);
+        let topk_ids_r = al.alloc_floats(c * top_k);
+        let topk_w_r = al.alloc_floats(c * top_k);
+        let moe_inter_r = al.alloc_floats(c * slots * cfg.expert_ff);
+        let sh_gate_r = al.alloc_floats(c.next_multiple_of(4));
+        let ys_r = al.alloc_floats(c * slots * d);
+        let moe_end = al.cur;
+
+        // GDN region
+        al.cur = if gdn_uses_moe_scratch { moe_end } else { 0 };
+        let qkvz_r = al.alloc_floats(c * qkvz_w);
+        let ba_r = al.alloc_floats(c * ba_w);
+        let gdn_out_r = al.alloc_floats(c * cfg.ssm_value_dim());
+
+        let sub_arena = shared(dev, al.max.max(256), "q4_sub_arena")?;
+        let av = |(off, len): (usize, usize)| sub_arena.view(off, len);
+
         Ok(Self {
             cap_tok: c,
             res_hc: f(c * hcd, "q4_res_hc")?,
@@ -273,36 +343,39 @@ impl Scratch {
             hc_part: f(w * hc * li_stride, "q4_hc_part")?,
             hc_sync: f(4 * HC_SYNC_SLOTS, "q4_hc_sync")?,
             cur: f(c * d, "q4_cur")?,
-            qkvz: f(c * qkvz_w, "q4_qkvz")?,
-            ba: f(c * ba_w, "q4_ba")?,
+            qkvz: av(qkvz_r),
+            ba: av(ba_r),
             gdn_qkvz_l: f(n_gdn.max(1) * w * qkvz_w, "q4_gdn_qkvz_l")?,
             gdn_ba_l: f(n_gdn.max(1) * w * ba_w, "q4_gdn_ba_l")?,
-            gdn_out: f(c * cfg.ssm_value_dim(), "q4_gdn_out")?,
-            qg: f(c * 2 * n_head_q, "q4_qg")?,
-            k: f(c * cfg.n_kv_heads * cfg.head_dim, "q4_k")?,
-            v: f(c * cfg.n_kv_heads * cfg.value_dim, "q4_v")?,
-            idx_q: f(c * cfg.indexer_n_heads * cfg.indexer_head_dim, "q4_idx_q")?,
-            idx_k: f(c * cfg.indexer_head_dim, "q4_idx_k")?,
-            qsa_q: f(c * n_head_q, "q4_qsa_q")?,
-            attn_out: f(c * cfg.n_heads * cfg.value_dim, "q4_attn_out")?,
+            gdn_out: av(gdn_out_r),
+            qg: av(qg_r),
+            k: av(k_r),
+            v: av(v_r),
+            idx_q: av(idx_q_r),
+            idx_k: av(idx_k_r),
+            qsa_q: av(qsa_q_r),
+            attn_out: av(attn_out_r),
             attn_part: f(w * attn_part_row, "q4_attn_part")?,
             attn_part_row,
-            scores: f(c * score_row, "q4_scores")?,
+            attn_sync: f(256, "q4_attn_sync")?,
+            scores: av(scores_r),
             score_row,
-            sel: f(c * shape.sel_stride(), "q4_sel")?,
-            router_logits: f(c * cfg.n_experts, "q4_router_logits")?,
-            topk_ids: f(c * top_k, "q4_topk_ids")?,
-            topk_w: f(c * top_k, "q4_topk_w")?,
-            moe_inter: f(c * slots * cfg.expert_ff, "q4_moe_inter")?,
-            sh_gate: f(c.next_multiple_of(4), "q4_sh_gate")?,
-            ys: f(c * slots * d, "q4_ys")?,
+            sel: av(sel_r),
+            router_logits: av(router_logits_r),
+            topk_ids: av(topk_ids_r),
+            topk_w: av(topk_w_r),
+            moe_inter: av(moe_inter_r),
+            sh_gate: av(sh_gate_r),
+            ys: av(ys_r),
             plan: f(Q4Q_PLAN_WORDS, "q4_plan")?,
             pf_plan: f(pf_words, "q4_pf_plan")?,
             pf_plan2: f(Qwen4QuantKernels::moe2_plan_words(c as u32, top_k as u32), "q4_pf_plan2")?,
             ple_emb: f(c * cfg.ple_dim().max(1), "q4_ple_emb")?,
-            ple_key: f(c * hcd, "q4_ple_key")?,
-            ple_val: f(c * d, "q4_ple_val")?,
-            ple_normed: f(c * hcd, "q4_ple_normed")?,
+            ple_key: av(ple_key_r),
+            ple_val: av(ple_val_r),
+            ple_normed_seq: f(w * hcd, "q4_ple_normed_seq")?,
+            ple_normed_pf: av(ple_normed_pf_r),
+            _sub_arena: sub_arena,
             tok_ids: f(c, "q4_tok_ids")?,
             out_tok: f(w, "q4_out_tok")?,
             lm_scratch: shared(dev, lm_bytes, "q4_lm_scratch")?.full_view(),
@@ -470,6 +543,20 @@ impl SpecGate {
     }
 }
 
+struct PreEncodedMtp {
+    pos: usize,
+    start: usize,
+    k: usize,
+    n: usize,
+    parity: usize,
+    h_draft_row: usize,
+    refresh: Option<(usize, usize)>,
+    merge_na: Option<usize>,
+    ca_dispatches: u32,
+    cd: PreparedCommandBatch,
+    ca: PreparedCommandBatch,
+}
+
 /// Verify bookkeeping encoded at the start of the next GPU submission.
 #[derive(Clone, Debug, Default)]
 struct PendingCommit {
@@ -620,6 +707,19 @@ pub struct MetalQwen4Engine {
     /// Wall ms of the last MTP step from its first encode: verify encoded, draft done, verify
     /// committed, verify done; then the GPU ms of draft, part A and part B (for `SPECLOG`).
     spec_times: [f64; 7],
+    attn_sync_slot: Cell<u32>,
+    /// Pairwise 2-token MoE deduplication in decode/verify (`LOOPY_QWEN4_MOE_PAIR`, default on).
+    /// Stream-split prefill `hc_down` up to this window size (`LOOPY_QWEN4_HC_PF_SPLIT`, default on
+    /// for `n <= LOOPY_QWEN4_HC_PF_SPLIT_MAX` = 1024).
+    hc_pf_split: bool,
+    hc_pf_split_max: usize,
+    /// Use narrow `TN = 8/16` MMA tiles for batched decode projections (`LOOPY_QWEN4_BATCH_MMA=1`
+    /// opt-in when `5 <= n <= 16`; default off to preserve `gemv_multi` reduction parity).
+    batch_mma: bool,
+    moe_pair: bool,
+    /// Pre-encode next MTP `cd` + `ca` while current verify runs on GPU (`LOOPY_QWEN4_MTP_PREENC=1`).
+    mtp_preenc: bool,
+    pre_mtp: Option<PreEncodedMtp>,
 }
 
 impl MetalQwen4Engine {
@@ -676,7 +776,7 @@ impl MetalQwen4Engine {
             }
         }
         let shape = QsaShape::from_config(&cfg, kv_cap as u32);
-        let s = Scratch::alloc(&device, &cfg, chunk, kv_cap, &shape, n_gdn, with_mtp)?;
+        let s = Scratch::alloc(&device, &cfg, chunk, kv_cap, &shape, n_gdn, with_mtp, o.gdn_chunk)?;
         let inv_freq = device
             .alloc_shared_init(&qwen4_rope_inv_freq(cfg.rope_dim, cfg.rope_theta), Some("q4_inv_freq"))?
             .full_view();
@@ -740,7 +840,7 @@ impl MetalQwen4Engine {
             hc_xn_rows: env_usize("LOOPY_QWEN4_HC_XN", 1) as u32,
             hc_xn_rows_big: env_usize("LOOPY_QWEN4_HC_XN_BIG", 2) as u32,
             hc_s_ks: env_usize("LOOPY_QWEN4_HC_S", 1) as u32,
-            hc_s_r: env_usize("LOOPY_QWEN4_HC_S_R", 4) as u32,
+            hc_s_r: env_usize("LOOPY_QWEN4_HC_S_R", 2) as u32,
             hc_s_r2: env_usize("LOOPY_QWEN4_HC_S_R2", 2) as u32,
             hc_s_rbig: env_usize("LOOPY_QWEN4_HC_S_RBIG", 2) as u32,
             hc_s_upj: env_usize("LOOPY_QWEN4_HC_S_UPJ", 1) as u32,
@@ -777,6 +877,13 @@ impl MetalQwen4Engine {
             spec_gate_pre: std::env::var("LOOPY_QWEN4_SPEC_GATE_PRE").map_or(true, |v| v.trim() != "0"),
             gated_steps: 0,
             spec_times: [0.0; 7],
+            attn_sync_slot: Cell::new(0),
+            hc_pf_split: std::env::var("LOOPY_QWEN4_HC_PF_SPLIT").map_or(true, |v| v.trim() != "0"),
+            hc_pf_split_max: env_usize("LOOPY_QWEN4_HC_PF_SPLIT_MAX", DEFAULT_HC_PF_SPLIT_MAX),
+            batch_mma: std::env::var("LOOPY_QWEN4_BATCH_MMA").is_ok_and(|v| v.trim() == "1"),
+            moe_pair: std::env::var("LOOPY_QWEN4_MOE_PAIR").map_or(true, |v| v.trim() != "0"),
+            mtp_preenc: std::env::var("LOOPY_QWEN4_MTP_PREENC").is_ok_and(|v| v.trim() == "1"),
+            pre_mtp: None,
         })
     }
 
@@ -834,6 +941,7 @@ impl MetalQwen4Engine {
             self.pending = PendingCommit::default();
             self.h_draft_row = 0;
             self.mtp_kv_len = 0;
+            self.pre_mtp = None;
             self.draft_ctx_reset();
         }
         Ok(())
@@ -1044,6 +1152,10 @@ impl MetalQwen4Engine {
                     let tm = hc_narrow_tm(n);
                     self.q.hc_down_narrow(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt, tm)?;
                     self.step(cmd, 1, stage)?;
+                } else if self.hc_pf_split && n <= self.hc_pf_split_max {
+                    let tm = if n <= 128 { 16 } else { 32 };
+                    self.q.hc_down_pf_split(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &s.ys, &hc_li, hc.down.rows(), &self.hc_shape, nt, tm)?;
+                    self.step(cmd, 2, stage)?;
                 } else {
                     self.q.hc_down_prefill(cmd, &res, &hc.norm, &inv, &hc.down.q4w(), &hc_li, hc.down.rows(), &self.hc_shape, nt)?;
                     self.step(cmd, 1, stage)?;
@@ -1121,6 +1233,12 @@ impl MetalQwen4Engine {
     /// GEMV (`Seq`) or GEMM (`Prefill`) of several matrices sharing the input `x`.
     fn enc_proj(&self, cmd: &CommandBatch<'_>, mats: &[Q4Mat], x: &BufferView, x_stride: usize, n: u32, mode: Mode) -> Result<u32> {
         match self.op_mode(mode, "proj") {
+            Mode::Seq if self.batch_mma && n >= 5 && (n as usize) <= QWEN4_METAL_MAX_WINDOW => {
+                for m in mats {
+                    self.q.gemm_batch(cmd, m, x, x_stride as u32, n, &Q4Epilogue::None)?;
+                }
+                Ok(mats.len() as u32)
+            }
             Mode::Seq => {
                 // gemv_multi takes at most 4 matrices of at most 2 types.
                 let mut groups: Vec<Vec<Q4Mat>> = Vec::new();
@@ -1161,6 +1279,9 @@ impl MetalQwen4Engine {
         let epi = Q4Epilogue::HcCombine { hc_li: rows(&s.hc_li, t0, n, li), shape: self.hc_shape };
         let m = Self::mat(w, &res, hcd);
         match self.op_mode(mode, "proj") {
+            Mode::Seq if self.batch_mma && n >= 5 && n <= QWEN4_METAL_MAX_WINDOW => {
+                self.q.gemm_batch(cmd, &m, x, x_stride as u32, n as u32, &epi)?
+            }
             Mode::Seq => self.q.gemv_multi(cmd, std::slice::from_ref(&m), x, x_stride as u32, n as u32, &epi)?,
             Mode::Prefill => self.q.gemm_prefill(cmd, &m, x, x_stride as u32, n as u32, &epi)?,
         }
@@ -1200,33 +1321,60 @@ impl MetalQwen4Engine {
             self.step(cmd, nd, "gdn_proj")?;
         }
         if !self.skip("gdn") {
+            let use_chunk_mode = self.op_mode(mode, "gdn") == Mode::Prefill && self.o.gdn_chunk;
+            let mut nd = 0u32;
+            let mut used_chunk_scratch = false;
             for sg in segs {
                 let sq = &self.seqs[sg.seq];
                 let st = sq.gdn[il].as_ref().ok_or_else(|| EngineError::InvalidConfig(format!("layer {il}: no GDN state")))?;
                 let p = sq.parity;
-                self.o.gdn(
-                    cmd,
-                    &GdnBufs {
-                        qkvz: &rows(&qkvz, sg.r0, sg.len, qkvz_w),
-                        ba: &rows(&ba, sg.r0, sg.len, ba_w),
-                        conv_w: &gw.conv1d,
-                        dt_bias: &gw.dt_bias,
-                        ssm_a: &gw.ssm_a,
-                        ssm_norm: &gw.ssm_norm,
-                        conv_in: &st.conv[p],
-                        conv_out: &st.conv[1 - p],
-                        ssm_in: &st.ssm[p],
-                        ssm_out: &st.ssm[1 - p],
-                        gdn_out: &rows(&out, sg.r0, sg.len, vd),
-                    },
-                    sg.len as u32,
-                    cfg.ssm_group_count as u32,
-                    cfg.ssm_time_step_rank as u32,
-                    cfg.rms_norm_eps,
-                    false,
-                )?;
+                let bufs = GdnBufs {
+                    qkvz: &rows(&qkvz, sg.r0, sg.len, qkvz_w),
+                    ba: &rows(&ba, sg.r0, sg.len, ba_w),
+                    conv_w: &gw.conv1d,
+                    dt_bias: &gw.dt_bias,
+                    ssm_a: &gw.ssm_a,
+                    ssm_norm: &gw.ssm_norm,
+                    conv_in: &st.conv[p],
+                    conv_out: &st.conv[1 - p],
+                    ssm_in: &st.ssm[p],
+                    ssm_out: &st.ssm[1 - p],
+                    gdn_out: &rows(&out, sg.r0, sg.len, vd),
+                };
+                if use_chunk_mode && sg.len >= 64 {
+                    if used_chunk_scratch {
+                        cmd.memory_barrier_buffers();
+                    }
+                    let sc = GdnChunkScratch { ys: &s.ys, moe_inter: &s.moe_inter };
+                    nd += self.o.gdn_chunk(
+                        cmd,
+                        &bufs,
+                        &sc,
+                        sg.len as u32,
+                        cfg.ssm_group_count as u32,
+                        cfg.ssm_time_step_rank as u32,
+                        cfg.rms_norm_eps,
+                        false,
+                    )?;
+                    used_chunk_scratch = true;
+                } else {
+                    if used_chunk_scratch {
+                        cmd.memory_barrier_buffers();
+                        used_chunk_scratch = false;
+                    }
+                    self.o.gdn(
+                        cmd,
+                        &bufs,
+                        sg.len as u32,
+                        cfg.ssm_group_count as u32,
+                        cfg.ssm_time_step_rank as u32,
+                        cfg.rms_norm_eps,
+                        false,
+                    )?;
+                    nd += 1;
+                }
             }
-            self.step(cmd, segs.len() as u32, "gdn")?;
+            self.step(cmd, nd, "gdn")?;
         }
         if !self.skip("out") && !self.skip("gdn_out") {
             self.enc_out_combine(cmd, &gw.ssm_out, &out, vd, 0, n, mode)?;
@@ -1286,31 +1434,32 @@ impl MetalQwen4Engine {
             Some(ix) => (&ix.k_norm, &ix.q_norm),
             None => (&qw.k_norm, &qw.q_norm),
         };
+        let attn_seq = matches!(self.op_mode(mode, "attn"), Mode::Seq);
+        let use_fuse_prep = attn_seq && self.o.attn_lpk && self.o.attn_fuse_prep;
+        let use_fuse_merge = attn_seq && self.o.attn_lpk && self.o.attn_fuse_merge;
         if !skip_attn && !self.skip("qsa_prep") {
             for sg in segs {
                 let c = self.qsa_cache(which, sg.seq)?;
-                self.o.qsa_prep(
-                    cmd,
-                    &QsaPrepBufs {
-                        qsa_qg: &rows(&qg, sg.r0, sg.len, qg_w),
-                        qsa_k: &rows(&k, sg.r0, sg.len, kv_w),
-                        qsa_v: &rows(&v, sg.r0, sg.len, v_w),
-                        idx_k: &rows(&idx_k, sg.r0, sg.len, idx_hd),
-                        q_norm: &qw.q_norm,
-                        k_norm: &qw.k_norm,
-                        idx_k_norm,
-                        inv_freq: &self.inv_freq,
-                        k_cache: &c.k,
-                        v_cache: &c.v,
-                        k_raw: &c.k_raw,
-                        k_pool: &c.k_pool,
-                        qsa_q: &rows(&qsa_q, sg.r0, sg.len, q_w),
-                    },
-                    &self.seqs[sg.seq].shape,
-                    sg.pos as u32,
-                    sg.len as u32,
-                    qw.indexer.is_some(),
-                )?;
+                let pb = QsaPrepBufs {
+                    qsa_qg: &rows(&qg, sg.r0, sg.len, qg_w),
+                    qsa_k: &rows(&k, sg.r0, sg.len, kv_w),
+                    qsa_v: &rows(&v, sg.r0, sg.len, v_w),
+                    idx_k: &rows(&idx_k, sg.r0, sg.len, idx_hd),
+                    q_norm: &qw.q_norm,
+                    k_norm: &qw.k_norm,
+                    idx_k_norm,
+                    inv_freq: &self.inv_freq,
+                    k_cache: &c.k,
+                    v_cache: &c.v,
+                    k_raw: &c.k_raw,
+                    k_pool: &c.k_pool,
+                    qsa_q: &rows(&qsa_q, sg.r0, sg.len, q_w),
+                };
+                if use_fuse_prep {
+                    self.o.qsa_prep_kv(cmd, &pb, &self.seqs[sg.seq].shape, sg.pos as u32, sg.len as u32, qw.indexer.is_some())?;
+                } else {
+                    self.o.qsa_prep(cmd, &pb, &self.seqs[sg.seq].shape, sg.pos as u32, sg.len as u32, qw.indexer.is_some())?;
+                }
             }
             self.step(cmd, segs.len() as u32, "qsa_prep")?;
         }
@@ -1361,13 +1510,55 @@ impl MetalQwen4Engine {
                 let (pos, nt) = (sg.pos as u32, sg.len as u32);
                 match mode {
                     Mode::Prefill if self.op_mode(mode, "attn") == Mode::Seq => {
-                        self.o.qsa_attn(cmd, &bufs, shape, pos, nt, use_sel[i], loopy_metal::qwen4_ops::Q4O_ATTN_SPLIT_ALL)?;
-                        nd += 1;
+                        let fbufs = QsaAttnFusedBufs {
+                            a: bufs,
+                            q_norm: &qw.q_norm,
+                            inv_freq: &self.inv_freq,
+                            sync: &s.attn_sync,
+                        };
+                        nd += self.o.qsa_attn_fused(
+                            cmd,
+                            &fbufs,
+                            shape,
+                            pos,
+                            nt,
+                            use_sel[i],
+                            loopy_metal::qwen4_ops::Q4O_ATTN_SPLIT_ALL,
+                            0,
+                            use_fuse_prep,
+                            false,
+                        )?;
                     }
                     Mode::Seq => {
-                        self.o.qsa_attn(cmd, &bufs, shape, pos, nt, use_sel[i], Q4O_ATTN_SPLIT_KEYS)?;
                         let splits = (sg.pos + sg.len).div_ceil(Q4O_ATTN_SPLIT_KEYS as usize);
-                        nd += if splits > 1 { 2 } else { 1 };
+                        let need = (sg.len * shape.n_kv as usize) as u32;
+                        let fuse_m = use_fuse_merge && splits > 1 && need <= 256;
+                        let sync_base = if fuse_m {
+                            let cur_slot = self.attn_sync_slot.get();
+                            let base = if cur_slot + need <= 256 { cur_slot } else { 0 };
+                            self.attn_sync_slot.set((base + need) % 256);
+                            base
+                        } else {
+                            0
+                        };
+                        let fbufs = QsaAttnFusedBufs {
+                            a: bufs,
+                            q_norm: &qw.q_norm,
+                            inv_freq: &self.inv_freq,
+                            sync: &s.attn_sync,
+                        };
+                        nd += self.o.qsa_attn_fused(
+                            cmd,
+                            &fbufs,
+                            shape,
+                            pos,
+                            nt,
+                            use_sel[i],
+                            Q4O_ATTN_SPLIT_KEYS,
+                            sync_base,
+                            use_fuse_prep,
+                            fuse_m,
+                        )?;
                     }
                     Mode::Prefill => {
                         self.o.qsa_attn_prefill(cmd, &bufs, shape, pos, nt, use_sel[i])?;
@@ -1433,8 +1624,13 @@ impl MetalQwen4Engine {
                     return Ok(());
                 }
                 if per_token {
+                    let pair = self.moe_pair && n == 2;
                     if fused && !self.skip("moe_gate_up") {
-                        self.q.moe_gate_up_route(cmd, m, &cur, d as u32, &logits, &ids, &tw, &inter, &sh_gate, nt)?;
+                        if pair {
+                            self.q.moe_gate_up_route_pair(cmd, m, &cur, d as u32, &logits, &ids, &tw, &inter, &sh_gate, nt)?;
+                        } else {
+                            self.q.moe_gate_up_route(cmd, m, &cur, d as u32, &logits, &ids, &tw, &inter, &sh_gate, nt)?;
+                        }
                         self.step(cmd, 1, "moe_gate_up")?;
                         self.spec_dbg_copy_topk(cmd, mw, &ids, n)?;
                     } else if !self.skip("moe_gate_up") {
@@ -1442,7 +1638,11 @@ impl MetalQwen4Engine {
                         self.step(cmd, 1, "moe_gate_up")?;
                     }
                     if !self.skip("moe_down") {
-                        self.q.moe_down_combine(cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                        if pair {
+                            self.q.moe_down_combine_pair(cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                        } else {
+                            self.q.moe_down_combine(cmd, m, &inter, &ids, &tw, &sh_gate, &res, &hc_li, &self.hc_shape, nt)?;
+                        }
                         self.step(cmd, 1, "moe_down")?;
                     }
                 } else {
@@ -1512,6 +1712,7 @@ impl MetalQwen4Engine {
         let emb = rows(&s.ple_emb, 0, n, pd);
         let nd = self.enc_proj(cmd, &[Self::mat(&pw.key, &key, hcd), Self::mat(&pw.value, &val, d)], &emb, pd, n as u32, mode)?;
         self.step(cmd, nd, "ple_proj")?;
+        let ple_normed = if n <= QWEN4_METAL_MAX_WINDOW { &s.ple_normed_seq } else { &s.ple_normed_pf };
         for sg in segs {
             let sq = &self.seqs[sg.seq];
             let conv = sq.ple_conv.as_ref().ok_or_else(|| EngineError::InvalidConfig("no PLE conv state".into()))?;
@@ -1528,7 +1729,7 @@ impl MetalQwen4Engine {
                     conv1d_bf16: &pw.conv1d,
                     conv_in: &conv[p],
                     conv_out: &conv[1 - p],
-                    normed_save: &rows(&s.ple_normed, sg.r0, sg.len, hcd),
+                    normed_save: &rows(ple_normed, sg.r0, sg.len, hcd),
                 },
                 sg.len as u32,
                 cfg.rms_norm_eps,
@@ -1659,7 +1860,7 @@ impl MetalQwen4Engine {
                 let n1 = self.q.lm_head_argmax_partials(cmd, &w, d as u32, &cur, ls, self.draft_rows)?;
                 let (n2, ids) = match ctx {
                     Some(c) => {
-                        let cw = Q4Weight { view: c.w.slice(0, c.n * c.row_bytes), ty: w.ty };
+                        let cw = Q4Weight { view: c.w.slice(0, c.n * c.row_bytes), ty: w.ty, packed: false };
                         let part2 = ls.slice(n1 as usize * 8, ls.len - n1 as usize * 8);
                         (self.q.lm_head_argmax_partials(cmd, &cw, d as u32, &cur, &part2, c.n as u32)?, c.ids.clone())
                     }
@@ -1753,7 +1954,7 @@ impl MetalQwen4Engine {
                             conv1d_bf16: &pw.conv1d,
                             conv_in: &conv[p_old],
                             conv_out: &conv[p_new],
-                            normed_save: &rows(&self.s.ple_normed, 0, n_keep, hcd),
+                            normed_save: &rows(&self.s.ple_normed_seq, 0, n_keep, hcd),
                         },
                         n_keep as u32,
                         cfg.rms_norm_eps,
@@ -2013,6 +2214,7 @@ impl MetalQwen4Engine {
             return Err(EngineError::InvalidArgument(format!("window of {n} tokens (1..=16)")));
         }
         self.check_tokens(0, tokens)?;
+        self.pre_mtp = None;
         let wall = Instant::now();
         self.push_tokens_and_gather(0, tokens, 0)?;
         Self::write_u32(&self.s.tok_ids, 0, tokens);
@@ -2337,6 +2539,9 @@ impl MetalQwen4Engine {
         if do_mtp && seq != 0 {
             return Err(EngineError::InvalidArgument("MTP runs on sequence 0 only".into()));
         }
+        if seq == 0 {
+            self.pre_mtp = None;
+        }
         let wall = Instant::now();
         let mut gpu_ms = 0.0;
         let total = tokens.len();
@@ -2403,6 +2608,94 @@ impl MetalQwen4Engine {
         Ok(PrefillOutput { next_token_id, logits, prompt_tokens: tokens.len(), gpu_ms, wall_ms, eff_gb_s })
     }
 
+    pub(crate) fn prefill_cap(&self) -> usize {
+        self.s.cap_tok
+    }
+
+    /// Prefills several independent (already reset) sequences packed into chunks of up to
+    /// `cap_tok`, returning each sequence's greedy next token in the order of `items`.
+    pub(crate) fn prefill_seqs(&mut self, items: &[(usize, &[u32])]) -> Result<Vec<u32>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > QWEN4_METAL_MAX_WINDOW {
+            return Err(EngineError::InvalidArgument(format!("prefill_seqs: {} > {QWEN4_METAL_MAX_WINDOW}", items.len())));
+        }
+        let cap = self.s.cap_tok;
+        for (i, &(seq, toks)) in items.iter().enumerate() {
+            if toks.is_empty() {
+                return Err(EngineError::InvalidArgument("prefill_seqs: empty prompt".into()));
+            }
+            if items[..i].iter().any(|&(s, _)| s == seq) {
+                return Err(EngineError::InvalidArgument(format!("prefill_seqs: duplicate seq {seq}")));
+            }
+            self.check_tokens(seq, toks)?;
+        }
+        let mut out_tokens = vec![0u32; items.len()];
+        let mut cursors = vec![0usize; items.len()];
+        let hcd = self.cfg().hc_dim();
+        loop {
+            let mut segs: Vec<Seg> = Vec::new();
+            let mut finished: Vec<(usize, usize)> = Vec::new();
+            let mut n = 0usize;
+            for (i, &(seq, toks)) in items.iter().enumerate() {
+                let rem = toks.len() - cursors[i];
+                if rem == 0 {
+                    continue;
+                }
+                let take = rem.min(cap - n);
+                if take == 0 {
+                    break;
+                }
+                let pos = self.seqs[seq].seq_len;
+                let slice = &toks[cursors[i]..cursors[i] + take];
+                self.push_tokens_and_gather(seq, slice, n)?;
+                Self::write_u32(&self.s.tok_ids, n, slice);
+                segs.push(Seg { seq, r0: n, len: take, pos });
+                cursors[i] += take;
+                if cursors[i] == toks.len() {
+                    finished.push((i, n + take - 1));
+                }
+                n += take;
+                if n == cap {
+                    break;
+                }
+            }
+            if segs.is_empty() {
+                break;
+            }
+            let mode = mode_for(n);
+            self.dispatches.set(0);
+            let mut cmd = self.begin("qwen4_prefill_pack")?;
+            let tok_ids = self.s.tok_ids.slice(0, n * 4);
+            self.enc_embed(&mut cmd, &tok_ids, n)?;
+            self.enc_layers(&mut cmd, 0..self.cfg().n_trunk_layers, &segs, n, mode)?;
+            if !finished.is_empty() {
+                let k = finished.len();
+                for (fi, &(_, row)) in finished.iter().enumerate() {
+                    self.o.copy_f32(&cmd, &rows(&self.s.res_hc, row, 1, hcd), &rows(&self.s.ple_key, fi, 1, hcd), hcd as u32)?;
+                }
+                cmd.memory_barrier_buffers();
+                self.o.copy_f32(&cmd, &rows(&self.s.ple_key, 0, k, hcd), &rows(&self.s.res_hc, 0, k, hcd), (k * hcd) as u32)?;
+                cmd.memory_barrier_buffers();
+                self.enc_head(&mut cmd, 0, k, SamplingMode::Greedy)?;
+            }
+            self.finish(cmd.commit_async()?)?;
+            for sg in &segs {
+                let sq = &mut self.seqs[sg.seq];
+                sq.parity ^= 1;
+                sq.seq_len += sg.len;
+            }
+            if !finished.is_empty() {
+                let toks = self.read_out_tok(finished.len())?;
+                for ((item_idx, _), tok) in finished.into_iter().zip(toks) {
+                    out_tokens[item_idx] = tok;
+                }
+            }
+        }
+        Ok(out_tokens)
+    }
+
     /// One decode step for several sequences at once: row `i` is `(seq, token)` at that
     /// sequence's next position. Returns the greedy next token per row.
     pub(crate) fn step_seqs(&mut self, items: &[(usize, u32)]) -> Result<(Vec<u32>, f64)> {
@@ -2463,6 +2756,7 @@ impl MetalQwen4Engine {
         }
         let n_layers = self.cfg().n_trunk_layers;
         let split = self.ple_layer.min(n_layers);
+        self.pre_mtp = None;
         // `out_tok[0]` carries the token to embed. Seed it with the first token.
         self.drain_inflight()?;
         Self::write_u32(&self.s.out_tok, 0, &[first_tok]);
@@ -2546,6 +2840,7 @@ impl MetalQwen4Engine {
     /// Drafts `draft_len` greedy tokens with the built-in MTP layer after `cur_tok` (the token
     /// at position `seq_len`). The chain runs in one command buffer.
     pub fn draft_mtp_greedy(&mut self, cur_tok: u32, draft_len: usize) -> Result<Vec<u32>> {
+        self.pre_mtp = None;
         if !self.mtp_on || draft_len == 0 {
             return Ok(Vec::new());
         }
@@ -2593,18 +2888,46 @@ impl MetalQwen4Engine {
         let wts = self.weights.clone();
         let rs = wts.residency_set();
         let prof = self.profiling;
-        let mut cd = begin_cb(&dev, rs, prof, "qwen4_mtp_draft")?;
-        self.enc_draft_chain(&mut cd, &draft, start, k)?;
-        let pd = cd.commit_async()?;
-        self.pending = PendingCommit::default();
-        self.mtp_kv_len = start + 1;
-        let segs = [Seg { seq: 0, r0: 0, len: n, pos }];
-        self.dispatches.set(0);
-        let t_start = Instant::now();
-        let mut ca = begin_cb(&dev, rs, prof, "qwen4_verify_a")?;
-        self.enc_embed(&mut ca, &draft.slice(0, n * 4), n)?;
-        self.enc_layers(&mut ca, 0..split, &segs, n, Mode::Seq)?;
-        let pa = ca.commit_async()?;
+        let mut pre = self.pre_mtp.take();
+        let hit = pre.as_ref().is_some_and(|p| {
+            self.pending.replay.is_none()
+                && p.pos == pos
+                && p.start == start
+                && p.k == k
+                && p.n == n
+                && p.parity == self.seqs[0].parity
+                && p.h_draft_row == self.h_draft_row
+                && p.refresh == self.pending.refresh
+        });
+        let (pd, pa, t_start) = if hit {
+            let p = pre.take().unwrap();
+            if let Some(na) = p.merge_na {
+                let ms = self.s.mtp.as_ref().unwrap();
+                Self::write_u32(&ms.tok, na, &[cur]);
+            }
+            let pd = p.cd.commit_async()?;
+            self.pending = PendingCommit::default();
+            self.mtp_kv_len = start + 1;
+            self.dispatches.set(p.ca_dispatches);
+            let t_start = Instant::now();
+            let pa = p.ca.commit_async()?;
+            (pd, pa, t_start)
+        } else {
+            drop(pre);
+            let mut cd = begin_cb(&dev, rs, prof, "qwen4_mtp_draft")?;
+            self.enc_draft_chain(&mut cd, &draft, start, k)?;
+            let pd = cd.commit_async()?;
+            self.pending = PendingCommit::default();
+            self.mtp_kv_len = start + 1;
+            let segs = [Seg { seq: 0, r0: 0, len: n, pos }];
+            self.dispatches.set(0);
+            let t_start = Instant::now();
+            let mut ca = begin_cb(&dev, rs, prof, "qwen4_verify_a")?;
+            self.enc_embed(&mut ca, &draft.slice(0, n * 4), n)?;
+            self.enc_layers(&mut ca, 0..split, &segs, n, Mode::Seq)?;
+            let pa = ca.commit_async()?;
+            (pd, pa, t_start)
+        };
         let cb = self.enc_verify_tail(&dev, rs, pos, n, n, &h_saved)?;
         // With the gate on, the 1-row tail is encoded too while the draft runs, so a gated step
         // does not wait for the CPU (`LOOPY_QWEN4_SPEC_GATE_PRE`).
@@ -2642,6 +2965,57 @@ impl MetalQwen4Engine {
             cb.commit_async()?
         };
         let t_commit = t_start.elapsed().as_secs_f64() * 1000.0;
+        let next_pos = pos + m;
+        let next_start = next_pos.saturating_sub(1);
+        let kv = m - 1;
+        if self.mtp_preenc
+            && !self.profiling
+            && !self.count_stages
+            && self.spec_log == 0
+            && self.spec_dbg_logits.is_none()
+            && self.spec_dbg_topk.is_none()
+            && next_start + k <= self.seqs[0].kv_cap
+            && next_pos + n <= self.seqs[0].kv_cap
+        {
+            let next_refresh = if kv > 0 { Some((pos, kv)) } else { None };
+            let next_h_row = kv;
+            let saved_parity = self.seqs[0].parity;
+            let saved_pending = std::mem::take(&mut self.pending);
+            let saved_h_row = self.h_draft_row;
+            let saved_disp = self.dispatches.get();
+            self.seqs[0].parity = saved_parity ^ 1;
+            self.pending = PendingCommit { replay: None, refresh: next_refresh };
+            self.h_draft_row = next_h_row;
+            let merge_na = match next_refresh {
+                Some((p, na)) if self.mtp_merge && p + na == next_start && na == next_h_row && na < QWEN4_METAL_MAX_WINDOW => Some(na),
+                _ => None,
+            };
+            let mut next_cd = begin_cb(&dev, rs, prof, "qwen4_mtp_draft")?;
+            self.enc_draft_chain(&mut next_cd, &draft, next_start, k)?;
+            self.dispatches.set(0);
+            let segs = [Seg { seq: 0, r0: 0, len: n, pos: next_pos }];
+            let mut next_ca = begin_cb(&dev, rs, prof, "qwen4_verify_a")?;
+            self.enc_embed(&mut next_ca, &draft.slice(0, n * 4), n)?;
+            self.enc_layers(&mut next_ca, 0..split, &segs, n, Mode::Seq)?;
+            let next_ca_disp = self.dispatches.get();
+            self.pre_mtp = Some(PreEncodedMtp {
+                pos: next_pos,
+                start: next_start,
+                k,
+                n,
+                parity: saved_parity ^ 1,
+                h_draft_row: next_h_row,
+                refresh: next_refresh,
+                merge_na,
+                ca_dispatches: next_ca_disp,
+                cd: next_cd.finish_encoding(),
+                ca: next_ca.finish_encoding(),
+            });
+            self.seqs[0].parity = saved_parity;
+            self.pending = saved_pending;
+            self.h_draft_row = saved_h_row;
+            self.dispatches.set(saved_disp);
+        }
         let (ta, _) = pa.wait()?;
         let (tb, _) = pb.wait()?;
         let t_end = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -2756,6 +3130,7 @@ impl MetalQwen4Engine {
     /// Verify window `[cur_tok, d_1..d_k]` at positions `seq_len..`: greedy next token for every
     /// row, trunk hidden states kept for the MTP refresh and the GDN inputs kept for replay.
     pub fn forward_verify_with_replay(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<ForwardWindowOutput> {
+        self.pre_mtp = None;
         let n = tokens.len();
         let (gpu_ms, wall_ms) = self.run_window(tokens, sampling, n, true)?;
         self.window_output(n, sampling, gpu_ms, wall_ms)

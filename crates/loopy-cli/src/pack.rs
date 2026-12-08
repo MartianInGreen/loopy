@@ -58,6 +58,10 @@ fn layout_kind_name(layout: &PackedLayout) -> &'static str {
         PackedLayout::LoopyMoeQ4_0 { .. } => "LoopyMoeQ4_0",
         PackedLayout::LoopyQ6_K { .. } => "LoopyQ6_K",
         PackedLayout::RouterF16 { .. } => "RouterF16",
+        PackedLayout::Qwen4HcDownStream { .. } => "Qwen4HcDownStream",
+        PackedLayout::Qwen4HcUpColMajor { .. } => "Qwen4HcUpColMajor",
+        PackedLayout::Qwen4MoeGateUpPair { .. } => "Qwen4MoeGateUpPair",
+        PackedLayout::Qwen4MoeDownPacked { .. } => "Qwen4MoeDownPacked",
         PackedLayout::Raw { .. } => "Raw",
     }
 }

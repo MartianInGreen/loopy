@@ -299,6 +299,19 @@ impl<'a> CommandBatch<'a> {
         Ok(())
     }
 
+    /// Finish encoding commands without committing yet, returning a `PreparedCommandBatch` that can
+    /// be committed later with near-zero CPU overhead.
+    pub fn finish_encoding(mut self) -> PreparedCommandBatch {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let cb = self.cb.take().expect("command buffer active");
+        PreparedCommandBatch {
+            cb,
+            profile: std::mem::take(&mut self.profile),
+        }
+    }
+
     /// Submit the command batch asynchronously without blocking the CPU.
     /// Call `PendingCommandBatch::wait()` later to await GPU completion and read timings.
     pub fn commit_async(mut self) -> Result<PendingCommandBatch, MetalError> {
@@ -316,6 +329,25 @@ impl<'a> CommandBatch<'a> {
 
     pub fn commit_and_wait(self) -> Result<(CommandTiming, ProfileReport), MetalError> {
         self.commit_async()?.wait()
+    }
+}
+
+/// Pre-encoded Metal command buffer created via `CommandBatch::finish_encoding` and ready for
+/// immediate submission via `commit_async`.
+pub struct PreparedCommandBatch {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    profile: ProfileReport,
+}
+
+impl PreparedCommandBatch {
+    pub fn commit_async(self) -> Result<PendingCommandBatch, MetalError> {
+        let start_instant = Instant::now();
+        self.cb.commit();
+        Ok(PendingCommandBatch {
+            cb: self.cb,
+            start_instant,
+            profile: self.profile,
+        })
     }
 }
 

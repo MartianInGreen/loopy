@@ -16,8 +16,11 @@ pub use chat_template::{
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{
-    LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC, LOOPY_PACK_PAGE_ALIGN,
-    LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
+    pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major, pack_qwen4_moe_down_expert,
+    pack_qwen4_moe_gate_up_expert, qwen4_moe_body_block_bytes,
+    qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params,
+    qwen4_packed_moe_supported, LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
+    LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
 };
 pub use quant::{
     dequantize_row, dequantize_row_bf16, dequantize_row_f16, dequantize_row_f32,

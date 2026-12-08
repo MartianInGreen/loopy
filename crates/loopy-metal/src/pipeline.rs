@@ -8,7 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues,
-    MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode,
+    MTLLanguageVersion, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode,
 };
 
 use crate::device::MetalDevice;
@@ -251,16 +251,41 @@ impl PipelineCache {
             ShaderSuite::Prefill => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_PREFILL}"),
             ShaderSuite::Assistant => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_ASSISTANT}"),
             ShaderSuite::QuantPacked => format!("{SRC_COMMON}\n{SRC_QUANT}\n{SRC_QUANT_PACKED}"),
-            ShaderSuite::Qwen4Quant => format!("{SRC_COMMON}\n{SRC_QWEN4_QUANT}"),
+            ShaderSuite::Qwen4Quant => {
+                let coherent = std::env::var("LOOPY_QWEN4_HC_COHERENT").is_ok_and(|v| v.trim() == "1");
+                if coherent {
+                    format!("#define LOOPY_COHERENT 1\n{SRC_COMMON}\n{SRC_QWEN4_QUANT}")
+                } else {
+                    format!("{SRC_COMMON}\n{SRC_QWEN4_QUANT}")
+                }
+            }
             ShaderSuite::Qwen4Ops => format!("{SRC_COMMON}\n{SRC_QWEN4_OPS}"),
         }
     }
 
-    /// Qwen4 suites compile without fast math: no reassociation or implicit FMA contraction
-    /// and precise transcendentals, so decode, verify and the CPU reference agree closely and
-    /// the 1-token and n-token variants of a kernel produce the same bits.
-    fn suite_is_precise(suite: ShaderSuite) -> bool {
-        matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops)
+    /// Qwen4 suites compile without fast math by default (`LOOPY_QWEN4_FAST_MATH=0`): no
+    /// reassociation or implicit FMA contraction and precise transcendentals, so decode, verify
+    /// and the CPU reference agree closely and the 1-token and n-token variants produce the same
+    /// bits. `LOOPY_QWEN4_FAST_MATH` values:
+    /// - `0` (default): `(Safe, Precise)` on both
+    /// - `1`: `(Safe, Fast)` on both
+    /// - `2`: `(Fast, Fast)` on both
+    /// - `ops1`: `(Safe, Fast)` on `Qwen4Ops` only
+    /// - `ops2`: `(Fast, Fast)` on `Qwen4Ops` only
+    /// - `quant1`: `(Safe, Fast)` on `Qwen4Quant` only
+    fn suite_math_opts(suite: ShaderSuite) -> (MTLMathMode, MTLMathFloatingPointFunctions) {
+        if !matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops) {
+            return (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast);
+        }
+        let fm = std::env::var("LOOPY_QWEN4_FAST_MATH").unwrap_or_default();
+        match (suite, fm.trim()) {
+            (_, "1") => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast),
+            (_, "2") => (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast),
+            (ShaderSuite::Qwen4Ops, "ops1") => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast),
+            (ShaderSuite::Qwen4Ops, "ops2") => (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast),
+            (ShaderSuite::Qwen4Quant, "quant1") => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast),
+            _ => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise),
+        }
     }
 
     fn get_or_compile_library(
@@ -274,12 +299,13 @@ impl PipelineCache {
         let src = Self::suite_source(suite);
         let ns_src = NSString::from_str(&src);
         let opts = MTLCompileOptions::new();
-        if Self::suite_is_precise(suite) {
-            opts.setMathMode(MTLMathMode::Safe);
-            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
-        } else {
-            opts.setMathMode(MTLMathMode::Fast);
-            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        let (math_mode, fp_funcs) = Self::suite_math_opts(suite);
+        opts.setMathMode(math_mode);
+        opts.setMathFloatingPointFunctions(fp_funcs);
+        if matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops)
+            && std::env::var("LOOPY_QWEN4_HC_COHERENT").is_ok_and(|v| v.trim() == "1")
+        {
+            opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
         }
         let lib = self
             .device

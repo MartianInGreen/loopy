@@ -90,7 +90,8 @@ pub struct Q4qHcParams {
     pub inv_buf: u32,
     /// Rows per half of `q4q_hc_down_xn`.
     pub r: u32,
-    pub _pad: u32,
+    /// `>0`: packed stream-major stride in bytes (`hc_down`), or column-major flag (`1`, `hc_up`).
+    pub stream_stride: u32,
 }
 
 #[repr(C)]
@@ -204,11 +205,18 @@ pub struct Q4qDeqParams {
 // Public argument types
 // ---------------------------------------------------------------------------
 
-/// A raw GGUF weight tensor on the GPU (view starts at the tensor's first block).
+/// A GGUF or repacked weight tensor on the GPU.
 #[derive(Clone, Debug)]
 pub struct Q4Weight {
     pub view: BufferView,
     pub ty: QuantType,
+    pub packed: bool,
+}
+
+impl Q4Weight {
+    pub fn raw(view: BufferView, ty: QuantType) -> Self {
+        Self { view, ty, packed: false }
+    }
 }
 
 /// One matrix of `gemv_multi` / `gemm_prefill`: `out[t * out_stride + r] = (W @ x[t])[r]`.
@@ -271,6 +279,8 @@ pub struct Q4MoeWeights {
     pub ff: u32,
     pub n_experts: u32,
     pub top_k: u32,
+    pub gu_packed: bool,
+    pub down_packed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +343,8 @@ fn check_x(op: &str, x: &BufferView, x_stride: u32) -> Result<(), MetalError> {
 
 fn check_w(op: &str, w: &BufferView, ty: QuantType) -> Result<(), MetalError> {
     let align = match ty {
-        QuantType::F32 | QuantType::Q4K | QuantType::Q5K => 4,
+        QuantType::Q4K | QuantType::Q5K => 16,
+        QuantType::F32 => 4,
         QuantType::BF16 => 8,
         _ => 2,
     };
@@ -367,6 +378,10 @@ pub fn gemm_tile_dims(tile: u32) -> (u32, u32, u32) {
         5 => (32, 128, 256),
         6 => (64, 64, 256),
         7 => (64, 128, 512),
+        8 => (32, 8, 128),
+        9 => (64, 8, 128),
+        10 => (32, 16, 128),
+        11 => (64, 16, 256),
         _ => (32, 32, 128),
     }
 }
@@ -391,6 +406,17 @@ fn gemm_auto_tile(rows: u32, n_tok: u32) -> u32 {
         5
     } else {
         3
+    }
+}
+
+/// Narrow `TN = 8` / `TN = 16` MMA tile for batched decode (`5 <= n_tok <= 16`).
+pub fn gemm_batch_tile(rows: u32, n_tok: u32) -> u32 {
+    if n_tok <= 8 {
+        if rows >= 1024 { 9 } else { 8 }
+    } else if n_tok <= 16 {
+        if rows >= 1024 { 11 } else { 10 }
+    } else {
+        gemm_auto_tile(rows, n_tok)
     }
 }
 
@@ -420,6 +446,9 @@ pub struct Qwen4QuantKernels {
     /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
     /// into threadgroup memory first (function constant 2). `LOOPY_Q4_GRIDC=0` restores the copy.
     pub grid_const: bool,
+    /// Load IQ2_XS / IQ2_S / IQ3_XXS lookup grids from device memory (`buffer(13)`) in MoE kernels
+    /// (`LOOPY_QWEN4_GRID_DEV=1`, sets function constant 6 `Q4Q_EXP3`). Default `false`.
+    pub grid_dev: bool,
     /// The grouped decode MoE kernels size the token group to each expert's entry count and read
     /// the IQ grid from constant memory (function constant 2). Same bits as the fixed 8-token
     /// group. `LOOPY_Q4_GROUPED_FIT=0` restores the fixed group and the threadgroup grid copy.
@@ -431,15 +460,44 @@ pub struct Qwen4QuantKernels {
     /// Bits of experimental, bitwise-equal kernel variants for A/B runs, set as function constants
     /// 3 (bit 0), 1 (bit 1) and 6 (bit 2) on every pipeline of the suite. `LOOPY_Q4_EXP=<bits>`.
     pub exp: u32,
+    dev_grid: BufferView,
 }
 
 impl Qwen4QuantKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
         let grid_const = std::env::var("LOOPY_Q4_GRIDC").map_or(true, |v| v.trim() != "0");
+        let grid_dev = std::env::var("LOOPY_QWEN4_GRID_DEV").is_ok_and(|v| v.trim() == "1");
         let grouped_fit = std::env::var("LOOPY_Q4_GROUPED_FIT").map_or(true, |v| v.trim() != "0");
         let par_epi_min = std::env::var("LOOPY_Q4_PAR_EPI").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8);
-        let exp = std::env::var("LOOPY_Q4_EXP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Self { cache, grid_const, grouped_fit, par_epi_min, exp }
+        let raw_exp: u32 = std::env::var("LOOPY_Q4_EXP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let exp = if grid_dev { raw_exp | 4 } else { raw_exp };
+        let dev_grid_bytes = 3328 * 4;
+        let dev_grid = cache
+            .device()
+            .alloc_shared_zeroed(dev_grid_bytes, Some("q4q_dev_grid"))
+            .expect("allocate q4q_dev_grid")
+            .full_view();
+        {
+            let key = PipelineKey {
+                suite: ShaderSuite::Qwen4Quant,
+                fn_name: "q4q_init_dev_grids",
+                quant_type: QuantType::F32,
+                quant_type_2: QuantType::F32,
+                n_tok: 1,
+                is_swa: exp & 1 != 0,
+                k_eq_v: exp & 2 != 0,
+                separate_gu: exp & 4 != 0,
+                ..Default::default()
+            };
+            let pso = cache.get_pipeline(key).expect("compile q4q_init_dev_grids");
+            let cmd = CommandBatch::begin(cache.device(), None, Some("q4q_init_dev_grids"))
+                .expect("begin q4q_init_dev_grids");
+            cmd.set_pipeline(&pso);
+            cmd.set_view(0, &dev_grid);
+            cmd.dispatch_threadgroups([13, 1, 1], [256, 1, 1]);
+            cmd.commit_and_wait().expect("commit q4q_init_dev_grids");
+        }
+        Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, dev_grid }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -464,13 +522,27 @@ impl Qwen4QuantKernels {
         qt2: QuantType,
         n_tok_key: u32,
     ) -> Result<(), MetalError> {
-        let pso = self.cache.get_pipeline(self.key(fn_name, qt, qt2, n_tok_key))?;
+        self.bind_packed(cmd, fn_name, qt, qt2, n_tok_key, false)
+    }
+
+    fn bind_packed(
+        &self,
+        cmd: &CommandBatch<'_>,
+        fn_name: &'static str,
+        qt: QuantType,
+        qt2: QuantType,
+        n_tok_key: u32,
+        packed: bool,
+    ) -> Result<(), MetalError> {
+        let mut key = self.key(fn_name, qt, qt2, n_tok_key);
+        key.indirect_pos = packed;
+        let pso = self.cache.get_pipeline(key)?;
         cmd.set_pipeline(&pso);
         Ok(())
     }
 
     /// `bind` with function constant 2 (`FC_FP16_ACC`, the kernel's variant switch) set.
-    fn bind_fc2(
+    fn bind_fc2_packed(
         &self,
         cmd: &CommandBatch<'_>,
         fn_name: &'static str,
@@ -478,9 +550,11 @@ impl Qwen4QuantKernels {
         qt2: QuantType,
         n_tok_key: u32,
         fc2: bool,
+        packed: bool,
     ) -> Result<(), MetalError> {
         let mut key = self.key(fn_name, qt, qt2, n_tok_key);
         key.fp16_acc = fc2;
+        key.indirect_pos = packed;
         let pso = self.cache.get_pipeline(key)?;
         cmd.set_pipeline(&pso);
         Ok(())
@@ -510,9 +584,9 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
-    /// Threadgroup bytes of the grid slot: none when the kernel reads the grid from constant memory.
+    /// Threadgroup bytes of the grid slot: none when the kernel reads the grid from constant or device memory.
     fn moe_grid_bytes(&self, ty: QuantType) -> usize {
-        if self.grid_const {
+        if self.grid_const || self.grid_dev {
             16
         } else {
             grid_bytes(ty)
@@ -528,23 +602,35 @@ impl Qwen4QuantKernels {
             }
             for t in [Q5K, Q6K, Q4K] {
                 self.cache.get_pipeline(self.key("q4q_hc_down", t, t, nk))?;
+                self.cache.get_pipeline(self.key("q4q_hc_down_pf_split", t, t, 16))?;
+                self.cache.get_pipeline(self.key("q4q_hc_down_pf_split", t, t, 32))?;
                 self.cache.get_pipeline(self.key("q4q_hc_up_collapse", t, t, nk))?;
             }
+            self.cache.get_pipeline(self.key("q4q_hc_down_pf_reduce", F32, F32, 1))?;
             self.cache.get_pipeline(self.key("q4q_lm_head_argmax_s1", Q6K, Q6K, nk))?;
         }
         for (gu, dn, sh) in [(IQ2XS, IQ2S, Q6K), (IQ2S, IQ3XXS, Q6K), (Q4K, Q4K, Q4K)] {
-            let mut k = self.key("q4q_moe_gate_up", gu, sh, 1);
-            k.fp16_acc = self.grid_const;
-            self.cache.get_pipeline(k)?;
-            let mut k = self.key("q4q_moe_gate_up_grouped", gu, sh, 2);
-            k.fp16_acc = self.grouped_fit;
-            self.cache.get_pipeline(k)?;
-            let mut k = self.key("q4q_moe_down_combine", dn, sh, 1);
-            k.fp16_acc = self.grid_const;
-            self.cache.get_pipeline(k)?;
-            let mut k = self.key("q4q_moe_down_grouped", dn, sh, 2);
-            k.fp16_acc = self.grouped_fit;
-            self.cache.get_pipeline(k)?;
+            for packed in [false, true] {
+                if packed && matches!(gu, Q4K) {
+                    continue;
+                }
+                let mut k = self.key("q4q_moe_gate_up", gu, sh, 1);
+                k.fp16_acc = self.grid_const;
+                k.indirect_pos = packed;
+                self.cache.get_pipeline(k)?;
+                let mut k = self.key("q4q_moe_gate_up_grouped", gu, sh, 2);
+                k.fp16_acc = self.grouped_fit;
+                k.indirect_pos = packed;
+                self.cache.get_pipeline(k)?;
+                let mut k = self.key("q4q_moe_down_combine", dn, sh, 1);
+                k.fp16_acc = self.grid_const;
+                k.indirect_pos = packed;
+                self.cache.get_pipeline(k)?;
+                let mut k = self.key("q4q_moe_down_grouped", dn, sh, 2);
+                k.fp16_acc = self.grouped_fit;
+                k.indirect_pos = packed;
+                self.cache.get_pipeline(k)?;
+            }
         }
         Ok(())
     }
@@ -675,6 +761,23 @@ impl Qwen4QuantKernels {
         })
     }
 
+    fn set_hc_down_layout(p: &mut Q4qHcParams, w_down: &Q4Weight, n_out: u32, shape: &Q4HcShape) {
+        p.n_out = n_out;
+        if w_down.packed {
+            let stream_rb = row_bytes(w_down.ty, shape.d);
+            p.row_bytes = stream_rb;
+            p.stream_stride = (n_out * stream_rb).div_ceil(64) * 64;
+        } else {
+            p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
+            p.stream_stride = 0;
+        }
+    }
+
+    fn set_hc_up_layout(p: &mut Q4qHcParams, w_up: &Q4Weight, shape: &Q4HcShape) {
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.stream_stride = u32::from(w_up.packed);
+    }
+
     /// `hc_li[t][r] = (1/hc) * (W_down @ GroupedRMSNorm(res_hc[t]))[r]` for `r < n_out`.
     pub fn hc_down(
         &self,
@@ -712,8 +815,7 @@ impl Qwen4QuantKernels {
         }
         let mut p = Self::hc_params(shape, n_tok)?;
         let cols = shape.n_streams * shape.d;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, cols);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         p.ks = ks_for(n_out, cols, HC_DOWN_R);
         let rows_per_tg = HC_DOWN_R * (8 / p.ks);
         self.bind(cmd, "q4q_hc_down", w_down.ty, w_down.ty, n_tok_key(n_tok))?;
@@ -771,7 +873,7 @@ impl Qwen4QuantKernels {
             return Err(invalid("hc_up_collapse: n_tok == 0".into()));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         p.ks = 1;
         if shape.d % HC_UP_COLS_PER_TG != 0 {
@@ -846,8 +948,7 @@ impl Qwen4QuantKernels {
         }
         let mut p = Self::hc_params(shape, n_tok)?;
         let cols = shape.n_streams * shape.d;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, cols);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         // Same block split as hc_down, so every row gets the same reduction order.
         p.ks = ks_for(n_out, cols, HC_DOWN_R);
         p.r = rows_per_half;
@@ -883,7 +984,7 @@ impl Qwen4QuantKernels {
             return Err(invalid(format!("hc_up_xn: n_tok={n_tok} d={}", shape.d)));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         p.ks = 1;
         self.bind_fc27(cmd, "q4q_hc_up_xn", w_up.ty, w_up.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
@@ -927,9 +1028,7 @@ impl Qwen4QuantKernels {
         if part.len < (n_tok * 4 * shape.hc_li_stride) as usize * 4 || inv_out.len < n_tok as usize * 16 {
             return Err(invalid("hcs_down: short part/inv buffers".into()));
         }
-        let cols = shape.n_streams * shape.d;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, cols);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         p.ks = ks;
         p.r = rows_per_half;
         let rows_per_tg = rows_per_half * (8 / ks);
@@ -996,15 +1095,13 @@ impl Qwen4QuantKernels {
         if shape.d % (4 * HC_UP_COLS_PER_TG) != 0 || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
             return Err(invalid(format!("hcs_fused: d={} n_out={n_out}", shape.d)));
         }
-        let cols = shape.n_streams * shape.d;
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, cols);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         p.ks = ks;
         p.r = rows_per_half;
         let mut pu = Self::hc_params(shape, n_tok)?;
         pu.n_out = n_out;
-        pu.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut pu, w_up, shape);
         pu.out_stride = cur_stride;
         pu.ks = 1;
         pu.r = up_cols;
@@ -1071,9 +1168,7 @@ impl Qwen4QuantKernels {
         {
             return Err(invalid("hcs_down_fin: short part/inv/lo/hc_li/sync buffers".into()));
         }
-        let cols = shape.n_streams * shape.d;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, cols);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         p.ks = ks;
         p.r = rows_per_half;
         let rows_per_tg = rows_per_half * (8 / ks);
@@ -1119,7 +1214,7 @@ impl Qwen4QuantKernels {
         }
         Self::check_up_cols("hcs_up_lo", up_cols, n_tok)?;
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         p.ks = 1;
         p.r = up_cols;
@@ -1164,7 +1259,7 @@ impl Qwen4QuantKernels {
         Self::check_up_cols("hcs_up", up_cols, n_tok)?;
         let mut p = Self::hc_params(shape, n_tok)?;
         p.n_out = n_out;
-        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         p.ks = 1;
         p.r = up_cols;
@@ -1295,6 +1390,15 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    fn packed_ggml_ty(ty: QuantType) -> Result<loopy_gguf::GgmlType, MetalError> {
+        match ty {
+            QuantType::IQ2XS => Ok(loopy_gguf::GgmlType::IQ2_XS),
+            QuantType::IQ2S => Ok(loopy_gguf::GgmlType::IQ2_S),
+            QuantType::IQ3XXS => Ok(loopy_gguf::GgmlType::IQ3_XXS),
+            _ => Err(invalid(format!("packed MoE only supports IQ2XS/IQ2S/IQ3XXS, got {ty:?}"))),
+        }
+    }
+
     fn moe_params(w: &Q4MoeWeights, cur_stride: u32, n_tok: u32) -> Result<Q4qMoeParams, MetalError> {
         check_ty("moe", w.gu_ty)?;
         check_ty("moe", w.down_ty)?;
@@ -1307,18 +1411,46 @@ impl Qwen4QuantKernels {
         if w.d % 128 != 0 || w.ff % 32 != 0 {
             return Err(invalid("moe: d % 128 and ff % 32 must be 0".into()));
         }
+        check_w("moe gate_exps", &w.gate_exps, w.gu_ty)?;
+        check_w("moe up_exps", &w.up_exps, w.gu_ty)?;
+        check_w("moe down_exps", &w.down_exps, w.down_ty)?;
+        check_w("moe sh_gate", &w.sh_gate, w.sh_ty)?;
+        check_w("moe sh_up", &w.sh_up, w.sh_ty)?;
+        check_w("moe sh_down", &w.sh_down, w.sh_ty)?;
         let gu_rb = row_bytes(w.gu_ty, w.d);
         let dn_rb = row_bytes(w.down_ty, w.ff);
+        let gu_expert_stride = if w.gu_packed {
+            if w.gate_exps.offset % 16 != 0 {
+                return Err(invalid("moe packed gate_exps must be 16-byte aligned".into()));
+            }
+            let ggml_ty = Self::packed_ggml_ty(w.gu_ty)?;
+            loopy_gguf::qwen4_moe_gu_packed_layout_params(ggml_ty, w.ff as usize, w.d as usize)
+                .ok_or_else(|| invalid("invalid packed MoE gate/up shape".into()))?
+                .2 as u32
+        } else {
+            gu_rb * w.ff
+        };
+        let down_expert_stride = if w.down_packed {
+            if w.down_exps.offset % 16 != 0 {
+                return Err(invalid("moe packed down_exps must be 16-byte aligned".into()));
+            }
+            let ggml_ty = Self::packed_ggml_ty(w.down_ty)?;
+            loopy_gguf::qwen4_moe_down_packed_layout_params(ggml_ty, w.d as usize, w.ff as usize)
+                .ok_or_else(|| invalid("invalid packed MoE down shape".into()))?
+                .2 as u32
+        } else {
+            dn_rb * w.d
+        };
         Ok(Q4qMoeParams {
             n_tok,
             d: w.d,
             ff: w.ff,
             top_k: w.top_k,
             gu_row_bytes: gu_rb,
-            gu_expert_stride: gu_rb * w.ff,
+            gu_expert_stride,
             sh_gu_row_bytes: row_bytes(w.sh_ty, w.d),
             down_row_bytes: dn_rb,
-            down_expert_stride: dn_rb * w.d,
+            down_expert_stride,
             sh_down_row_bytes: row_bytes(w.sh_ty, w.ff),
             x_stride: cur_stride,
             ..Default::default()
@@ -1366,10 +1498,11 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         check_x("moe_gate_up", cur, cur_stride)?;
         let p = Self::moe_params(w, cur_stride, n_tok)?;
-        self.bind_fc2(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_gate_up", w.gu_ty, w.sh_ty, 1, self.grid_const, w.gu_packed)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, topk_ids);
         cmd.set_bytes(9, &p);
+        cmd.set_view(13, &self.dev_grid);
         cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
         cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
         Ok(())
@@ -1397,14 +1530,51 @@ impl Qwen4QuantKernels {
             return Err(invalid(format!("moe_gate_up_route: n_experts={}", w.n_experts)));
         }
         let p = Self::moe_params(w, cur_stride, n_tok)?;
-        self.bind_fc2(cmd, "q4q_moe_gate_up_route", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_gate_up_route", w.gu_ty, w.sh_ty, 1, self.grid_const, w.gu_packed)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, logits);
         cmd.set_bytes(9, &p);
         cmd.set_view(10, topk_ids);
         cmd.set_view(11, topk_w);
+        cmd.set_view(13, &self.dev_grid);
         cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
         cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
+        Ok(())
+    }
+
+    /// Paired 2-token `moe_gate_up_route`: deduplicates the shared expert and any overlapping routed
+    /// experts between tokens 0 and 1, emitting bit-identical outputs to `moe_gate_up_route(..., 2)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_route_pair(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        logits: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_gate_up_route_pair", cur, cur_stride)?;
+        if n_tok != 2 {
+            return Err(invalid(format!("moe_gate_up_route_pair: n_tok={n_tok} (expected 2)")));
+        }
+        if w.n_experts != 256 {
+            return Err(invalid(format!("moe_gate_up_route_pair: n_experts={}", w.n_experts)));
+        }
+        let p = Self::moe_params(w, cur_stride, 2)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_gate_up_route_pair", w.gu_ty, w.sh_ty, 1, self.grid_const, w.gu_packed)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, logits);
+        cmd.set_bytes(9, &p);
+        cmd.set_view(10, topk_ids);
+        cmd.set_view(11, topk_w);
+        cmd.set_view(13, &self.dev_grid);
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, 2], TPG);
         Ok(())
     }
 
@@ -1427,11 +1597,12 @@ impl Qwen4QuantKernels {
         }
         let p = Self::moe_params(w, cur_stride, n_tok)?;
         let max_slots = (w.top_k * n_tok).min(256) + 1;
-        self.bind_fc2(cmd, "q4q_moe_gate_up_grouped", w.gu_ty, w.sh_ty, 2, self.grouped_fit)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_gate_up_grouped", w.gu_ty, w.sh_ty, 2, self.grouped_fit, w.gu_packed)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, plan);
         cmd.set_bytes(9, &p);
-        cmd.set_threadgroup_memory(0, if self.grouped_fit { 16 } else { grid_bytes(w.gu_ty) });
+        cmd.set_view(13, &self.dev_grid);
+        cmd.set_threadgroup_memory(0, if self.grouped_fit || self.grid_dev { 16 } else { grid_bytes(w.gu_ty) });
         cmd.dispatch_threadgroups([w.ff / 16, max_slots, 1], TPG);
         Ok(())
     }
@@ -1454,7 +1625,7 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         let mut p = Self::moe_params(w, 0, n_tok)?;
         Self::set_hc(&mut p, shape);
-        self.bind_fc2(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1, self.grid_const)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_down_combine", w.down_ty, w.sh_ty, 1, self.grid_const, w.down_packed)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
@@ -1464,8 +1635,45 @@ impl Qwen4QuantKernels {
         cmd.set_view(6, res_hc);
         cmd.set_view(7, hc_li);
         cmd.set_bytes(8, &p);
+        cmd.set_view(13, &self.dev_grid);
         cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.down_ty));
         cmd.dispatch_threadgroups([w.d / 16, n_tok, 1], TPG);
+        Ok(())
+    }
+
+    /// Paired 2-token down + combine: reads shared expert and overlapping routed experts once while
+    /// preserving per-token rank summation order (`n_tok == 2`). Bit-identical to `moe_down_combine(..., 2)`.
+    pub fn moe_down_combine_pair(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        moe_inter: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        sh_gate: &BufferView,
+        res_hc: &BufferView,
+        hc_li: &BufferView,
+        shape: &Q4HcShape,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok != 2 {
+            return Err(invalid(format!("moe_down_combine_pair: n_tok={n_tok} (expected 2)")));
+        }
+        let mut p = Self::moe_params(w, 0, 2)?;
+        Self::set_hc(&mut p, shape);
+        self.bind_fc2_packed(cmd, "q4q_moe_down_combine_pair", w.down_ty, w.sh_ty, 1, self.grid_const, w.down_packed)?;
+        cmd.set_view(0, &w.down_exps);
+        cmd.set_view(1, &w.sh_down);
+        cmd.set_view(2, moe_inter);
+        cmd.set_view(3, topk_ids);
+        cmd.set_view(4, topk_w);
+        cmd.set_view(5, sh_gate);
+        cmd.set_view(6, res_hc);
+        cmd.set_view(7, hc_li);
+        cmd.set_bytes(8, &p);
+        cmd.set_view(13, &self.dev_grid);
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.down_ty));
+        cmd.dispatch_threadgroups([w.d / 16, 1, 1], TPG);
         Ok(())
     }
 
@@ -1485,14 +1693,15 @@ impl Qwen4QuantKernels {
         }
         let p = Self::moe_params(w, 0, n_tok)?;
         let max_slots = (w.top_k * n_tok).min(256) + 1;
-        self.bind_fc2(cmd, "q4q_moe_down_grouped", w.down_ty, w.sh_ty, 2, self.grouped_fit)?;
+        self.bind_fc2_packed(cmd, "q4q_moe_down_grouped", w.down_ty, w.sh_ty, 2, self.grouped_fit, w.down_packed)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
         cmd.set_view(3, plan);
         cmd.set_view(4, ys);
         cmd.set_bytes(5, &p);
-        cmd.set_threadgroup_memory(0, if self.grouped_fit { 16 } else { grid_bytes(w.down_ty) });
+        cmd.set_view(13, &self.dev_grid);
+        cmd.set_threadgroup_memory(0, if self.grouped_fit || self.grid_dev { 16 } else { grid_bytes(w.down_ty) });
         cmd.dispatch_threadgroups([w.d / 16, max_slots, 1], TPG);
         Ok(())
     }
@@ -1662,6 +1871,21 @@ impl Qwen4QuantKernels {
         self.gemm_prefill_tiled(cmd, mat, x, x_stride, n_tok, epi, tile)
     }
 
+    /// `out[t][r] = W @ x[t]` for batched decode (`n_tok <= 16`) using narrow `TN = 8` / `TN = 16`
+    /// `simdgroup_float8x8` MMA tiles (`8..=11`).
+    pub fn gemm_batch(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mat: &Q4Mat,
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        epi: &Q4Epilogue,
+    ) -> Result<(), MetalError> {
+        let tile = gemm_tile_override().unwrap_or_else(|| gemm_batch_tile(mat.rows, n_tok));
+        self.gemm_prefill_tiled(cmd, mat, x, x_stride, n_tok, epi, tile)
+    }
+
     /// `gemm_prefill` with an explicit tile: 0 = the original 32x32 kernel, otherwise
     /// `q4q_gemm_pf` with the shape of `gemm_tile_dims`. Every tile gives the same bits.
     pub fn gemm_prefill_tiled(
@@ -1760,8 +1984,7 @@ impl Qwen4QuantKernels {
             return Err(invalid(format!("hc_down_narrow: tm={tm}")));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         self.bind(cmd, "q4q_hc_down_narrow", w_down.ty, w_down.ty, tm)?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, res_hc);
@@ -1791,8 +2014,7 @@ impl Qwen4QuantKernels {
         check_ty("hc_down_prefill", w_down.ty)?;
         check_w("hc_down_prefill", &w_down.view, w_down.ty)?;
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.n_out = n_out;
-        p.row_bytes = row_bytes(w_down.ty, shape.n_streams * shape.d);
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
         self.bind(cmd, "q4q_hc_down_prefill", w_down.ty, w_down.ty, 1)?;
         cmd.set_view(0, &w_down.view);
         cmd.set_view(1, res_hc);
@@ -1802,6 +2024,56 @@ impl Qwen4QuantKernels {
         cmd.set_bytes(5, &p);
         cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
         cmd.dispatch_threadgroups([n_out.div_ceil(Q4Q_GEMM_TILE), n_tok.div_ceil(Q4Q_GEMM_TILE), 1], TPG);
+        Ok(())
+    }
+
+    /// Stream-split prefill `hc_down`: 4x more threadgroups by computing each of the 4 streams
+    /// (`K = d`) in parallel into `part` (`[4][n_tok][hc_li_stride]` floats), followed by
+    /// `q4q_hc_down_pf_reduce` into `hc_li`. `tm` is `16` or `32`.
+    pub fn hc_down_pf_split(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        inv: &BufferView,
+        w_down: &Q4Weight,
+        part: &BufferView,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        tm: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hc_down_pf_split", w_down.ty)?;
+        check_w("hc_down_pf_split", &w_down.view, w_down.ty)?;
+        if tm != 16 && tm != 32 {
+            return Err(invalid(format!("hc_down_pf_split: tm={tm}")));
+        }
+        if shape.n_streams != 4 {
+            return Err(invalid(format!("hc_down_pf_split: n_streams={} != 4", shape.n_streams)));
+        }
+        let mut p = Self::hc_params(shape, n_tok)?;
+        Self::set_hc_down_layout(&mut p, w_down, n_out, shape);
+        let need_part = (4 * n_tok * shape.hc_li_stride) as usize * 4;
+        if part.len < need_part {
+            return Err(invalid(format!("hc_down_pf_split: part view {} < {need_part}", part.len)));
+        }
+        self.bind(cmd, "q4q_hc_down_pf_split", w_down.ty, w_down.ty, tm)?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, inv);
+        cmd.set_view(4, part);
+        cmd.set_bytes(5, &p);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.set_threadgroup_memory(1, 4 * (tm as usize * 32 + 32 * 32));
+        cmd.dispatch_threadgroups([n_out.div_ceil(tm), n_tok.div_ceil(32), 4], TPG);
+        cmd.memory_barrier_buffers();
+        self.bind(cmd, "q4q_hc_down_pf_reduce", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, part);
+        cmd.set_view(1, hc_li);
+        cmd.set_bytes(2, &p);
+        cmd.dispatch_threadgroups([n_out.div_ceil(128), n_tok, 1], TPG);
         Ok(())
     }
 
@@ -1822,7 +2094,7 @@ impl Qwen4QuantKernels {
         check_ty("hc_up_collapse_prefill", w_up.ty)?;
         check_w("hc_up_collapse_prefill", &w_up.view, w_up.ty)?;
         let mut p = Self::hc_params(shape, n_tok)?;
-        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         if shape.d % 8 != 0 {
             return Err(invalid("hc_up_collapse_prefill: d % 8 != 0".into()));
@@ -1889,7 +2161,7 @@ impl Qwen4QuantKernels {
         check_x("moe_prefill_gate_up", cur, cur_stride)?;
         let max_tiles = Self::moe_prefill_max_tiles(n_tok, w.top_k);
         let p = Q4qMoePfParams { m: Self::moe_params(w, cur_stride, n_tok)?, max_tiles, _pad: [0; 3] };
-        self.bind(cmd, "q4q_moe_prefill_gate_up", w.gu_ty, w.sh_ty, 1)?;
+        self.bind_packed(cmd, "q4q_moe_prefill_gate_up", w.gu_ty, w.sh_ty, 1, w.gu_packed)?;
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, plan);
         cmd.set_bytes(9, &p);
@@ -1910,7 +2182,7 @@ impl Qwen4QuantKernels {
     ) -> Result<(), MetalError> {
         let max_tiles = Self::moe_prefill_max_tiles(n_tok, w.top_k);
         let p = Q4qMoePfParams { m: Self::moe_params(w, 0, n_tok)?, max_tiles, _pad: [0; 3] };
-        self.bind(cmd, "q4q_moe_prefill_down", w.down_ty, w.sh_ty, 1)?;
+        self.bind_packed(cmd, "q4q_moe_prefill_down", w.down_ty, w.sh_ty, 1, w.down_packed)?;
         cmd.set_view(0, &w.down_exps);
         cmd.set_view(1, &w.sh_down);
         cmd.set_view(2, moe_inter);
@@ -2001,15 +2273,31 @@ impl Qwen4QuantKernels {
         let p = Q4qMoe2Params { m: Self::moe_params(w, cur_stride, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
         for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8), (4, 64)] {
             if tn == 0 {
-                self.bind(cmd, "q4q_moe2_gate_up_gemv", w.gu_ty, w.sh_ty, n_tok_key(gv_nt))?;
+                self.bind_fc2_packed(
+                    cmd,
+                    "q4q_moe2_gate_up_gemv",
+                    w.gu_ty,
+                    w.sh_ty,
+                    n_tok_key(gv_nt),
+                    self.grid_const,
+                    w.gu_packed,
+                )?;
+                cmd.set_view(13, &self.dev_grid);
             } else {
-                self.bind(cmd, "q4q_moe2_gate_up", w.gu_ty, w.sh_ty, tn)?;
+                self.bind_packed(cmd, "q4q_moe2_gate_up", w.gu_ty, w.sh_ty, tn, w.gu_packed)?;
                 cmd.set_threadgroup_memory(1, 4 * (2 * 32 * 32 + tn as usize * 32));
             }
             self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
             cmd.set_view(6, plan);
             cmd.set_bytes(9, &p);
-            cmd.set_threadgroup_memory(0, grid_bytes(w.gu_ty).max(grid_bytes(w.sh_ty)));
+            cmd.set_threadgroup_memory(
+                0,
+                if tn == 0 && (self.grid_const || self.grid_dev) {
+                    16
+                } else {
+                    grid_bytes(w.gu_ty).max(grid_bytes(w.sh_ty))
+                },
+            );
             let tpg = if tn == 64 { [256, 1, 1] } else { TPG };
             cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, i), tpg);
         }
@@ -2031,9 +2319,18 @@ impl Qwen4QuantKernels {
         let p = Q4qMoe2Params { m: Self::moe_params(w, 0, n_tok)?, max32: Self::moe2_max32(n_tok, w.top_k), _pad: [0; 3] };
         for (i, tn) in [(0usize, 0u32), (1, 32), (2, 16), (3, 8), (4, 64)] {
             if tn == 0 {
-                self.bind(cmd, "q4q_moe2_down_gemv", w.down_ty, w.sh_ty, n_tok_key(gv_nt))?;
+                self.bind_fc2_packed(
+                    cmd,
+                    "q4q_moe2_down_gemv",
+                    w.down_ty,
+                    w.sh_ty,
+                    n_tok_key(gv_nt),
+                    self.grid_const,
+                    w.down_packed,
+                )?;
+                cmd.set_view(13, &self.dev_grid);
             } else {
-                self.bind(cmd, "q4q_moe2_down", w.down_ty, w.sh_ty, tn)?;
+                self.bind_packed(cmd, "q4q_moe2_down", w.down_ty, w.sh_ty, tn, w.down_packed)?;
                 cmd.set_threadgroup_memory(1, 4 * (32 * 32 + tn as usize * 32).max(32 * tn as usize));
             }
             cmd.set_view(0, &w.down_exps);
@@ -2042,7 +2339,14 @@ impl Qwen4QuantKernels {
             cmd.set_view(3, plan);
             cmd.set_view(4, ys);
             cmd.set_bytes(5, &p);
-            cmd.set_threadgroup_memory(0, grid_bytes(w.down_ty).max(grid_bytes(w.sh_ty)));
+            cmd.set_threadgroup_memory(
+                0,
+                if tn == 0 && (self.grid_const || self.grid_dev) {
+                    16
+                } else {
+                    grid_bytes(w.down_ty).max(grid_bytes(w.sh_ty))
+                },
+            );
             cmd.dispatch_indirect(&plan.buffer, Self::moe2_args(plan, 5 + i), TPG);
         }
         Ok(())

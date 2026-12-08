@@ -8,7 +8,11 @@
 use std::sync::Arc;
 
 use half::{bf16, f16};
-use loopy_gguf::{dequantize_row, GgmlType, GgufFile};
+use loopy_gguf::{
+    dequantize_row, pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major,
+    pack_qwen4_moe_down_expert, pack_qwen4_moe_gate_up_expert,
+    qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params, GgmlType, GgufFile,
+};
 use loopy_metal::qwen4_quant::*;
 use loopy_metal::{BufferView, CommandBatch, MetalDevice, PipelineCache, QuantType};
 
@@ -207,7 +211,7 @@ fn dequant_rows_bit_exact_all_types() {
         let wv = c.bytes(&w);
         let out = c.zeros(rows * cols * 4);
         c.run(|cmd| {
-            c.k.dequant_rows(cmd, &Q4Weight { view: wv.clone(), ty }, rows as u32, cols as u32, &out).unwrap()
+            c.k.dequant_rows(cmd, &Q4Weight::raw(wv.clone(), ty), rows as u32, cols as u32, &out).unwrap()
         });
         let got = read_f32(&out, rows * cols);
         assert_bits_eq(&got, &want, &format!("dequant {ty:?}"));
@@ -412,10 +416,10 @@ fn hc_down_and_up_collapse() {
             let hc_li = c.zeros(n_tok * 260 * 4);
             let cur = c.zeros(n_tok * d * 4);
             c.run(|cmd| {
-                c.k.hc_down(cmd, &resv, &nwv, &Q4Weight { view: wdv.clone(), ty }, &hc_li, n_out as u32, &shape, n_tok as u32)
+                c.k.hc_down(cmd, &resv, &nwv, &Q4Weight::raw(wdv.clone(), ty), &hc_li, n_out as u32, &shape, n_tok as u32)
                     .unwrap();
                 cmd.memory_barrier_buffers();
-                c.k.hc_up_collapse(cmd, &resv, &nwv, &hc_li, &Q4Weight { view: wuv.clone(), ty }, &cur, d as u32, &shape, n_tok as u32)
+                c.k.hc_up_collapse(cmd, &resv, &nwv, &hc_li, &Q4Weight::raw(wuv.clone(), ty), &cur, d as u32, &shape, n_tok as u32)
                     .unwrap();
             });
             (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d))
@@ -437,10 +441,10 @@ fn hc_down_and_up_collapse() {
             for (vn, kv) in &variants {
             let (hc_li, cur, inv) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16));
             c.run(|cmd| {
-                let wd = Q4Weight { view: wdv.clone(), ty };
+                let wd = Q4Weight::raw(wdv.clone(), ty);
                 kv.hc_down_inv(cmd, &resv, &nwv, &wd, &hc_li, n_out as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
                 cmd.memory_barrier_buffers();
-                let wu = Q4Weight { view: wuv.clone(), ty };
+                let wu = Q4Weight::raw(wuv.clone(), ty);
                 kv.hc_up_collapse_inv(cmd, &resv, &nwv, &hc_li, &wu, &cur, d as u32, &shape, n_tok as u32, Some(&inv)).unwrap();
             });
             let (li_n, cur_n) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
@@ -456,10 +460,10 @@ fn hc_down_and_up_collapse() {
                 c.run(|cmd| {
                     kv.hc_norm(cmd, &resv, &nwv, &xn, &inv, &shape, n_tok as u32).unwrap();
                     cmd.memory_barrier_buffers();
-                    let wd = Q4Weight { view: wdv.clone(), ty };
+                    let wd = Q4Weight::raw(wdv.clone(), ty);
                     kv.hc_down_xn(cmd, &xn, &wd, &hc_li, &lo, n_out as u32, &shape, n_tok as u32, rph).unwrap();
                     cmd.memory_barrier_buffers();
-                    let wu = Q4Weight { view: wuv.clone(), ty };
+                    let wu = Q4Weight::raw(wuv.clone(), ty);
                     kv.hc_up_xn(cmd, &xn, &lo, &wu, &cur, d as u32, &shape, n_tok as u32).unwrap();
                 });
                 let (li_x, cur_x) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
@@ -521,8 +525,8 @@ fn hc_split_by_stream() {
         let t_max = 16usize;
         let res: Vec<f32> = Rng::new(20).vec(t_max * hc_dim, 3.0);
         let (wdv, wuv, nwv) = (c.bytes(&wdn), c.bytes(&wup), c.f32s(&nw));
-        let wd = Q4Weight { view: wdv.clone(), ty };
-        let wu = Q4Weight { view: wuv.clone(), ty };
+        let wd = Q4Weight::raw(wdv.clone(), ty);
+        let wu = Q4Weight::raw(wuv.clone(), ty);
         // Reference inverse RMS from hc_down_inv.
         let inv_ref = {
             let resv = c.f32s(&res);
@@ -640,8 +644,8 @@ fn hc_prefill_matches_decode() {
     let (li_d, cur_d) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
     let (li_p, cur_p, cur_x) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * d * 4));
     let inv = c.zeros(n_tok * 16);
-    let wd = Q4Weight { view: wdv, ty };
-    let wu = Q4Weight { view: wuv, ty };
+    let wd = Q4Weight::raw(wdv, ty);
+    let wu = Q4Weight::raw(wuv, ty);
     c.run(|cmd| {
         c.k.hc_down(cmd, &resv, &nwv, &wd, &li_d, n_out as u32, &shape, n_tok as u32).unwrap();
         c.k.hc_rms(cmd, &resv, &inv, &shape, n_tok as u32).unwrap();
@@ -675,6 +679,29 @@ fn hc_prefill_matches_decode() {
         let li_n = c.zeros(n_tok * 260 * 4);
         c.run(|cmd| c.k.hc_down_narrow(cmd, &resv, &nwv, &inv, &wd, &li_n, n_out as u32, &shape, n_tok as u32, tm).unwrap());
         assert_bits_eq(&read_f32(&li_n, n_tok * 260), &b, &format!("hc_down_narrow tm{tm}"));
+    }
+    // Stream-split prefill matches hc_down / hc_down_prefill closely for n_tok = 40, 128, 512.
+    for &(nt, tm) in &[(40usize, 16u32), (128, 32), (512, 32)] {
+        let res_nt = Rng::new(710 + nt as u64).vec(nt * hc_dim, 3.0);
+        let res_nv = c.f32s(&res_nt);
+        let inv_nt = c.zeros(nt * 16);
+        let li_pf = c.zeros(nt * 260 * 4);
+        let li_sp = c.zeros(nt * 260 * 4);
+        let part_sp = c.zeros(4 * nt * 260 * 4);
+        c.run(|cmd| {
+            c.k.hc_rms(cmd, &res_nv, &inv_nt, &shape, nt as u32).unwrap();
+            cmd.memory_barrier_buffers();
+            c.k.hc_down_prefill(cmd, &res_nv, &nwv, &inv_nt, &wd, &li_pf, n_out as u32, &shape, nt as u32).unwrap();
+            c.k.hc_down_pf_split(cmd, &res_nv, &nwv, &inv_nt, &wd, &part_sp, &li_sp, n_out as u32, &shape, nt as u32, tm).unwrap();
+        });
+        let (pfb, spb) = (read_f32(&li_pf, nt * 260), read_f32(&li_sp, nt * 260));
+        let scale = pfb.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
+        for t in 0..nt {
+            for r in 0..n_out {
+                let (x, y) = (pfb[t * 260 + r] as f64, spb[t * 260 + r] as f64);
+                assert!((x - y).abs() <= 2e-5 * scale, "hc_down_pf_split nt={nt} tm={tm} t{t} r{r}: {y} vs {x}");
+            }
+        }
     }
 }
 
@@ -781,6 +808,8 @@ impl MoeCase {
             ff: self.ff as u32,
             n_experts: self.n_exp as u32,
             top_k: 8,
+            gu_packed: false,
+            down_packed: false,
         }
     }
 
@@ -995,6 +1024,70 @@ fn moe_gate_up_route_matches_select() {
     }
 }
 
+/// Paired 2-token MoE (`moe_gate_up_route_pair` + `moe_down_combine_pair`) against `moe_gate_up_route`
+/// + `moe_down_combine(..., n_tok = 2)` across overlapping, all-identical, and disjoint expert sets:
+/// must produce bit-identical `topk_ids`, `topk_w`, `inter`, `sh_gate`, and `res`.
+#[test]
+fn moe_pair_matches_per_token() {
+    let c = ctx();
+    let cases = [
+        MoeCase::new(QuantType::IQ2XS, QuantType::IQ2S, QuantType::Q6K, 512, 256, 950),
+        MoeCase::new(QuantType::IQ2S, QuantType::IQ3XXS, QuantType::Q6K, 512, 256, 960),
+        MoeCase::new(QuantType::Q4K, QuantType::Q4K, QuantType::Q4K, 512, 256, 970),
+    ];
+    for (ci, case) in cases.iter().enumerate() {
+        let w = case.weights(&c);
+        let (d, ff) = (case.d, case.ff);
+        let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
+        let cur = Rng::new(951 + ci as u64).vec(2 * d, 1.0);
+        let res0 = Rng::new(952 + ci as u64).vec(2 * 4 * d, 1.0);
+        let hc_li = Rng::new(953 + ci as u64).vec(2 * 260, 2.0);
+        let scenarios: [(&str, [u32; 8], [u32; 8]); 3] = [
+            ("overlap", [3, 17, 42, 88, 120, 155, 200, 250], [17, 42, 99, 120, 180, 201, 222, 250]),
+            ("identical", [5, 11, 29, 64, 101, 144, 199, 240], [5, 11, 29, 64, 101, 144, 199, 240]),
+            ("disjoint", [1, 2, 3, 4, 5, 6, 7, 8], [100, 101, 102, 103, 104, 105, 106, 107]),
+        ];
+        for (sname, e0, e1) in scenarios {
+            let mut lg = vec![-10.0f32; 2 * 256];
+            for k in 0..8 {
+                lg[e0[k] as usize] = 10.0 + k as f32;
+                lg[256 + e1[k] as usize] = 12.0 - k as f32;
+            }
+            let curv = c.f32s(&cur);
+            let lv = c.f32s(&lg);
+            let hv = c.f32s(&hc_li);
+
+            let run = |pair: bool| -> (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+                let ids = c.zeros(2 * 8 * 4);
+                let tw = c.zeros(2 * 8 * 4);
+                let inter = c.zeros(2 * 9 * ff * 4);
+                let shg = c.zeros(4 * 4);
+                let resv = c.f32s(&res0);
+                c.run(|cmd| {
+                    if pair {
+                        c.k.moe_gate_up_route_pair(cmd, &w, &curv, d as u32, &lv, &ids, &tw, &inter, &shg, 2).unwrap();
+                        cmd.memory_barrier_buffers();
+                        c.k.moe_down_combine_pair(cmd, &w, &inter, &ids, &tw, &shg, &resv, &hv, &shape, 2).unwrap();
+                    } else {
+                        c.k.moe_gate_up_route(cmd, &w, &curv, d as u32, &lv, &ids, &tw, &inter, &shg, 2).unwrap();
+                        cmd.memory_barrier_buffers();
+                        c.k.moe_down_combine(cmd, &w, &inter, &ids, &tw, &shg, &resv, &hv, &shape, 2).unwrap();
+                    }
+                });
+                (read_u32(&ids, 16), read_f32(&tw, 16), read_f32(&inter, 2 * 9 * ff), read_f32(&shg, 2), read_f32(&resv, 2 * 4 * d))
+            };
+            let (ids0, tw0, inter0, shg0, res_a) = run(false);
+            let (ids1, tw1, inter1, shg1, res_b) = run(true);
+            let label = format!("{:?} {sname}", case.gu_ty);
+            assert_eq!(ids1, ids0, "{label} topk_ids");
+            assert_bits_eq(&tw1, &tw0, &format!("{label} topk_w"));
+            assert_bits_eq(&inter1, &inter0, &format!("{label} inter"));
+            assert_bits_eq(&shg1, &shg0, &format!("{label} sh_gate"));
+            assert_bits_eq(&res_b, &res_a, &format!("{label} res"));
+        }
+    }
+}
+
 #[test]
 fn moe_small_iq2xs_iq2s() {
     check_moe(&MoeCase::new(QuantType::IQ2XS, QuantType::IQ2S, QuantType::Q6K, 512, 256, 900), 901);
@@ -1026,7 +1119,7 @@ fn lm_head_argmax_and_logits() {
     let ty = QuantType::Q6K;
     let w = rand_weights(ty, vocab, d, 61);
     let wd = dequant(ty, &w, vocab, d);
-    let wv = Q4Weight { view: c.bytes(&w), ty };
+    let wv = Q4Weight::raw(c.bytes(&w), ty);
     let t_max = 16usize;
     let x = Rng::new(62).vec(t_max * d, 1.0);
     let run = |n_tok: usize, xs: &[f32], n_rows: usize| -> (Vec<u32>, Vec<f32>) {
@@ -1085,7 +1178,7 @@ fn lm_head_argmax_and_logits() {
             for &id in &extra {
                 ew.extend_from_slice(&w[id as usize * rb..(id as usize + 1) * rb]);
             }
-            let ewv = Q4Weight { view: c.bytes(&ew), ty };
+            let ewv = Q4Weight::raw(c.bytes(&ew), ty);
             let ids = c.u32s(&extra);
             let xv = c.f32s(&x[t * d..(t + 1) * d]);
             let part = c.zeros(Qwen4QuantKernels::lm_head_scratch_bytes(1, vocab as u32));
@@ -1245,7 +1338,7 @@ fn gemm_prefill_tiles_bitwise() {
                 let n_out = if hc { n_tok * 4 * rows } else { n_tok * rows };
                 let stride = if hc { 4 * rows } else { rows };
                 let mut outs = Vec::new();
-                for tile in [0u32, 1, 2, 3, 5, 6, 7] {
+                for tile in [0u32, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11] {
                     let out = c.f32s(&Rng::new(303).vec(n_out, 1.0));
                     let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
                     let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
@@ -1255,6 +1348,49 @@ fn gemm_prefill_tiles_bitwise() {
                 for tile in 1..outs.len() {
                     assert_bits_eq(&outs[tile], &outs[0], &format!("gemm tile {tile} {ty:?} {rows}x{cols} T{n_tok} hc={hc}"));
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn gemm_batch_tiles_match_gemv() {
+    let c = ctx();
+    for ty in [QuantType::Q6K, QuantType::Q5K, QuantType::Q4K, QuantType::BF16, QuantType::F32] {
+        for &(rows, cols, n_tok) in &[(256usize, 2048usize, 5usize), (1024, 2048, 8), (512, 2048, 12), (2048, 2048, 16)] {
+            let w = rand_weights(ty, rows, cols, 400 + rows as u64 + ty as u64 + n_tok as u64);
+            let x = Rng::new(401).vec(n_tok * cols, 1.0);
+            let (wv, xv) = (c.bytes(&w), c.f32s(&x));
+            let hc_li = c.f32s(&Rng::new(402).vec(n_tok * 260, 1.0));
+            let shape = Q4HcShape::qwen4(rows as u32, 4, 256, 1e-6);
+            let res0 = Rng::new(403).vec(n_tok * 4 * rows, 0.5);
+            for hc in [false, true] {
+                let n_out = if hc { n_tok * 4 * rows } else { n_tok * rows };
+                let stride = if hc { 4 * rows } else { rows };
+                let out_ref = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
+                let epi_ref = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
+                let mat_ref = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_ref.clone(), out_stride: stride as u32 };
+                c.run(|cmd| c.k.gemv_multi(cmd, &[mat_ref], &xv, cols as u32, n_tok as u32, &epi_ref).unwrap());
+                let g_ref = read_f32(&out_ref, n_out);
+
+                for tile in [8u32, 9, 10, 11] {
+                    let out = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
+                    let epi = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
+                    let mat = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out.clone(), out_stride: stride as u32 };
+                    c.run(|cmd| c.k.gemm_prefill_tiled(cmd, &mat, &xv, cols as u32, n_tok as u32, &epi, tile).unwrap());
+                    let g = read_f32(&out, n_out);
+                    let scale = g_ref.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                    let worst = g.iter().zip(&g_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(worst / scale < 1e-5, "batch tile {tile} {ty:?} {rows}x{cols} T{n_tok} hc={hc}: rel diff {}", worst / scale);
+                }
+                let out_b = if hc { c.f32s(&res0) } else { c.zeros(n_out * 4) };
+                let epi_b = if hc { Q4Epilogue::HcCombine { hc_li: hc_li.clone(), shape } } else { Q4Epilogue::None };
+                let mat_b = Q4Mat { w: wv.clone(), ty, rows: rows as u32, cols: cols as u32, out: out_b.clone(), out_stride: stride as u32 };
+                c.run(|cmd| c.k.gemm_batch(cmd, &mat_b, &xv, cols as u32, n_tok as u32, &epi_b).unwrap());
+                let gb = read_f32(&out_b, n_out);
+                let scale = g_ref.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                let worst = gb.iter().zip(&g_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(worst / scale < 1e-5, "gemm_batch {ty:?} {rows}x{cols} T{n_tok} hc={hc}: rel diff {}", worst / scale);
             }
         }
     }
@@ -1298,6 +1434,269 @@ fn moe_prefill_matches_decode() {
     let scale_r = dec.res.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64;
     for (i, (a, b)) in res_p.iter().zip(&dec.res).enumerate() {
         assert!(((a - b) as f64).abs() <= 1e-4 * scale_r, "prefill res {i}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn hc_packed_matches_raw_bitwise() {
+    let c = ctx();
+    let (d, hc_dim) = (2048usize, 8192usize);
+    let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
+    for (ty, n_out) in [(QuantType::Q5K, 260usize), (QuantType::Q6K, 256), (QuantType::Q4K, 256)] {
+        let ggml_ty = to_ggml(ty);
+        let wdn_raw = rand_weights(ty, n_out, hc_dim, 810 + ty as u64);
+        let wup_raw = rand_weights(ty, hc_dim, 256, 820 + ty as u64);
+        let stream_rb = ty.row_bytes(d);
+        let stream_stride = (n_out * stream_rb).div_ceil(64) * 64;
+        let mut wdn_pack = vec![0u8; 4 * stream_stride];
+        pack_qwen4_hc_down_stream(ggml_ty, &wdn_raw, n_out, hc_dim, 4, stream_stride, &mut wdn_pack);
+        let mut wup_pack = vec![0u8; wup_raw.len()];
+        pack_qwen4_hc_up_col_major(ggml_ty, &wup_raw, hc_dim, 256, 4, &mut wup_pack);
+
+        let wd_raw = Q4Weight::raw(c.bytes(&wdn_raw), ty);
+        let wu_raw = Q4Weight::raw(c.bytes(&wup_raw), ty);
+        let wd_pk = Q4Weight { view: c.bytes(&wdn_pack), ty, packed: true };
+        let wu_pk = Q4Weight { view: c.bytes(&wup_pack), ty, packed: true };
+        let nw: Vec<f32> = Rng::new(830).vec(hc_dim, 1.0).iter().map(|v| 1.0 + 0.5 * v).collect();
+        let nwv = c.f32s(&nw);
+
+        for n_tok in [1usize, 2, 4, 16] {
+            let resv = c.f32s(&Rng::new(840 + n_tok as u64).vec(n_tok * hc_dim, 3.0));
+            let (li_r, cur_r) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+            let (li_p, cur_p) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+            c.run(|cmd| {
+                c.k.hc_down(cmd, &resv, &nwv, &wd_raw, &li_r, n_out as u32, &shape, n_tok as u32).unwrap();
+                c.k.hc_down(cmd, &resv, &nwv, &wd_pk, &li_p, n_out as u32, &shape, n_tok as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hc_up_collapse(cmd, &resv, &nwv, &li_r, &wu_raw, &cur_r, d as u32, &shape, n_tok as u32).unwrap();
+                c.k.hc_up_collapse(cmd, &resv, &nwv, &li_p, &wu_pk, &cur_p, d as u32, &shape, n_tok as u32).unwrap();
+            });
+            assert_bits_eq(&read_f32(&li_p, n_tok * 260), &read_f32(&li_r, n_tok * 260), &format!("hc_down pack {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_p, n_tok * d), &read_f32(&cur_r, n_tok * d), &format!("hc_up pack {ty:?} T{n_tok}"));
+
+            // Hoisted norm path
+            let (inv_r, xn_r, lo_r, li_xr, cur_xr) = (
+                c.zeros(n_tok * 16), c.zeros(n_tok * hc_dim * 4), c.zeros(n_tok * 256 * 4),
+                c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4),
+            );
+            let (inv_p, xn_p, lo_p, li_xp, cur_xp) = (
+                c.zeros(n_tok * 16), c.zeros(n_tok * hc_dim * 4), c.zeros(n_tok * 256 * 4),
+                c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4),
+            );
+            c.run(|cmd| {
+                c.k.hc_norm(cmd, &resv, &nwv, &xn_r, &inv_r, &shape, n_tok as u32).unwrap();
+                c.k.hc_norm(cmd, &resv, &nwv, &xn_p, &inv_p, &shape, n_tok as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hc_down_xn(cmd, &xn_r, &wd_raw, &li_xr, &lo_r, n_out as u32, &shape, n_tok as u32, 2).unwrap();
+                c.k.hc_down_xn(cmd, &xn_p, &wd_pk, &li_xp, &lo_p, n_out as u32, &shape, n_tok as u32, 2).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hc_up_xn(cmd, &xn_r, &lo_r, &wu_raw, &cur_xr, d as u32, &shape, n_tok as u32).unwrap();
+                c.k.hc_up_xn(cmd, &xn_p, &lo_p, &wu_pk, &cur_xp, d as u32, &shape, n_tok as u32).unwrap();
+            });
+            assert_bits_eq(&read_f32(&li_xp, n_tok * 260), &read_f32(&li_xr, n_tok * 260), &format!("hc_down_xn pack {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_xp, n_tok * d), &read_f32(&cur_xr, n_tok * d), &format!("hc_up_xn pack {ty:?} T{n_tok}"));
+
+            // Split-stream hcs_down + hcs_up + hcs_fused + hcs_down_fin + hcs_up_lo
+            let (part_r, inv_sr, li_sr, cur_sr) = (c.zeros(n_tok * 4 * 260 * 4), c.zeros(n_tok * 16), c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+            let (part_p, inv_sp, li_sp, cur_sp) = (c.zeros(n_tok * 4 * 260 * 4), c.zeros(n_tok * 16), c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+            let (sync, lo_f) = (c.zeros(64 * 16), c.zeros(n_tok * 256 * 4));
+            let (li_f, cur_f, li_t, cur_t) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+            c.run(|cmd| {
+                c.k.hcs_down(cmd, &resv, &nwv, &wd_raw, &part_r, &inv_sr, n_out as u32, &shape, n_tok as u32, 2, 2).unwrap();
+                c.k.hcs_down(cmd, &resv, &nwv, &wd_pk, &part_p, &inv_sp, n_out as u32, &shape, n_tok as u32, 2, 2).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hcs_up(cmd, &resv, &nwv, &part_r, &inv_sr, &li_sr, &wu_raw, &cur_sr, d as u32, n_out as u32, &shape, n_tok as u32, 2).unwrap();
+                c.k.hcs_up(cmd, &resv, &nwv, &part_p, &inv_sp, &li_sp, &wu_pk, &cur_sp, d as u32, n_out as u32, &shape, n_tok as u32, 2).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hcs_fused(cmd, &resv, &nwv, &wd_pk, &wu_pk, &part_p, &inv_sp, &li_f, &cur_f, d as u32, n_out as u32, &shape, n_tok as u32, 2, 2, 2, Some(&lo_f), &sync, 0, 1 << 24).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hcs_down_fin(cmd, &resv, &nwv, &wd_pk, &part_p, &inv_sp, &lo_f, &li_t, n_out as u32, &shape, n_tok as u32, 2, 2, &sync, 1).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.hcs_up_lo(cmd, &resv, &nwv, &lo_f, &inv_sp, &wu_pk, &cur_t, d as u32, &shape, n_tok as u32, 2).unwrap();
+            });
+            assert_bits_eq(&read_f32(&li_sp, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_down pack {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_sp, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_up pack {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&li_f, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_fused pack li {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_f, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_fused pack cur {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&li_t, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hcs_down_fin pack li {ty:?} T{n_tok}"));
+            assert_bits_eq(&read_f32(&cur_t, n_tok * d), &read_f32(&cur_sr, n_tok * d), &format!("hcs_up_lo pack cur {ty:?} T{n_tok}"));
+        }
+
+        // Prefill paths: hc_down_prefill, hc_down_narrow, hc_down_pf_split, hc_up_collapse_prefill
+        let n_tok = 45usize;
+        let resv = c.f32s(&Rng::new(860).vec(n_tok * hc_dim, 3.0));
+        let inv = c.zeros(n_tok * 16);
+        let (li_pr, li_pp, li_nr, li_np, li_sr, li_sp) = (
+            c.zeros(n_tok * 260 * 4), c.zeros(n_tok * 260 * 4),
+            c.zeros(n_tok * 260 * 4), c.zeros(n_tok * 260 * 4),
+            c.zeros(n_tok * 260 * 4), c.zeros(n_tok * 260 * 4),
+        );
+        let (part_r, part_p, cur_r, cur_p) = (
+            c.zeros(4 * n_tok * 260 * 4), c.zeros(4 * n_tok * 260 * 4),
+            c.zeros(n_tok * d * 4), c.zeros(n_tok * d * 4),
+        );
+        c.run(|cmd| {
+            c.k.hc_rms(cmd, &resv, &inv, &shape, n_tok as u32).unwrap();
+            cmd.memory_barrier_buffers();
+            c.k.hc_down_prefill(cmd, &resv, &nwv, &inv, &wd_raw, &li_pr, n_out as u32, &shape, n_tok as u32).unwrap();
+            c.k.hc_down_prefill(cmd, &resv, &nwv, &inv, &wd_pk, &li_pp, n_out as u32, &shape, n_tok as u32).unwrap();
+            c.k.hc_down_narrow(cmd, &resv, &nwv, &inv, &wd_raw, &li_nr, n_out as u32, &shape, n_tok as u32, 16).unwrap();
+            c.k.hc_down_narrow(cmd, &resv, &nwv, &inv, &wd_pk, &li_np, n_out as u32, &shape, n_tok as u32, 16).unwrap();
+            c.k.hc_down_pf_split(cmd, &resv, &nwv, &inv, &wd_raw, &part_r, &li_sr, n_out as u32, &shape, n_tok as u32, 16).unwrap();
+            c.k.hc_down_pf_split(cmd, &resv, &nwv, &inv, &wd_pk, &part_p, &li_sp, n_out as u32, &shape, n_tok as u32, 16).unwrap();
+            cmd.memory_barrier_buffers();
+            c.k.hc_up_collapse_prefill(cmd, &resv, &nwv, &inv, &li_pr, &wu_raw, &cur_r, d as u32, &shape, n_tok as u32).unwrap();
+            c.k.hc_up_collapse_prefill(cmd, &resv, &nwv, &inv, &li_pp, &wu_pk, &cur_p, d as u32, &shape, n_tok as u32).unwrap();
+        });
+        assert_bits_eq(&read_f32(&li_pp, n_tok * 260), &read_f32(&li_pr, n_tok * 260), &format!("hc_down_pf pack {ty:?}"));
+        assert_bits_eq(&read_f32(&li_np, n_tok * 260), &read_f32(&li_nr, n_tok * 260), &format!("hc_down_narrow pack {ty:?}"));
+        assert_bits_eq(&read_f32(&li_sp, n_tok * 260), &read_f32(&li_sr, n_tok * 260), &format!("hc_down_split pack {ty:?}"));
+        assert_bits_eq(&read_f32(&cur_p, n_tok * d), &read_f32(&cur_r, n_tok * d), &format!("hc_up_pf pack {ty:?}"));
+    }
+}
+
+#[test]
+fn moe_packed_matches_raw_bitwise() {
+    let c = ctx();
+    for (ci, (gu_ty, dn_ty)) in [
+        (QuantType::IQ2XS, QuantType::IQ2S),
+        (QuantType::IQ2S, QuantType::IQ3XXS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = MoeCase::new(gu_ty, dn_ty, QuantType::Q6K, 512, 256, 870 + ci as u64 * 10);
+        let (d, ff, n_exp) = (case.d, case.ff, case.n_exp);
+        let gu_ggml = to_ggml(gu_ty);
+        let dn_ggml = to_ggml(dn_ty);
+        let (gu_d_stride, _, gu_exp_stride) = qwen4_moe_gu_packed_layout_params(gu_ggml, ff, d).unwrap();
+        let (dn_d_stride, _, dn_exp_stride) = qwen4_moe_down_packed_layout_params(dn_ggml, d, ff).unwrap();
+        let raw_gu_exp_bytes = gu_ty.row_bytes(d) * ff;
+        let raw_dn_exp_bytes = dn_ty.row_bytes(ff) * d;
+        let mut gu_packed = vec![0u8; n_exp * gu_exp_stride];
+        let mut dn_packed = vec![0u8; n_exp * dn_exp_stride];
+        for e in 0..n_exp {
+            pack_qwen4_moe_gate_up_expert(
+                gu_ggml,
+                &case.gate[e * raw_gu_exp_bytes..(e + 1) * raw_gu_exp_bytes],
+                &case.up[e * raw_gu_exp_bytes..(e + 1) * raw_gu_exp_bytes],
+                ff,
+                d,
+                gu_d_stride,
+                &mut gu_packed[e * gu_exp_stride..(e + 1) * gu_exp_stride],
+            );
+            pack_qwen4_moe_down_expert(
+                dn_ggml,
+                &case.down[e * raw_dn_exp_bytes..(e + 1) * raw_dn_exp_bytes],
+                d,
+                ff,
+                dn_d_stride,
+                &mut dn_packed[e * dn_exp_stride..(e + 1) * dn_exp_stride],
+            );
+        }
+        let gu_v = c.bytes(&gu_packed);
+        let dn_v = c.bytes(&dn_packed);
+        let w_raw = case.weights(&c);
+        let w_pk = Q4MoeWeights {
+            gate_exps: gu_v.clone(),
+            up_exps: gu_v,
+            down_exps: dn_v,
+            gu_packed: true,
+            down_packed: true,
+            ..w_raw.clone()
+        };
+
+        let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
+        let t_max = 70usize;
+        let cur = Rng::new(880 + ci as u64).vec(t_max * d, 1.0);
+        let (ids, tw) = rand_topk(t_max, 881 + ci as u64);
+        let res0 = Rng::new(882 + ci as u64).vec(t_max * 4 * d, 1.0);
+        let hc_li = Rng::new(883 + ci as u64).vec(t_max * 260, 2.0);
+        let (curv, idv, twv, hv) = (c.f32s(&cur), c.u32s(&ids), c.f32s(&tw), c.f32s(&hc_li));
+
+        // 1. Decode/verify per-token + grouped (`T=1`, `T=5`, `T=16`)
+        for (n_tok, grouped) in [(1usize, false), (4, false), (5, true), (16, true)] {
+            let r_a = run_moe(&c, &w_raw, &cur[..n_tok * d], &ids[..n_tok * 8], &tw[..n_tok * 8], &res0[..n_tok * 4 * d], &hc_li[..n_tok * 260], n_tok, grouped);
+            let r_b = run_moe(&c, &w_pk, &cur[..n_tok * d], &ids[..n_tok * 8], &tw[..n_tok * 8], &res0[..n_tok * 4 * d], &hc_li[..n_tok * 260], n_tok, grouped);
+            let tag = format!("{gu_ty:?}/{dn_ty:?} g={grouped} T{n_tok}");
+            assert_bits_eq(&r_b.inter, &r_a.inter, &format!("{tag} inter"));
+            assert_bits_eq(&r_b.sh_gate, &r_a.sh_gate, &format!("{tag} sh_gate"));
+            assert_bits_eq(&r_b.res, &r_a.res, &format!("{tag} res"));
+        }
+
+        // 2. Route + Pair kernels (`T=2`)
+        let lg = Rng::new(884 + ci as u64).vec(2 * 256, 2.0);
+        let lv = c.f32s(&lg);
+        let run_pair = |w: &Q4MoeWeights| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let ids2 = c.zeros(2 * 8 * 4);
+            let tw2 = c.zeros(2 * 8 * 4);
+            let inter2 = c.zeros(2 * 9 * ff * 4);
+            let shg2 = c.zeros(16);
+            let res2 = c.f32s(&res0[..2 * 4 * d]);
+            c.run(|cmd| {
+                c.k.moe_gate_up_route_pair(cmd, w, &curv, d as u32, &lv, &ids2, &tw2, &inter2, &shg2, 2).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_down_combine_pair(cmd, w, &inter2, &ids2, &tw2, &shg2, &res2, &hv, &shape, 2).unwrap();
+            });
+            (read_f32(&inter2, 2 * 9 * ff), read_f32(&shg2, 2), read_f32(&res2, 2 * 4 * d))
+        };
+        let (pi_r, ps_r, pr_r) = run_pair(&w_raw);
+        let (pi_p, ps_p, pr_p) = run_pair(&w_pk);
+        assert_bits_eq(&pi_p, &pi_r, &format!("{gu_ty:?} pair inter"));
+        assert_bits_eq(&ps_p, &ps_r, &format!("{gu_ty:?} pair sh_gate"));
+        assert_bits_eq(&pr_p, &pr_r, &format!("{dn_ty:?} pair res"));
+
+        // 3. Prefill v1 (`moe_prefill_*`)
+        let n_pf = 45usize;
+        let run_pf = |w: &Q4MoeWeights| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let plan = c.zeros(Qwen4QuantKernels::moe_prefill_plan_words(n_pf as u32, 8) * 4);
+            let inter = c.zeros(n_pf * 9 * ff * 4);
+            let shg = c.zeros(n_pf * 4);
+            let ys = c.zeros(n_pf * 9 * d * 4);
+            let resv = c.f32s(&res0[..n_pf * 4 * d]);
+            c.run(|cmd| {
+                c.k.moe_prefill_plan(cmd, &idv, &plan, 8, n_pf as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_prefill_gate_up(cmd, w, &curv, d as u32, &plan, &inter, &shg, n_pf as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_prefill_down(cmd, w, &inter, &plan, &ys, n_pf as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_combine(cmd, w, &ys, &twv, &shg, &resv, &hv, &shape, n_pf as u32).unwrap();
+            });
+            (read_f32(&inter, n_pf * 9 * ff), read_f32(&ys, n_pf * 9 * d), read_f32(&resv, n_pf * 4 * d))
+        };
+        let (pfi_r, pfy_r, pfr_r) = run_pf(&w_raw);
+        let (pfi_p, pfy_p, pfr_p) = run_pf(&w_pk);
+        assert_bits_eq(&pfi_p, &pfi_r, &format!("{gu_ty:?} pf1 inter"));
+        assert_bits_eq(&pfy_p, &pfy_r, &format!("{dn_ty:?} pf1 ys"));
+        assert_bits_eq(&pfr_p, &pfr_r, &format!("{dn_ty:?} pf1 res"));
+
+        // 4. Prefill v2 (`moe2_*`, exercises GEMV + MMA tiles 8/16/32/64 + shared expert)
+        let n_pf2 = t_max;
+        let run_pf2 = |w: &Q4MoeWeights| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let plan2 = c.zeros(Qwen4QuantKernels::moe2_plan_words(n_pf2 as u32, 8) * 4);
+            let inter = c.zeros(n_pf2 * 9 * ff * 4);
+            let shg = c.zeros(n_pf2 * 4);
+            let ys = c.zeros(n_pf2 * 9 * d * 4);
+            let resv = c.f32s(&res0[..n_pf2 * 4 * d]);
+            let gv_max = 4u32;
+            let gv_nt = Qwen4QuantKernels::moe2_gv_nt(gv_max);
+            c.run(|cmd| {
+                c.k.moe2_plan(cmd, w, &idv, &plan2, n_pf2 as u32, gv_max, true).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe2_gate_up(cmd, w, &curv, d as u32, &plan2, &inter, &shg, n_pf2 as u32, gv_nt).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe2_down(cmd, w, &inter, &plan2, &ys, n_pf2 as u32, gv_nt).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_combine(cmd, w, &ys, &twv, &shg, &resv, &hv, &shape, n_pf2 as u32).unwrap();
+            });
+            (read_f32(&inter, n_pf2 * 9 * ff), read_f32(&ys, n_pf2 * 9 * d), read_f32(&resv, n_pf2 * 4 * d))
+        };
+        let (p2i_r, p2y_r, p2r_r) = run_pf2(&w_raw);
+        let (p2i_p, p2y_p, p2r_p) = run_pf2(&w_pk);
+        assert_bits_eq(&p2i_p, &p2i_r, &format!("{gu_ty:?} moe2 inter"));
+        assert_bits_eq(&p2y_p, &p2y_r, &format!("{dn_ty:?} moe2 ys"));
+        assert_bits_eq(&p2r_p, &p2r_r, &format!("{dn_ty:?} moe2 res"));
     }
 }
 
@@ -1353,7 +1752,7 @@ fn real_tensors_gemv() {
         // Dequant path exactness on real blocks.
         let out = c.zeros(rows.min(64) * cols * 4);
         let wv = c.bytes(&raw[..rows.min(64) * rb]);
-        c.run(|cmd| c.k.dequant_rows(cmd, &Q4Weight { view: wv.clone(), ty }, rows.min(64) as u32, cols as u32, &out).unwrap());
+        c.run(|cmd| c.k.dequant_rows(cmd, &Q4Weight::raw(wv.clone(), ty), rows.min(64) as u32, cols as u32, &out).unwrap());
         assert_bits_eq(&read_f32(&out, rows.min(64) * cols), &wd[..rows.min(64) * cols], &format!("{name} dequant"));
         eprintln!("{name} {ty:?} [{cols} x {rows}]: worst |err|/sum|wx| = {worst:.2e}");
     }
@@ -1446,11 +1845,11 @@ fn bench() {
     for n_tok in [1u32, 16] {
         let li = c.zeros(16 * 260 * 4);
         let ms = bench_time(&c, iters, &|cmd| {
-            c.k.hc_down(cmd, &res, &nw, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &li, 260, &shape, n_tok).unwrap()
+            c.k.hc_down(cmd, &res, &nw, &Q4Weight::raw(wdn.clone(), QuantType::Q5K), &li, 260, &shape, n_tok).unwrap()
         });
         report(&format!("hc_down Q5K 260x8192 T{n_tok}"), ndn, ms);
         let ms = bench_time(&c, iters, &|cmd| {
-            c.k.hc_up_collapse(cmd, &res, &nw, &hc_li, &Q4Weight { view: wup.clone(), ty: QuantType::Q5K }, &cur, 2048, &shape, n_tok).unwrap()
+            c.k.hc_up_collapse(cmd, &res, &nw, &hc_li, &Q4Weight::raw(wup.clone(), QuantType::Q5K), &cur, 2048, &shape, n_tok).unwrap()
         });
         report(&format!("hc_up_collapse Q5K 8192x256 T{n_tok}"), nup, ms);
     }
@@ -1495,7 +1894,7 @@ fn bench() {
     }
     // LM head (417 MB).
     let (wlm, nlm) = mk(QuantType::Q6K, 248320, 2048, 50);
-    let wlm = Q4Weight { view: wlm, ty: QuantType::Q6K };
+    let wlm = Q4Weight::raw(wlm, QuantType::Q6K);
     for n_tok in [1u32, 4, 16] {
         let scratch = c.zeros(Qwen4QuantKernels::lm_head_scratch_bytes(n_tok, 248320));
         let out = c.zeros(64);
@@ -1600,17 +1999,17 @@ fn bench_prefill() {
         let ms = bench_time(&c, 3, &|cmd| c.k.hc_rms(cmd, &res, &inv, &shape, n_tok).unwrap());
         line("hc_rms", ms, 80.0, 0.0);
         let ms = bench_time(&c, 3, &|cmd| {
-            c.k.hc_down_prefill(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok).unwrap()
+            c.k.hc_down_prefill(cmd, &res, &nw, &inv, &Q4Weight::raw(wdn.clone(), QuantType::Q5K), &out, 260, &shape, n_tok).unwrap()
         });
         line("hc_down Q5K 260x8192", ms, 80.0, 2.0 * (260 * 8192 * tn) as f64);
         for tm in [8u32, 16] {
             let ms = bench_time(&c, 3, &|cmd| {
-                c.k.hc_down_narrow(cmd, &res, &nw, &inv, &Q4Weight { view: wdn.clone(), ty: QuantType::Q5K }, &out, 260, &shape, n_tok, tm).unwrap()
+                c.k.hc_down_narrow(cmd, &res, &nw, &inv, &Q4Weight::raw(wdn.clone(), QuantType::Q5K), &out, 260, &shape, n_tok, tm).unwrap()
             });
             line(&format!("hc_down_narrow{tm} Q5K"), ms, 0.0, 2.0 * (260 * 8192 * tn) as f64);
         }
         let ms = bench_time(&c, 3, &|cmd| {
-            c.k.hc_up_collapse_prefill(cmd, &res, &nw, &inv, &hc_li, &Q4Weight { view: wup.clone(), ty: QuantType::Q5K }, &out, 2048, &shape, n_tok).unwrap()
+            c.k.hc_up_collapse_prefill(cmd, &res, &nw, &inv, &hc_li, &Q4Weight::raw(wup.clone(), QuantType::Q5K), &out, 2048, &shape, n_tok).unwrap()
         });
         line("hc_up Q5K 8192x256", ms, 80.0, 2.0 * (8192 * 256 * tn) as f64);
         for (w, uses) in &moe_w {

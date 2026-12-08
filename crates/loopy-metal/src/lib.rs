@@ -12,7 +12,7 @@ pub mod qwen4_ops;
 pub mod qwen4_quant;
 
 pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, MmapAdvice, MmapWeightBacking};
-pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, ProfileReport, StageStats};
+pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, PreparedCommandBatch, ProfileReport, StageStats};
 pub use device::{MetalDevice, ResidencySet};
 pub use error::MetalError;
 pub use kernels::{

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
-use crate::quant::{dequantize_row_q4_0, dequantize_row_q6_k, GgmlType};
+use crate::quant::{dequantize_row, dequantize_row_q4_0, dequantize_row_q6_k, GgmlType};
 
 pub const LOOPY_PACK_MAGIC: [u8; 4] = *b"LPK1";
 pub const LOOPY_PACK_VERSION: u32 = 1;
@@ -92,6 +92,68 @@ pub enum PackedLayout {
         offset: usize,
         byte_size: usize,
     },
+    /// Stream-major HC down/inject matrix (`[n_streams, n_rows, stream_row_bytes]`):
+    /// each stream `s` occupies `[offset + s * stream_stride .. + n_rows * stream_row_bytes]` with
+    /// 64-byte aligned stream bases.
+    Qwen4HcDownStream {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        n_streams: usize,
+        stream_row_bytes: usize,
+        stream_stride: usize,
+        offset: usize,
+        byte_size: usize,
+    },
+    /// Column-major stream grouping for HC up matrix (`[d, n_streams, row_bytes]`):
+    /// original row `(s * d + j)` moves to row `(j * n_streams + s)` so all streams for output
+    /// column `j` are contiguous.
+    Qwen4HcUpColMajor {
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        n_streams: usize,
+        d: usize,
+        row_bytes: usize,
+        offset: usize,
+        byte_size: usize,
+    },
+    /// Fused Qwen4 routed gate+up expert pairs (`blk.{layer_idx}.moe_gu_packed`):
+    /// per expert `[base_offset + e * expert_stride .. + expert_stride]`, containing:
+    /// - `d_plane`: `[n_pairs, n_blocks]` `half4` (`[d_g0, d_g1, d_u0, d_u1]`, `n_pairs = moe_ff / 2`),
+    ///   padded to `d_plane_stride` (64B aligned).
+    /// - `body_plane`: `[n_pairs, n_blocks, 4, body_block_bytes]` interleaved IQ payloads (`IQ2_XS`,
+    ///   `IQ2_S`, `IQ3_XXS`).
+    Qwen4MoeGateUpPair {
+        layer_idx: usize,
+        ggml_type: GgmlType,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        n_blocks: usize,
+        d_plane_stride: usize,
+        body_block_bytes: usize,
+        expert_stride: usize,
+        base_offset: usize,
+    },
+    /// Packed Qwen4 routed down expert pairs (`blk.{layer_idx}.moe_down_packed`):
+    /// per expert `[base_offset + e * expert_stride .. + expert_stride]`, containing:
+    /// - `d_plane`: `[n_pairs, n_blocks]` `half2` (`[d_r0, d_r1]`, `n_pairs = hidden_size / 2`),
+    ///   padded to `d_plane_stride` (64B aligned).
+    /// - `body_plane`: `[n_pairs, n_blocks, 2, body_block_bytes]` IQ payloads (`IQ2_XS`, `IQ2_S`,
+    ///   `IQ3_XXS`).
+    Qwen4MoeDownPacked {
+        layer_idx: usize,
+        ggml_type: GgmlType,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        n_blocks: usize,
+        d_plane_stride: usize,
+        body_block_bytes: usize,
+        expert_stride: usize,
+        base_offset: usize,
+    },
     /// Verbatim 64-byte-aligned tensor bytes for norms, scales, `rope_freqs`, or non-repacked quants.
     Raw {
         ggml_type: GgmlType,
@@ -122,16 +184,34 @@ impl PackedLayout {
                 d_bytes,
                 ..
             } => (d_offset - ql_offset) + d_bytes,
-            Self::RouterF16 { byte_size, .. } | Self::Raw { byte_size, .. } => byte_size,
+            Self::Qwen4MoeGateUpPair {
+                n_experts,
+                expert_stride,
+                ..
+            }
+            | Self::Qwen4MoeDownPacked {
+                n_experts,
+                expert_stride,
+                ..
+            } => n_experts * expert_stride,
+            Self::Qwen4HcDownStream { byte_size, .. }
+            | Self::Qwen4HcUpColMajor { byte_size, .. }
+            | Self::RouterF16 { byte_size, .. }
+            | Self::Raw { byte_size, .. } => byte_size,
         }
     }
 
     pub fn base_offset(&self) -> usize {
         match *self {
             Self::LoopyQ4_0 { qs_offset, .. } => qs_offset,
-            Self::LoopyMoeQ4_0 { base_offset, .. } => base_offset,
+            Self::LoopyMoeQ4_0 { base_offset, .. }
+            | Self::Qwen4MoeGateUpPair { base_offset, .. }
+            | Self::Qwen4MoeDownPacked { base_offset, .. } => base_offset,
             Self::LoopyQ6_K { ql_offset, .. } => ql_offset,
-            Self::RouterF16 { offset, .. } | Self::Raw { offset, .. } => offset,
+            Self::Qwen4HcDownStream { offset, .. }
+            | Self::Qwen4HcUpColMajor { offset, .. }
+            | Self::RouterF16 { offset, .. }
+            | Self::Raw { offset, .. } => offset,
         }
     }
 }
@@ -499,9 +579,50 @@ impl LoopyPack {
                     n_elems,
                 )
             }
+            PackedLayout::Qwen4HcDownStream {
+                ggml_type,
+                n_rows,
+                n_cols,
+                n_streams,
+                stream_row_bytes,
+                stream_stride,
+                offset,
+                byte_size,
+            } => dequantize_qwen4_hc_down_stream(
+                ggml_type,
+                n_rows,
+                n_cols,
+                n_streams,
+                stream_row_bytes,
+                stream_stride,
+                &data[offset..offset + byte_size],
+            ),
+            PackedLayout::Qwen4HcUpColMajor {
+                ggml_type,
+                n_rows,
+                n_cols,
+                n_streams,
+                d,
+                row_bytes,
+                offset,
+                byte_size,
+            } => dequantize_qwen4_hc_up_col_major(
+                ggml_type,
+                n_rows,
+                n_cols,
+                n_streams,
+                d,
+                row_bytes,
+                &data[offset..offset + byte_size],
+            ),
             PackedLayout::LoopyMoeQ4_0 { .. } => Err(GgufError::BufferSizeMismatch(
                 "use dequantize_moe_expert for LoopyMoeQ4_0 entries".into(),
             )),
+            PackedLayout::Qwen4MoeGateUpPair { .. } | PackedLayout::Qwen4MoeDownPacked { .. } => {
+                Err(GgufError::BufferSizeMismatch(
+                    "use dequantize_qwen4_moe_* for packed Qwen4 MoE entries".into(),
+                ))
+            }
         }
     }
 
@@ -577,6 +698,94 @@ impl LoopyPack {
             &slab[down_scales_off..down_scales_off + d_sc_bytes],
         );
         Ok((gate, up, down))
+    }
+
+    /// Reconstructs `(gate, up)` FP32 `[moe_ff, hidden_size]` weights for one routed expert from
+    /// `blk.{layer_idx}.moe_gu_packed`.
+    pub fn dequantize_qwen4_moe_gate_up(
+        &self,
+        layer_idx: usize,
+        expert: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let name = format!("blk.{layer_idx}.moe_gu_packed");
+        let entry = self
+            .entry(&name)
+            .ok_or_else(|| GgufError::MissingTensor(name.clone()))?;
+        let PackedLayout::Qwen4MoeGateUpPair {
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset,
+            ..
+        } = entry.layout
+        else {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "{name} is not Qwen4MoeGateUpPair"
+            )));
+        };
+        if expert >= n_experts {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "expert {expert} >= n_experts {n_experts}"
+            )));
+        }
+        let slab = &self.data_slice()
+            [base_offset + expert * expert_stride..base_offset + (expert + 1) * expert_stride];
+        dequantize_qwen4_moe_gate_up_slab(
+            ggml_type,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            slab,
+        )
+    }
+
+    /// Reconstructs `down` FP32 `[hidden_size, moe_ff]` weights for one routed expert from
+    /// `blk.{layer_idx}.moe_down_packed`.
+    pub fn dequantize_qwen4_moe_down(&self, layer_idx: usize, expert: usize) -> Result<Vec<f32>> {
+        let name = format!("blk.{layer_idx}.moe_down_packed");
+        let entry = self
+            .entry(&name)
+            .ok_or_else(|| GgufError::MissingTensor(name.clone()))?;
+        let PackedLayout::Qwen4MoeDownPacked {
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset,
+            ..
+        } = entry.layout
+        else {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "{name} is not Qwen4MoeDownPacked"
+            )));
+        };
+        if expert >= n_experts {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "expert {expert} >= n_experts {n_experts}"
+            )));
+        }
+        let slab = &self.data_slice()
+            [base_offset + expert * expert_stride..base_offset + (expert + 1) * expert_stride];
+        dequantize_qwen4_moe_down_slab(
+            ggml_type,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            slab,
+        )
     }
 }
 
@@ -715,6 +924,43 @@ enum JobKind {
         down_row_tiles: usize,
         down_n_blocks: usize,
     },
+    Qwen4HcDownStream {
+        src_offset: usize,
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        n_streams: usize,
+        stream_stride: usize,
+    },
+    Qwen4HcUpColMajor {
+        src_offset: usize,
+        ggml_type: GgmlType,
+        n_rows: usize,
+        n_cols: usize,
+        n_streams: usize,
+    },
+    Qwen4MoeGuChunk {
+        gate_up_fused_offset: Option<usize>,
+        gate_split_offset: Option<usize>,
+        up_split_offset: Option<usize>,
+        ggml_type: GgmlType,
+        expert_start: usize,
+        expert_count: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+    },
+    Qwen4MoeDownChunk {
+        down_offset: usize,
+        ggml_type: GgmlType,
+        expert_start: usize,
+        expert_count: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -725,6 +971,7 @@ enum Q6kPlane {
     D,
 }
 
+#[derive(Clone)]
 struct MoeLayerSources {
     gate_up_fused: Option<String>,
     gate_split: Option<String>,
@@ -740,6 +987,12 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 }
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
+    if gguf
+        .get_str("general.architecture")
+        .is_some_and(|arch| arch.starts_with("qwen4"))
+    {
+        return build_qwen4_plan(gguf);
+    }
     let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
     for t in gguf.tensors() {
         if let Some((layer_idx, suffix)) = parse_blk_layer_suffix(&t.name) {
@@ -1333,6 +1586,95 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
                 &mut dst[down_scales_off..down_scales_off + d_sc_bytes],
             );
         }
+        JobKind::Qwen4HcDownStream {
+            src_offset,
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+            stream_stride,
+        } => {
+            dst.fill(0);
+            let row_bytes = (n_cols / ggml_type.block_size()) * ggml_type.type_size();
+            let src = &gguf_data[src_offset..src_offset + n_rows * row_bytes];
+            pack_qwen4_hc_down_stream(ggml_type, src, n_rows, n_cols, n_streams, stream_stride, dst);
+        }
+        JobKind::Qwen4HcUpColMajor {
+            src_offset,
+            ggml_type,
+            n_rows,
+            n_cols,
+            n_streams,
+        } => {
+            let row_bytes = (n_cols / ggml_type.block_size()) * ggml_type.type_size();
+            let src = &gguf_data[src_offset..src_offset + n_rows * row_bytes];
+            pack_qwen4_hc_up_col_major(ggml_type, src, n_rows, n_cols, n_streams, dst);
+        }
+        JobKind::Qwen4MoeGuChunk {
+            gate_up_fused_offset,
+            gate_split_offset,
+            up_split_offset,
+            ggml_type,
+            expert_start,
+            expert_count,
+            hidden_size,
+            moe_ff,
+            d_plane_stride,
+            expert_stride,
+        } => {
+            let n_blocks = hidden_size / 256;
+            let row_bytes = n_blocks * ggml_type.type_size();
+            let mat_bytes = moe_ff * row_bytes;
+            for rel in 0..expert_count {
+                let expert = expert_start + rel;
+                let (gate_src, up_src) = if let Some(gu_off) = gate_up_fused_offset {
+                    let base = gu_off + expert * (2 * mat_bytes);
+                    (&gguf_data[base..base + mat_bytes], &gguf_data[base + mat_bytes..base + 2 * mat_bytes])
+                } else {
+                    let g_off = gate_split_offset.expect("gate_split_offset") + expert * mat_bytes;
+                    let u_off = up_split_offset.expect("up_split_offset") + expert * mat_bytes;
+                    (&gguf_data[g_off..g_off + mat_bytes], &gguf_data[u_off..u_off + mat_bytes])
+                };
+                let slab = &mut dst[rel * expert_stride..(rel + 1) * expert_stride];
+                pack_qwen4_moe_gate_up_expert(
+                    ggml_type,
+                    gate_src,
+                    up_src,
+                    moe_ff,
+                    hidden_size,
+                    d_plane_stride,
+                    slab,
+                );
+            }
+        }
+        JobKind::Qwen4MoeDownChunk {
+            down_offset,
+            ggml_type,
+            expert_start,
+            expert_count,
+            hidden_size,
+            moe_ff,
+            d_plane_stride,
+            expert_stride,
+        } => {
+            let n_blocks = moe_ff / 256;
+            let row_bytes = n_blocks * ggml_type.type_size();
+            let mat_bytes = hidden_size * row_bytes;
+            for rel in 0..expert_count {
+                let expert = expert_start + rel;
+                let base = down_offset + expert * mat_bytes;
+                let down_src = &gguf_data[base..base + mat_bytes];
+                let slab = &mut dst[rel * expert_stride..(rel + 1) * expert_stride];
+                pack_qwen4_moe_down_expert(
+                    ggml_type,
+                    down_src,
+                    hidden_size,
+                    moe_ff,
+                    d_plane_stride,
+                    slab,
+                );
+            }
+        }
     }
 }
 
@@ -1459,4 +1801,755 @@ fn pack_q6_k_plane_chunk(
             }
         }
     }
+}
+
+// ============================================================================
+// Qwen4 packing helpers and plan
+// ============================================================================
+
+/// Returns true if `ggml_type` uses the packed Qwen4 MoE IQ block layout.
+pub const fn qwen4_packed_moe_supported(ggml_type: GgmlType) -> bool {
+    matches!(
+        ggml_type,
+        GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS
+    )
+}
+
+/// Payload body bytes per 256-element block (original block minus `f16 d`) for packed Qwen4 MoE.
+pub const fn qwen4_moe_body_block_bytes(ggml_type: GgmlType) -> Option<usize> {
+    match ggml_type {
+        GgmlType::IQ2_XS => Some(72),
+        GgmlType::IQ2_S => Some(80),
+        GgmlType::IQ3_XXS => Some(96),
+        _ => None,
+    }
+}
+
+/// Computes `(d_plane_stride, body_bytes, expert_stride)` for one `Qwen4MoeGateUpPair` expert.
+pub const fn qwen4_moe_gu_packed_layout_params(
+    ggml_type: GgmlType,
+    moe_ff: usize,
+    hidden_size: usize,
+) -> Option<(usize, usize, usize)> {
+    let Some(body_bb) = qwen4_moe_body_block_bytes(ggml_type) else {
+        return None;
+    };
+    if !moe_ff.is_multiple_of(2) || moe_ff == 0 || !hidden_size.is_multiple_of(256) || hidden_size == 0
+    {
+        return None;
+    }
+    let n_pairs = moe_ff / 2;
+    let n_blocks = hidden_size / 256;
+    let d_plane_stride = align_up(n_pairs * n_blocks * 8, LOOPY_PACK_TENSOR_ALIGN);
+    let body_bytes = n_pairs * n_blocks * 4 * body_bb;
+    let expert_stride = align_up(d_plane_stride + body_bytes, LOOPY_PACK_TENSOR_ALIGN);
+    Some((d_plane_stride, body_bytes, expert_stride))
+}
+
+/// Computes `(d_plane_stride, body_bytes, expert_stride)` for one `Qwen4MoeDownPacked` expert.
+pub const fn qwen4_moe_down_packed_layout_params(
+    ggml_type: GgmlType,
+    hidden_size: usize,
+    moe_ff: usize,
+) -> Option<(usize, usize, usize)> {
+    let Some(body_bb) = qwen4_moe_body_block_bytes(ggml_type) else {
+        return None;
+    };
+    if !hidden_size.is_multiple_of(2)
+        || hidden_size == 0
+        || !moe_ff.is_multiple_of(256)
+        || moe_ff == 0
+    {
+        return None;
+    }
+    let n_pairs = hidden_size / 2;
+    let n_blocks = moe_ff / 256;
+    let d_plane_stride = align_up(n_pairs * n_blocks * 4, LOOPY_PACK_TENSOR_ALIGN);
+    let body_bytes = n_pairs * n_blocks * 2 * body_bb;
+    let expert_stride = align_up(d_plane_stride + body_bytes, LOOPY_PACK_TENSOR_ALIGN);
+    Some((d_plane_stride, body_bytes, expert_stride))
+}
+
+#[inline]
+fn pack_qwen4_iq_block(ggml_type: GgmlType, src_blk: &[u8], dst_body: &mut [u8]) -> [u8; 2] {
+    let d = [src_blk[0], src_blk[1]];
+    match ggml_type {
+        GgmlType::IQ2_XS => {
+            dst_body[0..64].copy_from_slice(&src_blk[2..66]);
+            dst_body[64..72].copy_from_slice(&src_blk[66..74]);
+        }
+        GgmlType::IQ2_S => {
+            for p in 0..32 {
+                dst_body[2 * p] = src_blk[2 + p];
+                dst_body[2 * p + 1] = src_blk[34 + p];
+            }
+            for ib in 0..8 {
+                dst_body[64 + 2 * ib] = src_blk[66 + ib];
+                dst_body[64 + 2 * ib + 1] = src_blk[74 + ib];
+            }
+        }
+        GgmlType::IQ3_XXS => {
+            dst_body[0..64].copy_from_slice(&src_blk[2..66]);
+            dst_body[64..96].copy_from_slice(&src_blk[66..98]);
+        }
+        _ => panic!("unsupported packed Qwen4 IQ type: {ggml_type:?}"),
+    }
+    d
+}
+
+#[inline]
+fn unpack_qwen4_iq_block(ggml_type: GgmlType, d: [u8; 2], src_body: &[u8], dst_blk: &mut [u8]) {
+    dst_blk[0] = d[0];
+    dst_blk[1] = d[1];
+    match ggml_type {
+        GgmlType::IQ2_XS => {
+            dst_blk[2..66].copy_from_slice(&src_body[0..64]);
+            dst_blk[66..74].copy_from_slice(&src_body[64..72]);
+        }
+        GgmlType::IQ2_S => {
+            for p in 0..32 {
+                dst_blk[2 + p] = src_body[2 * p];
+                dst_blk[34 + p] = src_body[2 * p + 1];
+            }
+            for ib in 0..8 {
+                dst_blk[66 + ib] = src_body[64 + 2 * ib];
+                dst_blk[74 + ib] = src_body[64 + 2 * ib + 1];
+            }
+        }
+        GgmlType::IQ3_XXS => {
+            dst_blk[2..66].copy_from_slice(&src_body[0..64]);
+            dst_blk[66..98].copy_from_slice(&src_body[64..96]);
+        }
+        _ => panic!("unsupported packed Qwen4 IQ type: {ggml_type:?}"),
+    }
+}
+
+/// Packs a row-major HC down matrix into stream-major slices `[n_streams, n_rows, stream_row_bytes]`.
+pub fn pack_qwen4_hc_down_stream(
+    ggml_type: GgmlType,
+    src: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    n_streams: usize,
+    stream_stride: usize,
+    dst: &mut [u8],
+) {
+    let full_row_bytes = (n_cols / ggml_type.block_size()) * ggml_type.type_size();
+    let stream_row_bytes = full_row_bytes / n_streams;
+    for s in 0..n_streams {
+        let s_base = s * stream_stride;
+        for r in 0..n_rows {
+            let src_off = r * full_row_bytes + s * stream_row_bytes;
+            let dst_off = s_base + r * stream_row_bytes;
+            dst[dst_off..dst_off + stream_row_bytes]
+                .copy_from_slice(&src[src_off..src_off + stream_row_bytes]);
+        }
+    }
+}
+
+/// Packs a row-major `[n_streams * d, n_cols]` HC up matrix into `[d, n_streams, row_bytes]`.
+pub fn pack_qwen4_hc_up_col_major(
+    ggml_type: GgmlType,
+    src: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    n_streams: usize,
+    dst: &mut [u8],
+) {
+    let d = n_rows / n_streams;
+    let row_bytes = (n_cols / ggml_type.block_size()) * ggml_type.type_size();
+    for j in 0..d {
+        for s in 0..n_streams {
+            let src_row = s * d + j;
+            let dst_row = j * n_streams + s;
+            dst[dst_row * row_bytes..(dst_row + 1) * row_bytes]
+                .copy_from_slice(&src[src_row * row_bytes..(src_row + 1) * row_bytes]);
+        }
+    }
+}
+
+/// Packs one expert's `(gate, up)` matrices (`[moe_ff, hidden_size]`) into `Qwen4MoeGateUpPair`.
+pub fn pack_qwen4_moe_gate_up_expert(
+    ggml_type: GgmlType,
+    gate_src: &[u8],
+    up_src: &[u8],
+    moe_ff: usize,
+    hidden_size: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    let bb = ggml_type.type_size();
+    let body_bb = qwen4_moe_body_block_bytes(ggml_type).expect("supported Qwen4 MoE IQ type");
+    let n_pairs = moe_ff / 2;
+    let n_blocks = hidden_size / 256;
+    let row_bytes = n_blocks * bb;
+    dst_slab[n_pairs * n_blocks * 8..d_plane_stride].fill(0);
+    let body_used = n_pairs * n_blocks * 4 * body_bb;
+    if d_plane_stride + body_used < dst_slab.len() {
+        dst_slab[d_plane_stride + body_used..].fill(0);
+    }
+
+    for p in 0..n_pairs {
+        let r0 = p * 2;
+        let r1 = p * 2 + 1;
+        for b in 0..n_blocks {
+            let d_off = (p * n_blocks + b) * 8;
+            let body_base = d_plane_stride + (p * n_blocks + b) * 4 * body_bb;
+            let g0 = &gate_src[r0 * row_bytes + b * bb..r0 * row_bytes + (b + 1) * bb];
+            let g1 = &gate_src[r1 * row_bytes + b * bb..r1 * row_bytes + (b + 1) * bb];
+            let u0 = &up_src[r0 * row_bytes + b * bb..r0 * row_bytes + (b + 1) * bb];
+            let u1 = &up_src[r1 * row_bytes + b * bb..r1 * row_bytes + (b + 1) * bb];
+            for (m, src_blk) in [g0, g1, u0, u1].into_iter().enumerate() {
+                let d = pack_qwen4_iq_block(
+                    ggml_type,
+                    src_blk,
+                    &mut dst_slab[body_base + m * body_bb..body_base + (m + 1) * body_bb],
+                );
+                dst_slab[d_off + m * 2] = d[0];
+                dst_slab[d_off + m * 2 + 1] = d[1];
+            }
+        }
+    }
+}
+
+/// Packs one expert's `down` matrix (`[hidden_size, moe_ff]`) into `Qwen4MoeDownPacked`.
+pub fn pack_qwen4_moe_down_expert(
+    ggml_type: GgmlType,
+    down_src: &[u8],
+    hidden_size: usize,
+    moe_ff: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    let bb = ggml_type.type_size();
+    let body_bb = qwen4_moe_body_block_bytes(ggml_type).expect("supported Qwen4 MoE IQ type");
+    let n_pairs = hidden_size / 2;
+    let n_blocks = moe_ff / 256;
+    let row_bytes = n_blocks * bb;
+    dst_slab[n_pairs * n_blocks * 4..d_plane_stride].fill(0);
+    let body_used = n_pairs * n_blocks * 2 * body_bb;
+    if d_plane_stride + body_used < dst_slab.len() {
+        dst_slab[d_plane_stride + body_used..].fill(0);
+    }
+
+    for p in 0..n_pairs {
+        let r0 = p * 2;
+        let r1 = p * 2 + 1;
+        for b in 0..n_blocks {
+            let d_off = (p * n_blocks + b) * 4;
+            let body_base = d_plane_stride + (p * n_blocks + b) * 2 * body_bb;
+            let dn0 = &down_src[r0 * row_bytes + b * bb..r0 * row_bytes + (b + 1) * bb];
+            let dn1 = &down_src[r1 * row_bytes + b * bb..r1 * row_bytes + (b + 1) * bb];
+            for (m, src_blk) in [dn0, dn1].into_iter().enumerate() {
+                let d = pack_qwen4_iq_block(
+                    ggml_type,
+                    src_blk,
+                    &mut dst_slab[body_base + m * body_bb..body_base + (m + 1) * body_bb],
+                );
+                dst_slab[d_off + m * 2] = d[0];
+                dst_slab[d_off + m * 2 + 1] = d[1];
+            }
+        }
+    }
+}
+
+fn dequantize_qwen4_hc_down_stream(
+    ggml_type: GgmlType,
+    n_rows: usize,
+    n_cols: usize,
+    n_streams: usize,
+    stream_row_bytes: usize,
+    stream_stride: usize,
+    packed: &[u8],
+) -> Result<Vec<f32>> {
+    let full_row_bytes = n_streams * stream_row_bytes;
+    let mut row_buf = vec![0u8; full_row_bytes];
+    let mut out = vec![0.0f32; n_rows * n_cols];
+    for r in 0..n_rows {
+        for s in 0..n_streams {
+            let src_off = s * stream_stride + r * stream_row_bytes;
+            row_buf[s * stream_row_bytes..(s + 1) * stream_row_bytes]
+                .copy_from_slice(&packed[src_off..src_off + stream_row_bytes]);
+        }
+        dequantize_row(ggml_type, &row_buf, &mut out[r * n_cols..(r + 1) * n_cols])?;
+    }
+    Ok(out)
+}
+
+fn dequantize_qwen4_hc_up_col_major(
+    ggml_type: GgmlType,
+    n_rows: usize,
+    n_cols: usize,
+    n_streams: usize,
+    d: usize,
+    row_bytes: usize,
+    packed: &[u8],
+) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; n_rows * n_cols];
+    for j in 0..d {
+        for s in 0..n_streams {
+            let dst_row = s * d + j;
+            let src_row = j * n_streams + s;
+            dequantize_row(
+                ggml_type,
+                &packed[src_row * row_bytes..(src_row + 1) * row_bytes],
+                &mut out[dst_row * n_cols..(dst_row + 1) * n_cols],
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn dequantize_qwen4_moe_gate_up_slab(
+    ggml_type: GgmlType,
+    hidden_size: usize,
+    moe_ff: usize,
+    n_blocks: usize,
+    d_plane_stride: usize,
+    body_block_bytes: usize,
+    slab: &[u8],
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let bb = ggml_type.type_size();
+    let n_pairs = moe_ff / 2;
+    let mut gate = vec![0.0f32; moe_ff * hidden_size];
+    let mut up = vec![0.0f32; moe_ff * hidden_size];
+    let mut raw_blk = vec![0u8; bb];
+    for p in 0..n_pairs {
+        for b in 0..n_blocks {
+            let d_off = (p * n_blocks + b) * 8;
+            let body_base = d_plane_stride + (p * n_blocks + b) * 4 * body_block_bytes;
+            for m in 0..4 {
+                let d = [slab[d_off + m * 2], slab[d_off + m * 2 + 1]];
+                let body = &slab[body_base + m * body_block_bytes..body_base + (m + 1) * body_block_bytes];
+                unpack_qwen4_iq_block(ggml_type, d, body, &mut raw_blk);
+                let dst = if m < 2 {
+                    &mut gate[(p * 2 + m) * hidden_size + b * 256..(p * 2 + m) * hidden_size + (b + 1) * 256]
+                } else {
+                    &mut up[(p * 2 + (m - 2)) * hidden_size + b * 256..(p * 2 + (m - 2)) * hidden_size + (b + 1) * 256]
+                };
+                dequantize_row(ggml_type, &raw_blk, dst)?;
+            }
+        }
+    }
+    Ok((gate, up))
+}
+
+fn dequantize_qwen4_moe_down_slab(
+    ggml_type: GgmlType,
+    hidden_size: usize,
+    moe_ff: usize,
+    n_blocks: usize,
+    d_plane_stride: usize,
+    body_block_bytes: usize,
+    slab: &[u8],
+) -> Result<Vec<f32>> {
+    let bb = ggml_type.type_size();
+    let n_pairs = hidden_size / 2;
+    let mut down = vec![0.0f32; hidden_size * moe_ff];
+    let mut raw_blk = vec![0u8; bb];
+    for p in 0..n_pairs {
+        for b in 0..n_blocks {
+            let d_off = (p * n_blocks + b) * 4;
+            let body_base = d_plane_stride + (p * n_blocks + b) * 2 * body_block_bytes;
+            for m in 0..2 {
+                let d = [slab[d_off + m * 2], slab[d_off + m * 2 + 1]];
+                let body = &slab[body_base + m * body_block_bytes..body_base + (m + 1) * body_block_bytes];
+                unpack_qwen4_iq_block(ggml_type, d, body, &mut raw_blk);
+                let dst = &mut down[(p * 2 + m) * moe_ff + b * 256..(p * 2 + m) * moe_ff + (b + 1) * 256];
+                dequantize_row(ggml_type, &raw_blk, dst)?;
+            }
+        }
+    }
+    Ok(down)
+}
+
+fn is_qwen4_hc_down_name(name: &str) -> bool {
+    name == "output_hc_down.weight"
+        || parse_blk_layer_suffix(name).is_some_and(|(_, sfx)| {
+            matches!(
+                sfx,
+                "hc_attn_down_inject.weight"
+                    | "hc_ffn_down_inject.weight"
+                    | "nextn.hc_head_down.weight"
+            )
+        })
+}
+
+fn is_qwen4_hc_up_name(name: &str) -> bool {
+    name == "output_hc_up.weight"
+        || parse_blk_layer_suffix(name).is_some_and(|(_, sfx)| {
+            matches!(sfx, "hc_attn_up.weight" | "hc_ffn_up.weight" | "nextn.hc_head_up.weight")
+        })
+}
+
+fn build_qwen4_plan(gguf: &GgufFile) -> Result<PackPlan> {
+    let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
+    for t in gguf.tensors() {
+        if t.name.starts_with("per_layer_token_embd") {
+            continue;
+        }
+        if let Some((layer_idx, suffix)) = parse_blk_layer_suffix(&t.name) {
+            let entry = moe_map.entry(layer_idx).or_insert_with(|| MoeLayerSources {
+                gate_up_fused: None,
+                gate_split: None,
+                up_split: None,
+                down: None,
+            });
+            match suffix {
+                "ffn_gate_up_exps.weight" => entry.gate_up_fused = Some(t.name.clone()),
+                "ffn_gate_exps.weight" => entry.gate_split = Some(t.name.clone()),
+                "ffn_up_exps.weight" => entry.up_split = Some(t.name.clone()),
+                "ffn_down_exps.weight" => entry.down = Some(t.name.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    let mut consumed_gu = HashSet::new();
+    let mut packable_gu: HashMap<usize, (MoeLayerSources, GgmlType, usize, usize, usize)> =
+        HashMap::new();
+    let mut consumed_dn = HashSet::new();
+    let mut packable_dn: HashMap<usize, (String, GgmlType, usize, usize, usize)> = HashMap::new();
+
+    for (layer_idx, src) in moe_map {
+        if let Some(ref gu_name) = src.gate_up_fused {
+            let gu_info = gguf.require_tensor(gu_name)?;
+            if gu_info.ndims == 3 && qwen4_packed_moe_supported(gu_info.ggml_type) {
+                let hidden_size = gu_info.dims[0] as usize;
+                let moe_ff = (gu_info.dims[1] as usize) / 2;
+                let n_experts = gu_info.dims[2] as usize;
+                if qwen4_moe_gu_packed_layout_params(gu_info.ggml_type, moe_ff, hidden_size).is_some()
+                {
+                    consumed_gu.insert(gu_name.clone());
+                    packable_gu.insert(
+                        layer_idx,
+                        (src.clone(), gu_info.ggml_type, hidden_size, moe_ff, n_experts),
+                    );
+                }
+            }
+        } else if let (Some(ref g_name), Some(ref u_name)) = (&src.gate_split, &src.up_split) {
+            let g_info = gguf.require_tensor(g_name)?;
+            let u_info = gguf.require_tensor(u_name)?;
+            if g_info.ndims == 3
+                && u_info.ndims == 3
+                && g_info.ggml_type == u_info.ggml_type
+                && g_info.dims == u_info.dims
+                && qwen4_packed_moe_supported(g_info.ggml_type)
+            {
+                let hidden_size = g_info.dims[0] as usize;
+                let moe_ff = g_info.dims[1] as usize;
+                let n_experts = g_info.dims[2] as usize;
+                if qwen4_moe_gu_packed_layout_params(g_info.ggml_type, moe_ff, hidden_size).is_some()
+                {
+                    consumed_gu.insert(g_name.clone());
+                    consumed_gu.insert(u_name.clone());
+                    packable_gu.insert(
+                        layer_idx,
+                        (src.clone(), g_info.ggml_type, hidden_size, moe_ff, n_experts),
+                    );
+                }
+            }
+        }
+
+        if let Some(ref down_name) = src.down {
+            let d_info = gguf.require_tensor(down_name)?;
+            if d_info.ndims == 3 && qwen4_packed_moe_supported(d_info.ggml_type) {
+                let moe_ff = d_info.dims[0] as usize;
+                let hidden_size = d_info.dims[1] as usize;
+                let n_experts = d_info.dims[2] as usize;
+                if qwen4_moe_down_packed_layout_params(d_info.ggml_type, hidden_size, moe_ff)
+                    .is_some()
+                {
+                    consumed_dn.insert(down_name.clone());
+                    packable_dn.insert(
+                        layer_idx,
+                        (down_name.clone(), d_info.ggml_type, hidden_size, moe_ff, n_experts),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+    let mut emitted_gu = HashSet::new();
+    let mut emitted_dn = HashSet::new();
+
+    for t in gguf.tensors() {
+        // CPU-only PLE table (10.7 GiB on Qwen4-35B-A3B) is read directly from GGUF on the host.
+        if t.name.starts_with("per_layer_token_embd") {
+            continue;
+        }
+
+        if consumed_gu.contains(&t.name) {
+            let (layer_idx, _) = parse_blk_layer_suffix(&t.name).unwrap();
+            if emitted_gu.insert(layer_idx) {
+                let (src, ggml_type, hidden_size, moe_ff, n_experts) = &packable_gu[&layer_idx];
+                let (d_plane_stride, _, expert_stride) =
+                    qwen4_moe_gu_packed_layout_params(*ggml_type, *moe_ff, *hidden_size).unwrap();
+                let body_block_bytes = qwen4_moe_body_block_bytes(*ggml_type).unwrap();
+                cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+                let base_offset = cur_off;
+
+                let gu_fused_off = src
+                    .gate_up_fused
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+                let g_split_off = src
+                    .gate_split
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+                let u_split_off = src
+                    .up_split
+                    .as_ref()
+                    .map(|n| gguf.require_tensor(n).map(|i| i.byte_offset as usize))
+                    .transpose()?;
+
+                let chunk = 8usize;
+                let mut e0 = 0usize;
+                while e0 < *n_experts {
+                    let ec = (*n_experts - e0).min(chunk);
+                    let rs = base_offset + e0 * expert_stride;
+                    let re = rs + ec * expert_stride;
+                    jobs.push(PlannedJob {
+                        range_start: rs,
+                        range_end: re,
+                        kind: JobKind::Qwen4MoeGuChunk {
+                            gate_up_fused_offset: gu_fused_off,
+                            gate_split_offset: g_split_off,
+                            up_split_offset: u_split_off,
+                            ggml_type: *ggml_type,
+                            expert_start: e0,
+                            expert_count: ec,
+                            hidden_size: *hidden_size,
+                            moe_ff: *moe_ff,
+                            d_plane_stride,
+                            expert_stride,
+                        },
+                    });
+                    e0 += ec;
+                }
+
+                entries.push(PackedEntry {
+                    name: format!("blk.{layer_idx}.moe_gu_packed"),
+                    layout: PackedLayout::Qwen4MoeGateUpPair {
+                        layer_idx,
+                        ggml_type: *ggml_type,
+                        n_experts: *n_experts,
+                        hidden_size: *hidden_size,
+                        moe_ff: *moe_ff,
+                        n_blocks: *hidden_size / 256,
+                        d_plane_stride,
+                        body_block_bytes,
+                        expert_stride,
+                        base_offset,
+                    },
+                });
+                cur_off = base_offset + n_experts * expert_stride;
+            }
+            continue;
+        }
+
+        if consumed_dn.contains(&t.name) {
+            let (layer_idx, _) = parse_blk_layer_suffix(&t.name).unwrap();
+            if emitted_dn.insert(layer_idx) {
+                let (down_name, ggml_type, hidden_size, moe_ff, n_experts) =
+                    &packable_dn[&layer_idx];
+                let d_info = gguf.require_tensor(down_name)?;
+                let (d_plane_stride, _, expert_stride) =
+                    qwen4_moe_down_packed_layout_params(*ggml_type, *hidden_size, *moe_ff).unwrap();
+                let body_block_bytes = qwen4_moe_body_block_bytes(*ggml_type).unwrap();
+                cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+                let base_offset = cur_off;
+                let down_off = d_info.byte_offset as usize;
+
+                let chunk = 8usize;
+                let mut e0 = 0usize;
+                while e0 < *n_experts {
+                    let ec = (*n_experts - e0).min(chunk);
+                    let rs = base_offset + e0 * expert_stride;
+                    let re = rs + ec * expert_stride;
+                    jobs.push(PlannedJob {
+                        range_start: rs,
+                        range_end: re,
+                        kind: JobKind::Qwen4MoeDownChunk {
+                            down_offset: down_off,
+                            ggml_type: *ggml_type,
+                            expert_start: e0,
+                            expert_count: ec,
+                            hidden_size: *hidden_size,
+                            moe_ff: *moe_ff,
+                            d_plane_stride,
+                            expert_stride,
+                        },
+                    });
+                    e0 += ec;
+                }
+
+                entries.push(PackedEntry {
+                    name: format!("blk.{layer_idx}.moe_down_packed"),
+                    layout: PackedLayout::Qwen4MoeDownPacked {
+                        layer_idx,
+                        ggml_type: *ggml_type,
+                        n_experts: *n_experts,
+                        hidden_size: *hidden_size,
+                        moe_ff: *moe_ff,
+                        n_blocks: *moe_ff / 256,
+                        d_plane_stride,
+                        body_block_bytes,
+                        expert_stride,
+                        base_offset,
+                    },
+                });
+                cur_off = base_offset + n_experts * expert_stride;
+            }
+            continue;
+        }
+
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+
+        if is_qwen4_hc_down_name(&t.name)
+            && t.ndims == 2
+            && matches!(t.ggml_type, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+        {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let n_streams = 4usize;
+            if n_cols.is_multiple_of(n_streams * 256) {
+                let full_row_bytes = (n_cols / 256) * t.ggml_type.type_size();
+                let stream_row_bytes = full_row_bytes / n_streams;
+                let stream_stride = align_up(n_rows * stream_row_bytes, LOOPY_PACK_TENSOR_ALIGN);
+                let byte_size = n_streams * stream_stride;
+                let offset = cur_off;
+                jobs.push(PlannedJob {
+                    range_start: offset,
+                    range_end: offset + byte_size,
+                    kind: JobKind::Qwen4HcDownStream {
+                        src_offset: t.byte_offset as usize,
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        n_streams,
+                        stream_stride,
+                    },
+                });
+                entries.push(PackedEntry {
+                    name: t.name.clone(),
+                    layout: PackedLayout::Qwen4HcDownStream {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        n_streams,
+                        stream_row_bytes,
+                        stream_stride,
+                        offset,
+                        byte_size,
+                    },
+                });
+                cur_off = offset + byte_size;
+                continue;
+            }
+        }
+
+        if is_qwen4_hc_up_name(&t.name)
+            && t.ndims == 2
+            && matches!(
+                t.ggml_type,
+                GgmlType::Q4_K
+                    | GgmlType::Q5_K
+                    | GgmlType::Q6_K
+                    | GgmlType::Q4_0
+                    | GgmlType::BF16
+                    | GgmlType::F32
+            )
+        {
+            let n_cols = t.dims[0] as usize;
+            let n_rows = t.dims[1] as usize;
+            let n_streams = 4usize;
+            if n_rows.is_multiple_of(n_streams) && n_cols.is_multiple_of(t.ggml_type.block_size())
+            {
+                let d = n_rows / n_streams;
+                let row_bytes = (n_cols / t.ggml_type.block_size()) * t.ggml_type.type_size();
+                let byte_size = n_rows * row_bytes;
+                let offset = cur_off;
+                jobs.push(PlannedJob {
+                    range_start: offset,
+                    range_end: offset + byte_size,
+                    kind: JobKind::Qwen4HcUpColMajor {
+                        src_offset: t.byte_offset as usize,
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        n_streams,
+                    },
+                });
+                entries.push(PackedEntry {
+                    name: t.name.clone(),
+                    layout: PackedLayout::Qwen4HcUpColMajor {
+                        ggml_type: t.ggml_type,
+                        n_rows,
+                        n_cols,
+                        n_streams,
+                        d,
+                        row_bytes,
+                        offset,
+                        byte_size,
+                    },
+                });
+                cur_off = offset + byte_size;
+                continue;
+            }
+        }
+
+        // Dense projections, norms, F32 router, shared experts stay raw 64-byte aligned.
+        let offset = cur_off;
+        jobs.push(PlannedJob {
+            range_start: offset,
+            range_end: offset + t.byte_size,
+            kind: JobKind::CopyRaw {
+                src_offset: t.byte_offset as usize,
+                byte_size: t.byte_size,
+            },
+        });
+        entries.push(PackedEntry {
+            name: t.name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type: t.ggml_type,
+                dims: t.dims,
+                ndims: t.ndims,
+                offset,
+                byte_size: t.byte_size,
+            },
+        });
+        cur_off = offset + t.byte_size;
+    }
+
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+    let source_fingerprint = LoopyPack::fingerprint_gguf(gguf);
+    let n_entries = entries.len();
+    let manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len: gguf.file_len(),
+        source_fingerprint: LoopyPack::fingerprint_hex(&source_fingerprint),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
+        GgufError::BufferSizeMismatch(format!("failed to serialize lpack manifest: {e}"))
+    })?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+
+    jobs.sort_by_key(|j| j.range_start);
+
+    Ok(PackPlan {
+        source_file_len: gguf.file_len(),
+        source_fingerprint,
+        n_entries,
+        manifest_bytes,
+        data_offset,
+        data_len,
+        jobs,
+    })
 }
