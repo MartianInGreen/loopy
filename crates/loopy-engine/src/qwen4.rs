@@ -64,6 +64,8 @@ const MOE_RENORM_EPS: f32 = 6.103_515_6e-5; // 2^-14
 /// The head also scans the rows of every context token outside it (`DraftCtx`). Verify
 /// recomputes every position with the full head, so neither changes the output.
 const DEFAULT_DRAFT_VOCAB: usize = 32768;
+/// MTP confidence gate when `LOOPY_QWEN4_SPEC_GATE` is unset (see `SpecGate`).
+const DEFAULT_SPEC_GATE: &str = "p:0.3";
 /// Plain decode cost assumed by `--spec auto` before it has measured one (ms per token).
 const DEFAULT_PLAIN_MS_PER_TOK: f64 = 18.9;
 /// MTP steps `--spec auto` runs before it may switch MTP off.
@@ -214,6 +216,8 @@ struct MtpScratch {
     tok: BufferView,
     /// u32 draft chain `[cur_tok, d_1, ..., d_16]`.
     draft: BufferView,
+    /// f32 confidence of each draft `[16][4]` (see `Qwen4OpsKernels::argmax_merge`).
+    conf: BufferView,
 }
 
 impl Scratch {
@@ -254,6 +258,7 @@ impl Scratch {
                 h_saved: f(w * hcd, "q4_mtp_h_saved")?,
                 tok: f(c, "q4_mtp_tok")?,
                 draft: f(w + 1, "q4_mtp_draft")?,
+                conf: f(w * 4, "q4_mtp_conf")?,
             })
         } else {
             None
@@ -436,6 +441,35 @@ struct DraftCtx {
     present: Vec<u64>,
 }
 
+/// Confidence gate of the MTP verify (`LOOPY_QWEN4_SPEC_GATE=<signal>:<t1>[,<t2>...]`): draft j
+/// joins the verify window only if it and every draft before it reach threshold `t[min(j, len-1)]`.
+/// `margin` is the draft head's best logit minus the best logit of every other partial, `p` the
+/// softmax of the best over the partial maxima. A window of one row is a plain decode step.
+/// Default `p:0.3`: past it a 2-token window (about 24.5 ms) pays for itself against a 1-token
+/// one (18.5 ms) plus the draft. `off` verifies every draft.
+#[derive(Clone, Debug)]
+struct SpecGate {
+    margin: bool,
+    thr: Vec<f32>,
+}
+
+impl SpecGate {
+    fn from_env() -> Option<Self> {
+        let v = std::env::var("LOOPY_QWEN4_SPEC_GATE").unwrap_or_else(|_| DEFAULT_SPEC_GATE.into());
+        let (sig, t) = v.trim().split_once(':')?;
+        let thr: Vec<f32> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if thr.is_empty() || !(sig == "margin" || sig == "p") {
+            return None;
+        }
+        Some(Self { margin: sig == "margin", thr })
+    }
+
+    fn pass(&self, j: usize, c: [f32; 4]) -> bool {
+        let v = if self.margin { c[0] - c[1] } else { 1.0 / c[2] };
+        v >= self.thr[j.min(self.thr.len() - 1)]
+    }
+}
+
 /// Verify bookkeeping encoded at the start of the next GPU submission.
 #[derive(Clone, Debug, Default)]
 struct PendingCommit {
@@ -564,6 +598,25 @@ pub struct MetalQwen4Engine {
     draft_ctx: Option<DraftCtx>,
     /// GPU ms of the MTP steps of the current generation (drafts and verify windows).
     spec_gpu_ms: f64,
+    /// The draft head writes the confidence of each draft (`conf`), for the speculation policy
+    /// and the log.
+    draft_conf: bool,
+    /// Print one line per MTP step with the drafts' confidence and how many were accepted
+    /// (`LOOPY_QWEN4_SPEC_LOG=1`; `=2` also computes the drafts' full-vocabulary logits).
+    spec_log: usize,
+    /// Full-vocabulary logits of drafts 0..4 (`LOOPY_QWEN4_SPEC_LOG=2`).
+    spec_dbg_logits: Option<BufferView>,
+    /// Routed expert ids of every trunk layer of the last window, `[layer][16][top_k]`
+    /// (`LOOPY_QWEN4_SPEC_LOG=3`, for the expert overlap of verify windows).
+    spec_dbg_topk: Option<BufferView>,
+    spec_gate: Option<SpecGate>,
+    /// Encode the 1-row verify tail next to the full one before the draft is read.
+    spec_gate_pre: bool,
+    /// MTP steps of the current generation whose gate let no draft into the verify window.
+    gated_steps: usize,
+    /// Wall ms of the last MTP step from its first encode: verify encoded, draft done, verify
+    /// committed, verify done; then the GPU ms of draft, part A and part B (for `SPECLOG`).
+    spec_times: [f64; 7],
 }
 
 impl MetalQwen4Engine {
@@ -644,6 +697,10 @@ impl MetalQwen4Engine {
         } else {
             None
         };
+        let spec_log = env_usize("LOOPY_QWEN4_SPEC_LOG", 0);
+        let spec_gate = if with_mtp { SpecGate::from_env() } else { None };
+        let spec_dbg_topk = if spec_log >= 3 { Some(shared(&device, cfg.n_trunk_layers * 16 * cfg.n_experts_used * 4, "q4_spec_dbg_topk")?.full_view()) } else { None };
+        let spec_dbg_logits = if with_mtp && spec_log == 2 { Some(shared(&device, 4 * cfg.vocab_size * 4, "q4_spec_dbg_logits")?.full_view()) } else { None };
         let draft_vocab = env_usize("LOOPY_QWEN4_DRAFT_VOCAB", DEFAULT_DRAFT_VOCAB);
         let draft_rows = if draft_vocab == 0 { cfg.vocab_size } else { draft_vocab.min(cfg.vocab_size) } as u32;
         Ok(Self {
@@ -708,6 +765,14 @@ impl MetalQwen4Engine {
             stage_counts: std::cell::RefCell::new(BTreeMap::new()),
             draft_ctx,
             mtp_merge: std::env::var("LOOPY_QWEN4_MTP_MERGE").map_or(true, |v| v.trim() != "0"),
+            draft_conf: with_mtp && (spec_log > 0 || spec_gate.is_some()),
+            spec_log,
+            spec_dbg_logits,
+            spec_dbg_topk,
+            spec_gate,
+            spec_gate_pre: std::env::var("LOOPY_QWEN4_SPEC_GATE_PRE").map_or(true, |v| v.trim() != "0"),
+            gated_steps: 0,
+            spec_times: [0.0; 7],
         })
     }
 
@@ -1315,6 +1380,19 @@ impl MetalQwen4Engine {
         Ok(())
     }
 
+    /// `LOOPY_QWEN4_SPEC_LOG=3`: copy this layer's top-k ids (written by router_select or by the
+    /// routed gate/up) for the expert-overlap stats.
+    fn spec_dbg_copy_topk(&self, cmd: &mut CommandBatch<'_>, mw: &Qwen4MoeLayerWeights, ids: &BufferView, n: usize) -> Result<()> {
+        if let Some(dt) = &self.spec_dbg_topk {
+            if let Some(il) = self.weights.layers.iter().position(|l| std::ptr::eq(&l.moe, mw)) {
+                let top_k = self.cfg().n_experts_used;
+                let w = 16 * top_k * 4;
+                self.o.copy_f32(cmd, ids, &dt.slice(il * w, n * top_k * 4), (n * top_k) as u32)?;
+            }
+        }
+        Ok(())
+    }
+
     fn enc_moe(&self, cmd: &mut CommandBatch<'_>, mw: &Qwen4MoeLayerWeights, n: usize, mode: Mode) -> Result<()> {
         let cfg = self.cfg();
         let s = &self.s;
@@ -1345,6 +1423,7 @@ impl MetalQwen4Engine {
                 if !fused && !self.skip("router") && !self.skip("topk") {
                     self.q.router_select(cmd, n_exp as u32, top_k as u32, &logits, &ids, &tw, nt)?;
                     self.step(cmd, 1, "topk")?;
+                    self.spec_dbg_copy_topk(cmd, mw, &ids, n)?;
                 }
                 if self.skip("moe") {
                     return Ok(());
@@ -1353,6 +1432,7 @@ impl MetalQwen4Engine {
                     if fused && !self.skip("moe_gate_up") {
                         self.q.moe_gate_up_route(cmd, m, &cur, d as u32, &logits, &ids, &tw, &inter, &sh_gate, nt)?;
                         self.step(cmd, 1, "moe_gate_up")?;
+                        self.spec_dbg_copy_topk(cmd, mw, &ids, n)?;
                     } else if !self.skip("moe_gate_up") {
                         self.q.moe_gate_up(cmd, m, &cur, d as u32, &ids, &inter, &sh_gate, nt)?;
                         self.step(cmd, 1, "moe_gate_up")?;
@@ -1515,9 +1595,10 @@ impl MetalQwen4Engine {
     }
 
     /// MTP layer (`blk.40`) over `n` pairs `(tok_src[i], h_src[i])` at MTP positions `pos..` of
-    /// sequence 0. With `head`, the draft argmax of the last row goes to `head[0]`. Leaves the MTP
-    /// `h_nextn` of each row in `res_hc`.
-    fn enc_mtp(&self, cmd: &mut CommandBatch<'_>, tok_src: &BufferView, h_src: &BufferView, n: usize, pos: usize, head: Option<&BufferView>) -> Result<()> {
+    /// sequence 0. With `head = Some(j)`, the draft argmax of the last row goes to `draft[j + 1]`
+    /// (and, with `draft_conf`, its confidence to `conf[j]`). Leaves the MTP `h_nextn` of each row
+    /// in `res_hc`.
+    fn enc_mtp(&self, cmd: &mut CommandBatch<'_>, tok_src: &BufferView, h_src: &BufferView, n: usize, pos: usize, head: Option<usize>) -> Result<()> {
         let mw = self.weights.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("model has no MTP layer".into()))?;
         let ms = self.s.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("MTP buffers not allocated".into()))?;
         let cfg = self.cfg();
@@ -1557,26 +1638,37 @@ impl MetalQwen4Engine {
         }
         self.enc_hc_pre(cmd, &lw.hc_ffn, 0, n, mode, "mtp_hc")?;
         self.enc_moe(cmd, &lw.moe, n, mode)?;
-        if let Some(out) = head {
+        if let Some(j) = head {
             self.enc_hc_pre(cmd, &mw.hc_head, n - 1, 1, Mode::Seq, "mtp_head")?;
             let cur = rows(&self.s.cur, n - 1, 1, d);
             let w = self.weights.output.q4w();
-            match self.draft_ctx.as_ref().filter(|c| c.n > 0 && (self.draft_rows as usize) < self.cfg().vocab_size) {
-                None => {
-                    self.q.lm_head_argmax(cmd, &w, d as u32, &cur, d as u32, &self.s.lm_scratch, out, 1, self.draft_rows)?;
-                    self.step(cmd, 2, "mtp_lm")?;
-                }
-                Some(c) => {
-                    // Shortlist and context rows side by side, then one merge of both partial sets.
-                    let ls = &self.s.lm_scratch;
-                    let n1 = self.q.lm_head_argmax_partials(cmd, &w, d as u32, &cur, ls, self.draft_rows)?;
-                    let cw = Q4Weight { view: c.w.slice(0, c.n * c.row_bytes), ty: w.ty };
-                    let part2 = ls.slice(n1 as usize * 8, ls.len - n1 as usize * 8);
-                    let n2 = self.q.lm_head_argmax_partials(cmd, &cw, d as u32, &cur, &part2, c.n as u32)?;
-                    self.step(cmd, 2, "mtp_lm")?;
-                    self.o.argmax_merge(cmd, ls, n1, n2, &c.ids, out)?;
-                    self.step(cmd, 1, "mtp_lm")?;
-                }
+            let out = ms.draft.slice((j + 1) * 4, 4);
+            let conf = rows(&ms.conf, j, 1, 4);
+            let ctx = self.draft_ctx.as_ref().filter(|c| c.n > 0 && (self.draft_rows as usize) < self.cfg().vocab_size);
+            if ctx.is_none() && !self.draft_conf {
+                self.q.lm_head_argmax(cmd, &w, d as u32, &cur, d as u32, &self.s.lm_scratch, &out, 1, self.draft_rows)?;
+                self.step(cmd, 2, "mtp_lm")?;
+            } else {
+                // Shortlist and context rows side by side, then one merge of both partial sets
+                // (which also writes the draft's confidence when the policy reads it).
+                let ls = &self.s.lm_scratch;
+                let n1 = self.q.lm_head_argmax_partials(cmd, &w, d as u32, &cur, ls, self.draft_rows)?;
+                let (n2, ids) = match ctx {
+                    Some(c) => {
+                        let cw = Q4Weight { view: c.w.slice(0, c.n * c.row_bytes), ty: w.ty };
+                        let part2 = ls.slice(n1 as usize * 8, ls.len - n1 as usize * 8);
+                        (self.q.lm_head_argmax_partials(cmd, &cw, d as u32, &cur, &part2, c.n as u32)?, c.ids.clone())
+                    }
+                    None => (0, ms.tok.clone()),
+                };
+                self.step(cmd, 1 + (n2 > 0) as u32, "mtp_lm")?;
+                self.o.argmax_merge(cmd, ls, n1, n2, &ids, &out, self.draft_conf.then_some(&conf))?;
+                self.step(cmd, 1, "mtp_lm")?;
+            }
+            if let Some(lg) = self.spec_dbg_logits.as_ref().filter(|_| j < 4) {
+                let vocab = self.cfg().vocab_size;
+                self.q.lm_head_logits(cmd, &w, d as u32, vocab as u32, &cur, d as u32, &lg.slice(j * vocab * 4, vocab * 4), 1)?;
+                self.step(cmd, 1, "mtp_lm_dbg")?;
             }
         }
         Ok(())
@@ -1603,7 +1695,7 @@ impl MetalQwen4Engine {
             let cur = Self::read_u32(draft, 0, 1);
             Self::write_u32(&ms.tok, na, &cur);
             let n = na + 1;
-            self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, start - na, Some(&draft.slice(4, 4)))?;
+            self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, start - na, Some(0))?;
             h_row = rows(&self.s.res_hc, na, 1, hcd);
             j0 = 1;
         } else {
@@ -1611,7 +1703,7 @@ impl MetalQwen4Engine {
         }
         for j in j0..k {
             let h = if j == j0 { h_row.clone() } else { rows(&self.s.res_hc, 0, 1, hcd) };
-            self.enc_mtp(cmd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(&draft.slice((j + 1) * 4, 4)))?;
+            self.enc_mtp(cmd, &draft.slice(j * 4, 4), &h, 1, start + j, Some(j))?;
         }
         Ok(())
     }
@@ -1623,13 +1715,26 @@ impl MetalQwen4Engine {
 
     fn enc_pending_parts(&self, cmd: &mut CommandBatch<'_>, do_replay: bool, do_refresh: bool) -> Result<()> {
         if let Some(n_keep) = self.pending.replay.filter(|_| do_replay) {
+            let p_new = self.seqs[0].parity;
+            self.enc_replay(cmd, 0..self.cfg().n_trunk_layers, n_keep, 1 - p_new, p_new)?;
+        }
+        if let Some((pos, n)) = self.pending.refresh.filter(|_| do_refresh) {
+            let ms = self.s.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("MTP buffers not allocated".into()))?;
+            let hcd = self.cfg().hc_dim();
+            self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, pos, None)?;
+        }
+        Ok(())
+    }
+
+    /// Replays the first `n_keep` rows of the last window through the GDN and PLE conv states of
+    /// `layers`: reads arena `p_old`, writes arena `p_new`, from the GDN inputs each layer kept.
+    fn enc_replay(&self, cmd: &mut CommandBatch<'_>, layers: std::ops::Range<usize>, n_keep: usize, p_old: usize, p_new: usize) -> Result<()> {
+        {
             let cfg = self.cfg();
             let sq = &self.seqs[0];
-            let p_new = sq.parity;
-            let p_old = 1 - p_new;
             let vd = cfg.ssm_value_dim();
             let mut nd = 0u32;
-            for (il, lw) in self.weights.layers.iter().enumerate() {
+            for (il, lw) in self.weights.layers.iter().enumerate().take(layers.end).skip(layers.start) {
                 if let (Some(pw), Some(conv)) = (&lw.ple, &sq.ple_conv) {
                     let hcd = cfg.hc_dim();
                     self.o.ple_fusion(
@@ -1678,12 +1783,9 @@ impl MetalQwen4Engine {
                     nd += 1;
                 }
             }
-            self.step(cmd, nd, "replay")?;
-        }
-        if let Some((pos, n)) = self.pending.refresh.filter(|_| do_refresh) {
-            let ms = self.s.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("MTP buffers not allocated".into()))?;
-            let hcd = self.cfg().hc_dim();
-            self.enc_mtp(cmd, &ms.tok.slice(0, n * 4), &rows(&ms.h_saved, 0, n, hcd), n, pos, None)?;
+            if nd > 0 {
+                self.step(cmd, nd, "replay")?;
+            }
         }
         Ok(())
     }
@@ -1988,6 +2090,29 @@ impl MetalQwen4Engine {
         let inter = rows(&s.moe_inter, 0, n, Q4Q_MOE_SLOTS as usize * cfg.expert_ff);
         let sh_gate = s.sh_gate.slice(0, n.next_multiple_of(4) * 4);
         let logits = rows(&s.router_logits, 0, n, cfg.n_experts);
+        // `LOOPY_CB_OVERLAP=<o>`: the routed experts of row t share o experts with row t - 1 (at
+        // other slots), so the MoE classes see the expert reuse of a real verify window.
+        if let Some(ov) = std::env::var("LOOPY_CB_OVERLAP").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            let mut prev: Vec<u32> = (0..top_k as u32).map(|i| (i * 37 + 11) % 256).collect();
+            let mut all = Vec::new();
+            for t in 0..n {
+                if t > 0 {
+                    let mut next: Vec<u32> = prev.iter().rev().take(ov.min(top_k)).copied().collect();
+                    let mut c = 0u32;
+                    while next.len() < top_k {
+                        let e = (prev[0] + 101 + 13 * c + 29 * t as u32) % 256;
+                        c += 1;
+                        if !prev.contains(&e) && !next.contains(&e) {
+                            next.push(e);
+                        }
+                    }
+                    next.rotate_left(1);
+                    prev = next;
+                }
+                all.extend_from_slice(&prev);
+            }
+            Self::write_u32(&ids, 0, &all);
+        }
         let mut times = Vec::new();
         let mut nd = 0u32;
         for _ in 0..reps {
@@ -2434,7 +2559,6 @@ impl MetalQwen4Engine {
             return Ok(None);
         }
         self.check_tokens(0, &[cur])?;
-        let hcd = self.cfg().hc_dim();
         let n_layers = self.cfg().n_trunk_layers;
         let split = self.ple_layer.min(n_layers);
         let (draft, h_saved) = {
@@ -2453,38 +2577,157 @@ impl MetalQwen4Engine {
         self.mtp_kv_len = start + 1;
         let segs = [Seg { seq: 0, r0: 0, len: n, pos }];
         self.dispatches.set(0);
+        let t_start = Instant::now();
         let mut ca = begin_cb(&dev, rs, prof, "qwen4_verify_a")?;
         self.enc_embed(&mut ca, &draft.slice(0, n * 4), n)?;
         self.enc_layers(&mut ca, 0..split, &segs, n, Mode::Seq)?;
         let pa = ca.commit_async()?;
-        let mut cb = begin_cb(&dev, rs, prof, "qwen4_verify_b")?;
-        self.enc_layers(&mut cb, split..n_layers, &segs, n, Mode::Seq)?;
-        self.o.copy_f32(&cb, &rows(&self.s.res_hc, 0, n, hcd), &rows(&h_saved, 0, n, hcd), (n * hcd) as u32)?;
-        self.enc_head(&mut cb, 0, n, SamplingMode::Greedy)?;
+        let cb = self.enc_verify_tail(&dev, rs, pos, n, n, &h_saved)?;
+        // With the gate on, the 1-row tail is encoded too while the draft runs, so a gated step
+        // does not wait for the CPU (`LOOPY_QWEN4_SPEC_GATE_PRE`).
+        let mut cb1 = if self.spec_gate.is_some() && self.spec_gate_pre { Some(self.enc_verify_tail(&dev, rs, pos, 1, n, &h_saved)?) } else { None };
+        let t_enc = t_start.elapsed().as_secs_f64() * 1000.0;
         let (td, _) = pd.wait()?;
-        let drafts = Self::read_u32(&draft, 1, k);
-        let mut win = Vec::with_capacity(n);
-        win.push(cur);
-        win.extend_from_slice(&drafts);
-        self.check_tokens(0, &win)?;
-        self.push_tokens_and_gather(0, &win, 0)?;
-        let pb = cb.commit_async()?;
+        let t_pd = t_start.elapsed().as_secs_f64() * 1000.0;
+        let mut drafts = Self::read_u32(&draft, 1, k);
+        // Confidence gate: verify only the leading drafts the draft head is sure enough of. The
+        // layers before the PLE layer already ran on all `n` rows; row t of them has the bits of
+        // an m-row window, and the recurrent states of those layers are replayed for m rows.
+        let m = match &self.spec_gate {
+            Some(g) => 1 + (0..k).take_while(|&j| g.pass(j, self.read_conf(j))).count(),
+            None => n,
+        };
+        let pb = if m < n {
+            drop(cb);
+            drafts.truncate(m - 1);
+            let cb = match cb1.take().filter(|_| m == 1) {
+                Some(c) => c,
+                None => self.enc_verify_tail(&dev, rs, pos, m, n, &h_saved)?,
+            };
+            let mut win = Vec::with_capacity(m);
+            win.push(cur);
+            win.extend_from_slice(&drafts);
+            self.check_tokens(0, &win)?;
+            self.push_tokens_and_gather(0, &win, 0)?;
+            cb.commit_async()?
+        } else {
+            let mut win = Vec::with_capacity(n);
+            win.push(cur);
+            win.extend_from_slice(&drafts);
+            self.check_tokens(0, &win)?;
+            self.push_tokens_and_gather(0, &win, 0)?;
+            cb.commit_async()?
+        };
+        let t_commit = t_start.elapsed().as_secs_f64() * 1000.0;
         let (ta, _) = pa.wait()?;
         let (tb, _) = pb.wait()?;
+        let t_end = t_start.elapsed().as_secs_f64() * 1000.0;
+        self.spec_times = [t_enc, t_pd, t_commit, t_end, td.gpu_ms, ta.gpu_ms, tb.gpu_ms];
         self.spec_gpu_ms += td.gpu_ms + ta.gpu_ms + tb.gpu_ms;
         let sq = &mut self.seqs[0];
         sq.parity ^= 1;
-        sq.seq_len += n;
-        let out = self.read_out_tok(n);
+        sq.seq_len += m;
+        let out = self.read_out_tok(m);
+        let kv = m - 1;
         let mut accepted = 0usize;
-        while accepted < k && drafts[accepted] == out[accepted] {
+        while accepted < kv && drafts[accepted] == out[accepted] {
             accepted += 1;
         }
-        self.commit_verify_replay(pos, n, accepted + 1, &drafts[..accepted], true)?;
-        stats.verify_steps += 1;
-        stats.drafted += k;
-        stats.accepted += accepted;
+        if self.spec_log > 0 {
+            let full = Self::read_u32(&draft, 1, k);
+            self.log_spec_step(pos, &full, &out, accepted, m);
+        }
+        self.commit_verify_replay(pos, m, accepted + 1, &drafts[..accepted], true)?;
+        if kv > 0 {
+            stats.verify_steps += 1;
+            stats.drafted += kv;
+            stats.accepted += accepted;
+        } else {
+            self.gated_steps += 1;
+        }
         Ok(Some(out[..=accepted].to_vec()))
+    }
+
+    /// Confidence of draft `j` as the draft head wrote it (`argmax_merge`).
+    fn read_conf(&self, j: usize) -> [f32; 4] {
+        let ms = self.s.mtp.as_ref().unwrap();
+        let p = unsafe { ms.conf.buffer.contents_ptr().add(ms.conf.offset).cast::<f32>() };
+        std::array::from_fn(|i| unsafe { p.add(j * 4 + i).read_volatile() })
+    }
+
+    /// Prints one `SPECLOG` line per MTP step: position, accepted count, and per draft its token,
+    /// the verify token, the partial-based confidence (best logit, best other partial, sum of exp
+    /// over partials) and, with the full logits, the top-1 probability, the top-1 to top-2 margin
+    /// and the draft's rank over the whole vocabulary.
+    fn log_spec_step(&self, pos: usize, drafts: &[u32], out: &[u32], accepted: usize, m: usize) {
+        let t = self.spec_times;
+        let mut line = format!(
+            "SPECLOG pos={pos} k={} m={m} acc={accepted} ms enc={:.3} pd={:.3} commit={:.3} end={:.3} gpu d={:.3} a={:.3} b={:.3}",
+            drafts.len(),
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            t[4],
+            t[5],
+            t[6]
+        );
+        for (j, &dj) in drafts.iter().enumerate() {
+            let c = self.read_conf(j);
+            let v = out.get(j).map_or(-1, |&x| x as i64);
+            line += &format!(" | d={dj} v={v} best={:.4} second={:.4} sumexp={:.5}", c[0], c[1], c[2]);
+            if let Some(lg) = self.spec_dbg_logits.as_ref().filter(|_| j < 4) {
+                let vocab = self.cfg().vocab_size;
+                let p = unsafe { lg.buffer.contents_ptr().add(lg.offset).cast::<f32>().add(j * vocab) };
+                let l: Vec<f32> = (0..vocab).map(|i| unsafe { p.add(i).read_volatile() }).collect();
+                let (mut b1, mut b2) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+                let mut a1 = 0usize;
+                for (i, &x) in l.iter().enumerate() {
+                    if x > b1 {
+                        b2 = b1;
+                        b1 = x;
+                        a1 = i;
+                    } else if x > b2 {
+                        b2 = x;
+                    }
+                }
+                let z: f64 = l.iter().map(|&x| ((x - b1) as f64).exp()).sum();
+                let ld = l[dj as usize];
+                let rank = l.iter().filter(|&&x| x > ld).count();
+                let pv = out.get(j).map_or(0.0, |&o| ((l[o as usize] - b1) as f64).exp() / z);
+                line += &format!(" fp1={:.5} fmargin={:.4} frank={rank} fargmax={a1} fpv={pv:.5}", 1.0 / z, b1 - b2);
+            }
+        }
+        if let (Some(dt), true) = (&self.spec_dbg_topk, m >= 2) {
+            let top_k = self.cfg().n_experts_used;
+            let mut ov = Vec::new();
+            for il in 0..self.cfg().n_trunk_layers {
+                let a = Self::read_u32(dt, il * 16 * top_k, top_k);
+                let b = Self::read_u32(dt, il * 16 * top_k + top_k, top_k);
+                ov.push(b.iter().filter(|x| a.contains(x)).count());
+            }
+            line += &format!(" | overlap {ov:?}");
+        }
+        eprintln!("{line}");
+    }
+
+    /// Part B of an MTP verify window of `m` rows at `pos` whose part A (layers before the PLE
+    /// layer) ran on `n >= m` rows: replay of those layers' recurrent states for `m` rows when
+    /// `m < n`, the remaining layers, the copy of the hidden states for the MTP refresh, the head.
+    fn enc_verify_tail<'d>(&self, dev: &'d MetalDevice, rs: Option<&'d ResidencySet>, pos: usize, m: usize, n: usize, h_saved: &BufferView) -> Result<CommandBatch<'d>> {
+        let hcd = self.cfg().hc_dim();
+        let n_layers = self.cfg().n_trunk_layers;
+        let split = self.ple_layer.min(n_layers);
+        let segs = [Seg { seq: 0, r0: 0, len: m, pos }];
+        let mut cb = begin_cb(dev, rs, self.profiling, "qwen4_verify_b")?;
+        if m < n {
+            let p = self.seqs[0].parity;
+            self.enc_replay(&mut cb, 0..split, m, p, 1 - p)?;
+        }
+        self.enc_layers(&mut cb, split..n_layers, &segs, m, Mode::Seq)?;
+        self.o.copy_f32(&cb, &rows(&self.s.res_hc, 0, m, hcd), &rows(h_saved, 0, m, hcd), (m * hcd) as u32)?;
+        self.enc_head(&mut cb, 0, m, SamplingMode::Greedy)?;
+        Ok(cb)
     }
 
     /// Verify window `[cur_tok, d_1..d_k]` at positions `seq_len..`: greedy next token for every
@@ -2584,6 +2827,7 @@ impl MetalQwen4Engine {
         let decode_start = Instant::now();
         self.decode_gpu_ms = 0.0;
         self.spec_gpu_ms = 0.0;
+        self.gated_steps = 0;
         let mut spec_wall_ms = 0.0f64;
         if cfg.max_tokens > 0 {
             let first = if greedy { pf.next_token_id } else { sampler.sample(pf.logits.as_deref().unwrap_or(&[])) };
@@ -2765,10 +3009,11 @@ impl MetalQwen4Engine {
             if stats.verify_steps > 0 {
                 let st = stats.verify_steps as f64;
                 eprintln!(
-                    "[loopy] qwen4 metal spec: {:.3} ms wall, {:.3} ms GPU per MTP step ({} steps)",
+                    "[loopy] qwen4 metal spec: {:.3} ms wall, {:.3} ms GPU per MTP step ({} verify steps, {} gated steps)",
                     spec_wall_ms / st,
                     self.spec_gpu_ms / st,
-                    stats.verify_steps
+                    stats.verify_steps,
+                    self.gated_steps
                 );
             }
         }

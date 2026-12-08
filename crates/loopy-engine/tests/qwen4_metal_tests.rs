@@ -418,6 +418,7 @@ fn decode_bench() {
         println!("DBWIN n={n}: wall {:.2} ms, gpu {:.2} ms (median of 9)", ms[4].0, ms[4].1);
     }
     let mut v = Vec::new();
+    e.reset_profile();
     for _ in 0..9 {
         let t = std::time::Instant::now();
         e.draft_mtp_greedy(cur, 1).unwrap();
@@ -425,6 +426,9 @@ fn decode_bench() {
     }
     v.sort_by(|a, b| a.total_cmp(b));
     println!("DBDRAFT k=1: wall {:.2} ms (median of 9)", v[4]);
+    if std::env::var("LOOPY_QWEN4_PROFILE").is_ok_and(|v| v == "1") {
+        println!("DBDRAFT profile (9 drafts)\n{}", e.profile_table());
+    }
     assert_eq!(bad, 0, "token mismatches");
 }
 

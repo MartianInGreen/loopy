@@ -73,7 +73,8 @@ pub struct Q4oCopyParams {
 pub struct Q4oArgmaxMergeParams {
     pub n1: u32,
     pub n2: u32,
-    pub _pad: [u32; 2],
+    pub want_conf: u32,
+    pub _pad: u32,
 }
 
 /// `mode`: 0 RMSNorm `(x * inv_rms) * w`, 1 L2 norm `x / sqrt(sum(x^2) + eps)`.
@@ -511,6 +512,9 @@ impl Qwen4OpsKernels {
 
     /// Argmax of one token over `n1` lm-head partials with vocabulary rows followed by `n2`
     /// partials whose rows index `ids` (see `Qwen4QuantKernels::lm_head_argmax_partials`).
+    /// With `conf` (4 floats), also writes the confidence of the pick from the partials: the best
+    /// logit, the best logit of any other partial and `sum(exp(v - best))` over the partials.
+    #[allow(clippy::too_many_arguments)]
     pub fn argmax_merge(
         &self,
         cmd: &CommandBatch<'_>,
@@ -519,15 +523,20 @@ impl Qwen4OpsKernels {
         n2: u32,
         ids: &BufferView,
         out_tok: &BufferView,
+        conf: Option<&BufferView>,
     ) -> Result<(), MetalError> {
         check_len("argmax_merge", "part", part, (n1 + n2) as usize * 8)?;
         check_len("argmax_merge", "out_tok", out_tok, 4)?;
+        if let Some(c) = conf {
+            check_len("argmax_merge", "conf", c, 16)?;
+        }
         let pso = self.pso("q4o_argmax_merge")?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, part);
         cmd.set_view(1, ids);
         cmd.set_view(2, out_tok);
-        cmd.set_bytes(3, &Q4oArgmaxMergeParams { n1, n2, _pad: [0; 2] });
+        cmd.set_bytes(3, &Q4oArgmaxMergeParams { n1, n2, want_conf: conf.is_some() as u32, _pad: 0 });
+        cmd.set_view(4, conf.unwrap_or(out_tok));
         cmd.dispatch_threadgroups([1, 1, 1], [256, 1, 1]);
         Ok(())
     }

@@ -1096,7 +1096,7 @@ fn lm_head_argmax_and_logits() {
                 let b = c.k.lm_head_argmax_partials(cmd, &ewv, d as u32, &xv, &p2, extra.len() as u32).unwrap();
                 assert_eq!(b, (extra.len() as u32).div_ceil(16));
                 cmd.memory_barrier_buffers();
-                ops.argmax_merge(cmd, &part, a, b, &ids, &out).unwrap();
+                ops.argmax_merge(cmd, &part, a, b, &ids, &out, None).unwrap();
             });
             let mut best = 0usize;
             for v in (1..n1).chain(extra.iter().map(|&e| e as usize)) {

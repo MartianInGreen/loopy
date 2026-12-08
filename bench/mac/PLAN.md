@@ -1304,3 +1304,124 @@ Accepted, one commit each: router top-k inside the per-token MoE gate/up (f16fa2
 Why it stops: what is left in this track's scope is under 2% of a step. On the head the 2-token window is 23.9 ms. The small kernels left cost 0.23 ms (QSA attention) and 0.09 ms (QSA prep) when skipped outright, 1.3% together; the embed, PLE and lm_head reduce steps are one dispatch each per window. The GDN recurrence (0.9 to 1.06 ms) streams 30 states of about 4 MB at 230 GB/s, the box's bandwidth. Everything else on the critical path is the weight kernels (gate/up 4.5 ms, down 2.7 ms, router GEMV 0.7 ms, the projections) and HC, which belong to other tracks, and the barriers between dependent weight stages. Those barriers (router GEMV to gate/up to down, about 120 per window) are true data dependencies; removing them needs threadgroups of one dispatch to wait on each other, which Metal does not guarantee to make progress, and a hang would wedge the shared box. Not tried. Two encoders do not overlap on this GPU (SCHED track), so there is no other way to fill the gaps.
 
 Left on the table, each under 0.5% of a step: folding QSA prep into the attention prologue (each threadgroup would normalise and rope its window's new keys itself; at most 0.09 ms), a last-threadgroup merge for split attention (saves the merge dispatch once a prompt passes 128 keys), and more parallel indexer scoring (long_context only, 10 dispatches of about 30 us).
+
+### 2026-12-07 17:00 UTC: SPEC track (branch qwen4-d3-spec), draft confidence against acceptance
+
+This track owns the speculation policy, the MTP draft code and the inner loops of the MoE weight kernels for 2-token windows. It runs in `~/loopy-sp` on the box.
+
+Measurement first. `q4o_argmax_merge` can now also write the draft's confidence from the LM-head partials it already merges (one more pass over about 2100 partials, a few microseconds): the best logit, the best logit of any other partial, and the sum of `exp(v - best)` over the partial maxima, so `p = 1 / sum` is the softmax of the best draft over the partial maxima (an upper bound of its real probability). `LOOPY_QWEN4_SPEC_LOG=1` prints one `SPECLOG` line per MTP step with these values, the verify token and how many drafts were accepted; `=2` also computes each draft's full-vocabulary logits for comparison (`fp1`, the real top-1 probability, and the full argmax). The verify path does not change, so the tokens do not either.
+
+Job `speclog1`: decode_bench, 384 tokens per prompt, k=1 and k=2, one generation each. 876 k=1 steps and 751 k=2 steps. Acceptance of the first draft by `p` bucket (all prompts):
+
+| p | <0.2 | 0.2-0.3 | 0.3-0.4 | 0.4-0.5 | 0.5-0.6 | 0.6-0.7 | 0.7-0.8 | 0.8-0.9 | >=0.9 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steps | 34 | 54 | 50 | 60 | 66 | 64 | 62 | 67 | 419 |
+| accepted | 9% | 20% | 34% | 48% | 52% | 69% | 81% | 88% | 97% |
+
+The partial-based `p` sorts drafts as well as the real top-1 probability does (`fp1` buckets give 18%, 20%, 42%, 56%, 49%, 74%, 78%, 89%, 97%), so the cheap signal is enough. The margin to the second partial is noisier (a 0-0.5 margin still accepts 39% on short_qa). Most low-confidence drafts are on story_gen: 87 of its 249 steps have p < 0.4, against 26 of 213 on short_qa.
+
+A step that verifies a draft costs the draft (1.3 ms) and a 2-token window (24.4 ms) for 1 + q tokens, where q is the chance the draft is accepted. Verifying nothing costs the draft and a 1-token window (18.4 ms) for 1 token. Skipping the verify pays when q < (24.4 - 18.4) / (18.4 + 1.3) = 0.30, which is the p < 0.3 to 0.4 range.
+
+Second draft (k=2): given the first was accepted, the second is accepted 22% of the time with margin < 1 and 96% with margin >= 6, but only 27 of 553 steps reach that. Over all steps that reach the highest bucket of both drafts, 76% to 92%. A 3-token window costs 34.8 ms against 24.4, so the third row has to be accepted more than about 82% of the time, and k=2 also pays a second draft (+1.1 ms) on every step. Replaying the k=2 log with every pair of thresholds (first draft gated at t1, second at t2) never beats plain k=1 on any prompt: the best settings reach 0.95 to 1.0 of k=1. Confidence-gated k=2 and k=3 are rejected from the log, without an engine run.
+
+Shortlist cost: the full-vocabulary argmax differs from the 32768-row shortlist plus context rows on 6 / 12 / 3 / 18 of 213 / 211 / 203 / 249 steps, always with a winner past id 32768, and the full head would have been accepted on 5 / 10 / 2 / 7 of them. That is 0.5% to 2.6% of tokens per prompt, against 1.45 ms (5.6% of a step) for the full head, so the shortlist stays.
+
+### 2026-12-07 18:40 UTC: SPEC track, MoE pair form for 2-token windows (rejected)
+
+The verify window's two tokens pick 3.4 of 8 routed experts in common on average (`LOOPY_QWEN4_SPEC_LOG=3` overlap log), and both use the shared expert. The pair form (`LOOPY_Q4_MOE_PAIR=1`, n_tok function constant 2, constant-memory grid only) read each common expert once for both tokens: in gate_up the two threadgroups of a common expert each took 8 of the tile's 16 rows for both tokens, and down_combine walked token 0's slots, paired each with token 1's slot of the same expert, then did token 1's leftovers. Same bits as the per-token form; the MoE kernel tests gained 2-token cases with no common expert, common experts at different slots, and all 8 common, and passed on the box.
+
+Job `pair1`, class bench at n=2 with 3 common experts per window (`LOOPY_CB_OVERLAP=3`), two runs each:
+
+| ms per 40 layers | per-token, barriers | pair, barriers | per-token, no barriers | pair, no barriers |
+| --- | ---: | ---: | ---: | ---: |
+| moe_gu | 4.53 / 4.52 | 4.62 / 4.60 | 4.17 / 4.18 | 3.51 / 3.51 |
+| moe_dn | 2.98 / 2.95 | 3.59 / 3.58 | 2.53 / 2.52 | 2.75 / 2.75 |
+| moe | 7.29 / 7.25 | 7.35 / 7.30 | 6.42 / 6.42 | 6.04 / 6.03 |
+
+decode_bench mtp1 mean, C X C X C: 67.36, 67.23, 67.29, 67.25, 67.33 tok/s. Plain decode does not use it (n=1) and did not move.
+
+Why it loses: the second read of a common expert is already cheap, because the two tokens' threadgroups of that expert run at about the same time and the second one hits the cache. Bytes are not what a 2-token MoE dispatch waits on. Without barriers the pair gate_up is 16% faster (fewer instructions per byte), but in the real chain every dispatch waits on its slowest threadgroup, and the pair form makes the common-expert threadgroups twice as long while the rest stay the same. Rejected and removed. Splitting the paired work finer (4 rows per half) would bring back the per-threadgroup length but also the duplicate x loads it was meant to save; not tried.
+
+### 2026-12-07 19:15 UTC: SPEC track, confidence gate on the MTP verify (accepted)
+
+`LOOPY_QWEN4_SPEC_GATE=p:<t>`: after the draft command buffer finishes, the CPU reads the draft's `p` (above) and verifies the draft only if `p >= t`. Otherwise the verify window is one row (a plain decode step that also feeds the next draft). Part A (embed and layer 0) was already committed for 2 rows, so the 1-row tail first replays layer 0's recurrent state for the kept row from the old arena, the same replay a rejected draft takes. The 1-row tail is encoded next to the 2-row one while the draft runs (`LOOPY_QWEN4_SPEC_GATE_PRE`, default on), so a gated step commits 1.49 ms after the step starts instead of 1.64.
+
+Step timing from the `SPECLOG` lines (gate p:0.3, short_qa and story_gen): a gated step takes 19.9 ms wall (draft 1.42, part A 0.45, 1-row part B 17.9 GPU ms), a verified one 25.5 ms (part B 23.5).
+
+Job `gate2`, decode_bench mtp1, C X1 X2 C X1 X2 C with X1 = p:0.3 and X2 = p:0.25:
+
+| run | short_qa | code_refactor | long_context | story_gen | mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| control | 74.64 | 66.66 | 68.38 | 59.75 | 67.36 |
+| p:0.3 | 74.83 | 66.79 | 68.57 | 62.62 | 68.20 |
+| p:0.25 | 74.91 | 66.95 | 69.19 | 61.63 | 68.17 |
+| control | 74.45 | 66.57 | 68.46 | 59.83 | 67.33 |
+| p:0.3 | 74.78 | 67.02 | 68.74 | 62.56 | 68.28 |
+| p:0.25 | 74.76 | 66.90 | 69.18 | 61.59 | 68.11 |
+| control | 74.66 | 66.72 | 68.40 | 59.85 | 67.41 |
+
+p:0.3 beats both adjacent controls twice, +1.3% on the mean, every prompt up, story_gen +4.6%. p:0.25 helps long_context more and story_gen less; p:0.4 (job `gate1`) cost short_qa 1.8%. Tokens are the same in every run. Made the default, `LOOPY_QWEN4_SPEC_GATE=off` turns it off. It applies to `--spec mtp` and `--spec auto` in the pipelined MTP loop; the profiling path (`spec_step`) still verifies every draft.
+
+Draft cost: the standalone 1-draft call is 1.25 to 1.31 ms wall, and 1.42 GPU ms inside a pipelined step, where it also runs the merged MTP refresh (2 or 3 MTP rows). The per-stage profile (`LOOPY_QWEN4_PROFILE=1`, one command buffer per stage) is dominated by per-buffer overhead (6.9 ms per draft) and does not split it usefully. The 32768-row shortlist head reads 55 MB of Q6_K rows, 0.3 to 0.4 ms of it; a smaller shortlist is the one draft knob left in this track and is tried next. The rest is one MTP decoder layer on 2 to 3 rows, made of the same kernels as the trunk.
+
+### 2026-12-07 19:45 UTC: SPEC track, where the 2-token window's extra time goes, and three policy levers rejected from the logs
+
+Job `cb1`, class bench at n=1 and n=2 (3 common experts for the MoE classes), ms per 40 layers with barriers:
+
+| class | n=1 | n=2 | delta | GB/s n=1 (bytes of one token) |
+| --- | ---: | ---: | ---: | ---: |
+| hc (hc_down + hc_up) | 3.62 | 5.92 | +2.30 | 64 |
+| proj | 3.89 | 4.36 | +0.47 | 201 |
+| out | 1.84 | 2.39 | +0.56 | 150 |
+| router | 1.14 | 1.28 | +0.14 | 74 |
+| moe_gu | 2.57 | 4.50 | +1.93 | 104 |
+| moe_dn | 1.88 | 2.98 | +1.10 | 78 |
+| lm | 2.00 | 2.16 | +0.16 | 209 |
+
+The second token costs most in hc (+2.3 ms, the kernel track's) and the MoE (+3.0 ms). Bytes against issue for the MoE: a 2-token window with 3 common routed experts reads 14 distinct experts per layer against 9 for one token (1.56x the bytes), and gate_up takes 1.75x and down 1.59x. Even at n=1 the MoE runs at 78 to 104 GB/s against the 200 GB/s that proj and the head reach, so it is bound by issue and per-dispatch latency, not by bytes. Reading the common experts once (the pair form above) saves at most the gate_up gap between 1.75x and 1.56x, about 0.5 ms per window, and the barrier-bound chain did not let it through.
+
+Three more policy ideas, each replayed on the `speclog1` log with the measured step costs (25.5 ms verified, 19.9 ms gated) before any engine run:
+
+- Gate refinements. A stricter threshold after a rejected draft (p 0.3 after an accepted step, 0.4 or 0.5 after a rejected one), or p combined with the margin (or, and), all land within 0.1% of plain p >= 0.3 in the replay (69.55 tok/s modelled mean for p:0.3, 69.30 to 69.64 for the variants). Inside noise; not run.
+- Skipping the next draft after a gated step. Only 22% to 28% of gated steps are followed by another gated step (story_gen 18 of 65), so the skip would drop a draft worth verifying about 3 times in 4. Loses; not run.
+- Suffix drafts after the MTP draft (a 3-row window when the context repeats). Over the 128-token outputs, a suffix match of 8 or more tokens exists at 21 of 127 positions on code_refactor (18 of them predict the next token), and none on the other prompts (long_context has 15 matches of 4 to 7 tokens, 7 of them right). The third row of a window costs 10.3 ms and pays only above about 72% acceptance given the second, and the MTP draft already takes most of these positions. At most about 3% on code_refactor, under 1% on the mean, for a 3-row pipelined path; not built.
+
+### 2026-12-07 20:25 UTC: SPEC track, smaller draft shortlist (rejected)
+
+Job `sl1`, decode_bench mtp1 with the gate on, C X1 X2 C X1 X2 C with X1 = `LOOPY_QWEN4_DRAFT_VOCAB=16384` and X2 = 24576 (default 32768):
+
+| run | short_qa | code_refactor | long_context | story_gen | mean | draft ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 77.52 | 66.80 | 68.51 | 62.42 | 68.81 | 1.25 |
+| 16384 | 73.15 | 67.12 | 68.68 | 61.42 | 67.59 | 1.11 |
+| 24576 | 72.94 | 66.95 | 68.51 | 61.98 | 67.59 | 1.20 |
+| control | 74.76 | 66.92 | 68.59 | 62.43 | 68.17 | 1.32 |
+| 16384 | 73.15 | 67.16 | 68.60 | 61.34 | 67.56 | 1.18 |
+| 24576 | 73.12 | 66.97 | 68.57 | 62.01 | 67.67 | 1.22 |
+| control | 74.84 | 66.90 | 68.64 | 62.52 | 68.23 | 1.30 |
+
+(The first control's short_qa 77.52 is one fast process; the other two agree with job `gate2`.) Halving the shortlist saves about 0.12 ms of draft and costs short_qa 2% of acceptance (1.91 to 1.87 tokens per step) and story_gen 1.5%. Both sizes lose on the mean. 32768 stays. Tokens the same in all runs.
+
+That is five levers in a row after the gate that lost or stayed in noise (pair form, gate refinements, skipping the draft after a gated step, suffix extension, smaller shortlist), which is this track's stop rule.
+
+### 2026-12-07 22:40 UTC: SPEC track STATUS
+
+Branch `qwen4-d3-spec` on `a8481f0`, box dir `~/loopy-sp`. One accepted change: the confidence gate on the MTP verify (`a3fa75f`), default `p:0.3`. Everything else tried in this track lost or stayed in noise and is logged above.
+
+MTP k=1 decode, decode_bench medians, short_qa / code_refactor / long_context / story_gen (job `gate2`, adjacent controls in one lock):
+
+| | short_qa | code_refactor | long_context | story_gen | mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| before (median of 3 controls) | 74.64 | 66.66 | 68.40 | 59.83 | 67.38 |
+| after (2 runs) | 74.83 / 74.78 | 66.79 / 67.02 | 68.57 / 68.74 | 62.62 / 62.56 | 68.20 / 68.28 |
+| final head (job `spfinal`) | 74.76 | 66.62 | 68.80 | 62.59 | 68.19 |
+
+`--spec auto` on the final head: 74.64 / 66.58 / 68.69 / 62.54 (68.11). Accept length per verified step 1.91 / 1.74 / 1.92 / 1.69; gated steps are no longer counted as rejected drafts. The 1-token window (18.2 to 18.6 ms GPU), the 2-token window (24.5 to 24.7 ms) and the draft (1.25 to 1.31 ms wall) did not change; the gain is all in policy.
+
+Everything else on the final head (job `spfinal`, same box, compared with the merge measurements above): plain decode (off) 54.79 / 53.79 / 51.24 / 54.78, mean 53.65 against 53.64 to 53.73 for this session's pre-gate controls; tg128 55.2 / 55.7 / 55.6 (55.5 at the merge); pp128 / pp512 / pp2048 486 / 557 / 551 (486 / 557 / 541). Against a build of the base `a8481f0` in one lock (`dir_ab.sh sp_base_ab`, base tree in `~/loopy-sp/target/base`, medians): tg128 55.6 against 55.6; batch_step_bench batch 8 122.5 against 122.7 tok/s and batch 16 117.1 against 116.7, token hashes identical (`1add4d0679699fa2`, `f2d6b953809d6484`). The single batch run in `spfinal` (117.0 at batch 8) was one slow process.
+
+Gates on the final head (job `spfinal`): kernel suites pass (19 quant, 15 ops). `qwen4_spec_parity.sh` body for off, mtp1 and auto: all three give the same 128 tokens on all 4 prompts, f64 first divergence 92 / none / none / 107 (code_refactor and long_context agree 128/128). `qwen4_batch_parity.sh` body: batch 8 8/8 and batch 16 16/16 slots match single-stream. No weights changed; f32 activations and accumulation throughout; the gate only picks the window length, and a 1-row window is the plain decode step.
+
+Rejected: gated k=2 and k=3 (log replay never beats k=1), full-vocabulary draft head (0.5% to 2.6% more acceptance for 1.45 ms), the MoE pair form for 2-token windows (-0.1% to -0.2%, kernel removed), gate refinements (within 0.1% in replay), skipping the draft after a gated step (a skip would drop a good draft 3 times in 4), suffix extension past the MTP draft (under 1% on the mean at best), and a 16384- or 24576-row shortlist (-0.9%).
+
+Where it stops. A verified step is 25.5 ms wall: draft 1.42, part A 0.45, part B 23.5 GPU ms. A gated one is 19.9 ms. In this track's scope: the policy has no variant left in the log worth more than 0.1%; the draft's shortlist head is 0.3 to 0.4 ms (1.5% of a step) and cutting it costs more acceptance than it saves; the rest of the draft is one MTP layer of trunk kernels. The second token of a window costs 5.4 to 5.9 ms, of which hc is 2.3 ms (kernel track, not touched here) and the MoE 3.0 ms. The MoE part is mostly the extra distinct experts the second token reads; the part a shared read could save is at most 0.5 ms (2% of a step), and the barrier-bound chain did not let the pair form reach it. So what is left in this track is under 2% of the step per lever. The bigger levers are outside it: hc at 2 rows, and per-dispatch latency in the MoE kernels at 1 and 2 rows (78 to 104 GB/s against 200).
