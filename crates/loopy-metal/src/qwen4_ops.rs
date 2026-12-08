@@ -401,6 +401,12 @@ type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 pub struct Qwen4OpsKernels {
     cache: Arc<PipelineCache>,
+    /// Decode attention with one key per lane for the scores (`q4o_qsa_attn_lpk`); false uses
+    /// `q4o_qsa_attn` (`LOOPY_Q4O_ATTN_LPK=0`).
+    pub attn_lpk: bool,
+    /// Keys per load step of `q4o_qsa_attn` (`LOOPY_Q4O_ATTN_U`: 4 by default, or 1; both give
+    /// the same bits).
+    pub attn_unroll: u32,
 }
 
 fn check_len(op: &str, what: &str, view: &BufferView, bytes: usize) -> Result<(), MetalError> {
@@ -429,7 +435,9 @@ fn invalid(msg: String) -> MetalError {
 
 impl Qwen4OpsKernels {
     pub fn new(cache: Arc<PipelineCache>) -> Self {
-        Self { cache }
+        let attn_unroll = std::env::var("LOOPY_Q4O_ATTN_U").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4);
+        let attn_lpk = std::env::var("LOOPY_Q4O_ATTN_LPK").map_or(true, |v| v.trim() != "0");
+        Self { cache, attn_lpk, attn_unroll }
     }
 
     pub fn cache(&self) -> &Arc<PipelineCache> {
@@ -465,6 +473,8 @@ impl Qwen4OpsKernels {
             "q4o_router_topk",
             "q4o_qsa_prep",
             "q4o_qsa_attn",
+            "q4o_qsa_attn_u4",
+            "q4o_qsa_attn_lpk",
             "q4o_qsa_attn_merge",
             "q4o_qsa_attn_prefill",
             "q4o_indexer_score",
@@ -965,7 +975,11 @@ impl Qwen4OpsKernels {
             only_sparse: 0,
             _pad: 0,
         };
-        let pso = self.pso("q4o_qsa_attn")?;
+        let pso = self.pso(match (self.attn_lpk, self.attn_unroll) {
+            (true, _) => "q4o_qsa_attn_lpk",
+            (false, 4) => "q4o_qsa_attn_u4",
+            _ => "q4o_qsa_attn",
+        })?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, b.qsa_q);
         cmd.set_view(1, b.qsa_qg);

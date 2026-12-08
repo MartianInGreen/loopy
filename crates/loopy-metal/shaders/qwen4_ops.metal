@@ -952,18 +952,14 @@ inline uint q4o_attn_key_pos(constant Q4oAttnParams& p, device const uint* st, b
     return st[1] + (vk - nb);
 }
 
-kernel void q4o_qsa_attn(
-    device const float* q [[buffer(0)]],
-    device const float* qg [[buffer(1)]],
-    device const half* k_cache [[buffer(2)]],
-    device const half* v_cache [[buffer(3)]],
-    device const uint* sel [[buffer(4)]],
-    device float* part [[buffer(5)]],
-    device float* out [[buffer(6)]],
-    constant Q4oAttnParams& p [[buffer(7)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint sgid [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+// U keys per step: the K and V rows of U keys are loaded before any of them is used, so U
+// loads are in flight instead of one. Every key's arithmetic and the key order are those of
+// U = 1, so the result has the same bits for every U.
+template <uint U>
+inline void q4o_qsa_attn_body(
+    device const float* q, device const float* qg, device const half* k_cache,
+    device const half* v_cache, device const uint* sel, device float* part, device float* out,
+    constant Q4oAttnParams& p, uint3 tg, uint sgid, uint lane)
 {
     const uint split = tg.x, g = tg.y, t = tg.z;
     if (t >= p.n_tok) {
@@ -1006,23 +1002,36 @@ kernel void q4o_qsa_attn(
         const uint nk = min(32u, k_end - kb);
         float my_s = -INFINITY;
         uint my_pos = 0u;
-        for (uint kk = 0u; kk < nk; ++kk) {
-            uint pos = q4o_attn_key_pos(p, st, sparse, kb + kk);
-            device const half4* kr = (device const half4*)(kbase + ulong(pos) * Q4O_QSA_HD);
-            float4 k0 = float4(kr[0]);
-            float4 k1 = float4(kr[1]);
-            float part_s = qv[0] * k0.x;
-            part_s += qv[1] * k0.y;
-            part_s += qv[2] * k0.z;
-            part_s += qv[3] * k0.w;
-            part_s += qv[4] * k1.x;
-            part_s += qv[5] * k1.y;
-            part_s += qv[6] * k1.z;
-            part_s += qv[7] * k1.w;
-            float s = simd_sum(part_s) * p.scale;
-            if (lane == kk) {
-                my_s = s;
-                my_pos = pos;
+        for (uint k0u = 0u; k0u < nk; k0u += U) {
+            half4 ka[U], kb2[U];
+            uint pu[U];
+            for (uint u = 0u; u < U; ++u) {
+                uint kk = min(k0u + u, nk - 1u);
+                pu[u] = q4o_attn_key_pos(p, st, sparse, kb + kk);
+                device const half4* kr = (device const half4*)(kbase + ulong(pu[u]) * Q4O_QSA_HD);
+                ka[u] = kr[0];
+                kb2[u] = kr[1];
+            }
+            for (uint u = 0u; u < U; ++u) {
+                uint kk = k0u + u;
+                if (kk >= nk) {
+                    break;
+                }
+                float4 k0 = float4(ka[u]);
+                float4 k1 = float4(kb2[u]);
+                float part_s = qv[0] * k0.x;
+                part_s += qv[1] * k0.y;
+                part_s += qv[2] * k0.z;
+                part_s += qv[3] * k0.w;
+                part_s += qv[4] * k1.x;
+                part_s += qv[5] * k1.y;
+                part_s += qv[6] * k1.z;
+                part_s += qv[7] * k1.w;
+                float s = simd_sum(part_s) * p.scale;
+                if (lane == kk) {
+                    my_s = s;
+                    my_pos = pu[u];
+                }
             }
         }
         float m_tile = simd_max(my_s);
@@ -1033,12 +1042,24 @@ kernel void q4o_qsa_attn(
         for (uint e = 0u; e < 8u; ++e) {
             acc[e] = acc[e] * corr;
         }
-        for (uint kk = 0u; kk < nk; ++kk) {
-            float w = simd_shuffle(pk, ushort(kk));
-            uint pos = simd_shuffle(my_pos, ushort(kk));
-            device const half4* vr = (device const half4*)(vbase + ulong(pos) * Q4O_QSA_HD);
-            float4 v0 = float4(vr[0]);
-            float4 v1 = float4(vr[1]);
+        for (uint k0u = 0u; k0u < nk; k0u += U) {
+            half4 va[U], vb2[U];
+            float wu[U];
+            for (uint u = 0u; u < U; ++u) {
+                uint kk = min(k0u + u, nk - 1u);
+                wu[u] = simd_shuffle(pk, ushort(kk));
+                uint pos = simd_shuffle(my_pos, ushort(kk));
+                device const half4* vr = (device const half4*)(vbase + ulong(pos) * Q4O_QSA_HD);
+                va[u] = vr[0];
+                vb2[u] = vr[1];
+            }
+            for (uint u = 0u; u < U; ++u) {
+            if (k0u + u >= nk) {
+                break;
+            }
+            float w = wu[u];
+            float4 v0 = float4(va[u]);
+            float4 v1 = float4(vb2[u]);
             acc[0] += w * v0.x;
             acc[1] += w * v0.y;
             acc[2] += w * v0.z;
@@ -1047,7 +1068,150 @@ kernel void q4o_qsa_attn(
             acc[5] += w * v1.y;
             acc[6] += w * v1.z;
             acc[7] += w * v1.w;
+            }
         }
+        m = m_new;
+    }
+
+    if (n_splits == 1u) {
+        device const float* gr = qg + t * p.qg_stride + h * 2u * Q4O_QSA_HD + Q4O_QSA_HD + lane * 8u;
+        device float* orow = out + t * p.out_stride + h * Q4O_QSA_HD + lane * 8u;
+        for (uint e = 0u; e < 8u; ++e) {
+            orow[e] = (acc[e] / l) * q4o_sigmoid(gr[e]);
+        }
+        return;
+    }
+    const ulong pidx = (ulong(t) * p.max_splits + split) * p.n_heads + h;
+    device float* pa = part + pidx * Q4O_QSA_HD + lane * 8u;
+    for (uint e = 0u; e < 8u; ++e) {
+        pa[e] = acc[e];
+    }
+    if (lane == 0u) {
+        device float* pml = part + ulong(p.n_tok) * p.max_splits * p.n_heads * Q4O_QSA_HD + pidx * 2u;
+        pml[0] = m;
+        pml[1] = l;
+    }
+}
+
+#define Q4O_ATTN_KERNEL(NAME, U)                                                                   \
+    kernel void NAME(                                                                              \
+        device const float* q [[buffer(0)]], device const float* qg [[buffer(1)]],                 \
+        device const half* k_cache [[buffer(2)]], device const half* v_cache [[buffer(3)]],        \
+        device const uint* sel [[buffer(4)]], device float* part [[buffer(5)]],                    \
+        device float* out [[buffer(6)]], constant Q4oAttnParams& p [[buffer(7)]],                  \
+        uint3 tg [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],   \
+        uint lane [[thread_index_in_simdgroup]])                                                   \
+    {                                                                                              \
+        q4o_qsa_attn_body<U>(q, qg, k_cache, v_cache, sel, part, out, p, tg, sgid, lane);          \
+    }
+Q4O_ATTN_KERNEL(q4o_qsa_attn, 1u)
+Q4O_ATTN_KERNEL(q4o_qsa_attn_u4, 4u)
+
+// Decode attention with one key per lane for the scores: lane j of a simdgroup (query head h)
+// takes the full 256-dim dot of key kb + j against q (held in threadgroup memory), so a chunk of
+// 32 keys needs no cross-lane reduction per key. The value pass keeps 8 dims per lane, reads each
+// key's weight and position from threadgroup memory and loads the values of 8 keys before using
+// any of them; the sums still run in key order. Same grid, splits and outputs as q4o_qsa_attn;
+// the score sums run in another order, so the bits differ from it. Each token's result depends
+// only on its own keys and split, so token t of an n-token window matches a 1-token call.
+kernel void q4o_qsa_attn_lpk(
+    device const float* q [[buffer(0)]],
+    device const float* qg [[buffer(1)]],
+    device const half* k_cache [[buffer(2)]],
+    device const half* v_cache [[buffer(3)]],
+    device const uint* sel [[buffer(4)]],
+    device float* part [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant Q4oAttnParams& p [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 q_s[8][64];
+    threadgroup float w_s[8][32];
+    threadgroup uint pos_s[8][32];
+    const uint split = tg.x, g = tg.y, t = tg.z;
+    if (t >= p.n_tok) {
+        return;
+    }
+    bool sparse;
+    const uint n_keys = q4o_attn_n_keys(p, sel, t, sparse);
+    const uint n_splits = (n_keys + p.split_keys - 1u) / p.split_keys;
+    if (split >= n_splits || (p.only_sparse != 0u && !sparse)) {
+        return;
+    }
+    device const uint* st = sel + t * p.sel_stride;
+    const uint group = p.n_heads / p.n_kv;
+    const uint h = g * group + sgid;
+    if (sgid >= group) {
+        return;
+    }
+    {
+        device const float4* qr = (device const float4*)(q + (t * p.n_heads + h) * Q4O_QSA_HD);
+        q_s[sgid][lane] = qr[lane];
+        q_s[sgid][lane + 32u] = qr[lane + 32u];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[8];
+    for (uint e = 0u; e < 8u; ++e) {
+        acc[e] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    device const half* kbase = k_cache + ulong(g) * ulong(p.cap) * Q4O_QSA_HD;
+    device const half* vbase = v_cache + ulong(g) * ulong(p.cap) * Q4O_QSA_HD + lane * 8u;
+    const uint k_begin = split * p.split_keys;
+    const uint k_end = min(k_begin + p.split_keys, n_keys);
+    for (uint kb = k_begin; kb < k_end; kb += 32u) {
+        const uint nk = min(32u, k_end - kb);
+        const bool valid = lane < nk;
+        uint pos = q4o_attn_key_pos(p, st, sparse, kb + min(lane, nk - 1u));
+        device const half4* kr = (device const half4*)(kbase + ulong(pos) * Q4O_QSA_HD);
+        float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint i = 0u; i < 64u; i += 4u) {
+            a0 = fma(float4(kr[i]), q_s[sgid][i], a0);
+            a1 = fma(float4(kr[i + 1u]), q_s[sgid][i + 1u], a1);
+            a2 = fma(float4(kr[i + 2u]), q_s[sgid][i + 2u], a2);
+            a3 = fma(float4(kr[i + 3u]), q_s[sgid][i + 3u], a3);
+        }
+        float4 a = (a0 + a1) + (a2 + a3);
+        float s = valid ? ((a.x + a.y) + (a.z + a.w)) * p.scale : -INFINITY;
+        float m_tile = simd_max(s);
+        float m_new = max(m, m_tile);
+        float pk = valid ? exp(s - m_new) : 0.0f;
+        float corr = exp(m - m_new);
+        l = l * corr + simd_sum(pk);
+        for (uint e = 0u; e < 8u; ++e) {
+            acc[e] = acc[e] * corr;
+        }
+        w_s[sgid][lane] = pk;
+        pos_s[sgid][lane] = pos;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = 0u; k0 < nk; k0 += 8u) {
+            half4 vh[8][2];
+            for (uint u = 0u; u < 8u; ++u) {
+                uint kk = min(k0 + u, nk - 1u);
+                device const half4* vr = (device const half4*)(vbase + ulong(pos_s[sgid][kk]) * Q4O_QSA_HD);
+                vh[u][0] = vr[0];
+                vh[u][1] = vr[1];
+            }
+            for (uint u = 0u; u < 8u; ++u) {
+                if (k0 + u < nk) {
+                    float w = w_s[sgid][k0 + u];
+                    float4 v0 = float4(vh[u][0]);
+                    float4 v1 = float4(vh[u][1]);
+                    acc[0] += w * v0.x;
+                    acc[1] += w * v0.y;
+                    acc[2] += w * v0.z;
+                    acc[3] += w * v0.w;
+                    acc[4] += w * v1.x;
+                    acc[5] += w * v1.y;
+                    acc[6] += w * v1.z;
+                    acc[7] += w * v1.w;
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         m = m_new;
     }
 

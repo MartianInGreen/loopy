@@ -947,6 +947,54 @@ fn check_moe(case: &MoeCase, seed: u64) {
     }
 }
 
+/// `moe_gate_up_route` (router top-k in the gate/up prologue) against `router_select` followed by
+/// `moe_gate_up`: same ids, weights, inter rows and shared gate, bit for bit, for logits with
+/// many exact ties, and token t of a window equals a 1-token call.
+#[test]
+fn moe_gate_up_route_matches_select() {
+    let c = ctx();
+    let case = MoeCase::new(QuantType::IQ2XS, QuantType::IQ2S, QuantType::Q6K, 512, 256, 940);
+    let w = case.weights(&c);
+    let (d, ff) = (case.d, case.ff);
+    let t_max = 16usize;
+    let cur = Rng::new(941).vec(t_max * d, 1.0);
+    // Logits on a coarse grid (ties in value and so in probability); tokens 3 and 4 are all equal
+    // or nearly so, token 5 has a huge spread (probabilities that underflow to 0).
+    let mut lg: Vec<f32> = Rng::new(942).vec(t_max * 256, 3.0).iter().map(|v| (v * 4.0).round() / 4.0).collect();
+    for e in 0..256 {
+        lg[3 * 256 + e] = 0.5;
+        lg[4 * 256 + e] = if e % 7 == 0 { 1.0 } else { 0.25 };
+        lg[5 * 256 + e] = (e as f32 - 128.0) * 3.0;
+    }
+    let run = |n: usize, t0: usize, fused: bool| -> (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let curv = c.f32s(&cur[t0 * d..(t0 + n) * d]);
+        let lv = c.f32s(&lg[t0 * 256..(t0 + n) * 256]);
+        let ids = c.zeros(n * 8 * 4);
+        let tw = c.zeros(n * 8 * 4);
+        let inter = c.zeros(n * 9 * ff * 4);
+        let shg = c.zeros(n.next_multiple_of(4) * 4);
+        c.run(|cmd| {
+            if fused {
+                c.k.moe_gate_up_route(cmd, &w, &curv, d as u32, &lv, &ids, &tw, &inter, &shg, n as u32).unwrap();
+            } else {
+                c.k.router_select(cmd, 256, 8, &lv, &ids, &tw, n as u32).unwrap();
+                cmd.memory_barrier_buffers();
+                c.k.moe_gate_up(cmd, &w, &curv, d as u32, &ids, &inter, &shg, n as u32).unwrap();
+            }
+        });
+        (read_u32(&ids, n * 8), read_f32(&tw, n * 8), read_f32(&inter, n * 9 * ff), read_f32(&shg, n))
+    };
+    let (ids_a, tw_a, inter_a, shg_a) = run(t_max, 0, false);
+    for &(n, t0) in &[(1usize, 0usize), (1, 3), (1, 4), (1, 5), (2, 0), (2, 3), (3, 4), (16, 0)] {
+        let (ids, tw, inter, shg) = run(n, t0, true);
+        let name = format!("route n={n} t0={t0}");
+        assert_eq!(&ids[..], &ids_a[t0 * 8..(t0 + n) * 8], "{name} ids");
+        assert_bits_eq(&tw, &tw_a[t0 * 8..(t0 + n) * 8], &format!("{name} tw"));
+        assert_bits_eq(&inter, &inter_a[t0 * 9 * ff..(t0 + n) * 9 * ff], &format!("{name} inter"));
+        assert_bits_eq(&shg, &shg_a[t0..t0 + n], &format!("{name} sh_gate"));
+    }
+}
+
 #[test]
 fn moe_small_iq2xs_iq2s() {
     check_moe(&MoeCase::new(QuantType::IQ2XS, QuantType::IQ2S, QuantType::Q6K, 512, 256, 900), 901);

@@ -1212,8 +1212,26 @@ impl Qwen4QuantKernels {
         topk_w: &BufferView,
         n_tok: u32,
     ) -> Result<(), MetalError> {
-        if n_exp != 256 || top_k == 0 || top_k > 16 {
-            return Err(invalid(format!("router_topk: n_exp={n_exp} top_k={top_k}")));
+        self.router_gemv(cmd, w_router, cur, cur_stride, d, n_exp, logits_scratch, n_tok)?;
+        cmd.memory_barrier_buffers();
+        self.router_select(cmd, n_exp, top_k, logits_scratch, topk_ids, topk_w, n_tok)
+    }
+
+    /// First half of `router_topk`: the F32 router GEMV into `logits_scratch [T][n_exp]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_gemv(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w_router: &BufferView,
+        cur: &BufferView,
+        cur_stride: u32,
+        d: u32,
+        n_exp: u32,
+        logits_scratch: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_exp != 256 {
+            return Err(invalid(format!("router_gemv: n_exp={n_exp}")));
         }
         self.gemv(
             cmd,
@@ -1228,8 +1246,24 @@ impl Qwen4QuantKernels {
             cur,
             cur_stride,
             n_tok,
-        )?;
-        cmd.memory_barrier_buffers();
+        )
+    }
+
+    /// Second half of `router_topk`: softmax and top-k of the logits (needs a barrier after
+    /// `router_gemv`).
+    pub fn router_select(
+        &self,
+        cmd: &CommandBatch<'_>,
+        n_exp: u32,
+        top_k: u32,
+        logits_scratch: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        if n_exp != 256 || top_k == 0 || top_k > 16 {
+            return Err(invalid(format!("router_select: n_exp={n_exp} top_k={top_k}")));
+        }
         let p = Q4qRouterParams { n_tok, n_exp, top_k, logits_stride: n_exp };
         self.bind(cmd, "q4q_router_select", QuantType::F32, QuantType::F32, 1)?;
         cmd.set_view(0, logits_scratch);
@@ -1336,6 +1370,39 @@ impl Qwen4QuantKernels {
         self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
         cmd.set_view(6, topk_ids);
         cmd.set_bytes(9, &p);
+        cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
+        cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
+        Ok(())
+    }
+
+    /// `router_select` + `moe_gate_up` in one dispatch: the gate/up threadgroups pick their expert
+    /// from the router logits (`[T][256]`, softmax and top-8 with `router_select`'s arithmetic)
+    /// and write `topk_ids` / `topk_w` for `moe_down_combine`. Same bits as the two dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_route(
+        &self,
+        cmd: &CommandBatch<'_>,
+        w: &Q4MoeWeights,
+        cur: &BufferView,
+        cur_stride: u32,
+        logits: &BufferView,
+        topk_ids: &BufferView,
+        topk_w: &BufferView,
+        moe_inter: &BufferView,
+        sh_gate: &BufferView,
+        n_tok: u32,
+    ) -> Result<(), MetalError> {
+        check_x("moe_gate_up_route", cur, cur_stride)?;
+        if w.n_experts != 256 {
+            return Err(invalid(format!("moe_gate_up_route: n_experts={}", w.n_experts)));
+        }
+        let p = Self::moe_params(w, cur_stride, n_tok)?;
+        self.bind_fc2(cmd, "q4q_moe_gate_up_route", w.gu_ty, w.sh_ty, 1, self.grid_const)?;
+        self.bind_gate_up_common(cmd, w, cur, moe_inter, sh_gate);
+        cmd.set_view(6, logits);
+        cmd.set_bytes(9, &p);
+        cmd.set_view(10, topk_ids);
+        cmd.set_view(11, topk_w);
         cmd.set_threadgroup_memory(0, self.moe_grid_bytes(w.gu_ty));
         cmd.dispatch_threadgroups([w.ff / 16, w.top_k + 1, n_tok], TPG);
         Ok(())

@@ -1175,3 +1175,132 @@ Accepted: the split-by-stream HC (inverse RMS after the dot product), one dispat
 Rejected: the two-dispatch form alone at every size (no gain below 8 rows), touching up weights before the wait, plain loads of the partials, a polling backoff, R2=1 and R2=4, RBIG=1 and RBIG=4, UPJ2=4 (won the class bench, lost decode), R=2 at n=1 (flat MTP, +2.2% plain decode), lo from a finalizer inside the one-dispatch form, the two-dispatch form from 2 rows, ks=2 and ks=4.
 
 Where it stands: HC still costs about 3.3 ms of the 17.7 ms 1-token forward in the class bench (232 MB at about 70 GB/s; the weights alone would take 1.2 ms at 200 GB/s), so it is not under 2% of the step. I stopped because every decode A/B cost one to two hours of waiting for the shared GPU lock, not because the levers ran out. Left to try: R=2 at n=1 judged on tg128; explicit release/acquire fences (`atomic_thread_fence`, Metal 3.2) around the counter handoff in place of relaxed atomics plus `threadgroup_barrier(mem_device)`, which every test and gate passes with but which the Metal memory model does not formally promise; and starting the HC of the next layer inside the combine kernels that write res_hc (owned by the MoE and attention tracks).
+
+### 2026-12-07 16:40 UTC: FUSE track (branch qwen4-d3-fuse), dispatch and barrier census
+
+Scope: engine encoding order and barriers outside HC, the small kernels (router top-k, norms, copies, GDN and QSA glue), and the MoE dispatch chain. New tools: the `barrier_sweep` test in `qwen4_metal_tests.rs` (stage counts, then timed configs that skip a stage class, drop barriers after a stage, or flip a knob), `bench/mac/jobs/barrier_sweep.sh` to run it and the ops tests on the box, and `bench/mac/jobs/env_ab_fx.sh` for one-build A/Bs of an env knob (C X C X C under one lock).
+
+Census on short_qa after prefill (one `step()` is one dispatch group followed by one barrier):
+
+| Stage | n=1 dispatches | n=2 dispatches | skip, n=1 ms | skip, n=2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| hc_attn + hc_ffn + hc_head (other track) | 162 | 243 | -4.16 | -5.38 |
+| gdn_proj (30 layers) | 30 | 30 | -3.07 | -3.39 |
+| gdn | 30 | 30 | -1.04 | -0.99 |
+| gdn_out | 30 | 30 | -1.39 | -1.75 |
+| qsa_proj (10 layers) | 10 | 10 | -0.88 | -1.06 |
+| qsa_prep | 10 | 10 | -0.12 | -0.09 |
+| qsa_attn | 10 | 10 | -0.43 | -0.45 |
+| qsa_out | 10 | 10 | -0.44 | -0.60 |
+| router GEMV | 40 | 40 | -0.79 | -0.79 |
+| router top-k | 40 | 40 | -0.38 | -0.23 |
+| moe_gate_up | 40 | 40 | -2.48 | -4.39 |
+| moe_down (with combine) | 40 | 40 | -1.76 | -2.81 |
+| embed, ple, lm_head | 4 | 4 | | |
+| total | 457 (456 barriers) | 538 (537 barriers) | 18.2 ms base | 24.1 ms base |
+
+The draft is 18 dispatches and 17 barriers (1.2 ms). Skipping a stage drops its dispatches and its barrier, so a skip delta is the stage's full cost on the critical path. Dropping single barriers (the dispatch stays): after gdn -0.24 / -0.36 ms, after top-k -0.19 / -0.26, after qsa_prep -0.1. The noisy first sweep had all non-HC barriers dropped at -3.1 / -2.5 ms.
+
+What the table says: the weight stages (gdn_proj, qsa_proj, MoE gate/up and down, router GEMV) are most of the time and belong to the weight kernels. Of the small kernels only the GDN recurrence (at about 230 GB/s on its 4 MB state, so at bandwidth), top-k (10 us) and QSA attention (45 to 55 us per dispatch whatever the key count, 4.7 GB/s at 128 keys) cost anything. The QSA prep, embed and PLE steps are under 0.15 ms each in total.
+
+### 2026-12-07 18:55 UTC: replay dispatches spread over the draft's barrier segments (rejected)
+
+After a rejected draft the next draft command buffer starts with a replay of the GDN states and PLE conv for the kept rows (one dispatch per layer, about 70 in all) in a barrier segment of its own. Nothing in the MTP passes reads what the replay writes, so with `LOOPY_QWEN4_SIDE=N` the engine queues the replay layers and encodes N of them in each of the MTP chain's segments before its barrier, flushing the rest at the end of the command buffer.
+
+`env_ab_fx.sh fx_side "LOOPY_QWEN4_SIDE=0" "LOOPY_QWEN4_SIDE=2" db,tg`, MTP mean of 4 prompts per process: control 67.26, 67.17, 67.22, candidate 67.20, 67.23. story_gen, which rejects the most drafts, 59.77 against 59.73. Draft 1.31 against 1.29 ms, tg128 55.4 both. Noise. The replay segment was already cheap next to the draft's own 17 barriers. Code removed.
+
+### 2026-12-07 19:45 UTC: router top-k inside the MoE gate/up kernel (accepted)
+
+On the per-token MoE path (n up to 3) the router select kernel (softmax over 256 logits, top 8, renormalised weights) ran as its own dispatch and barrier between the router GEMV and `moe_gate_up`. The new entry point `q4q_moe_gate_up_route` takes the logits instead of the ids: each routed threadgroup runs the selection for its token in its first simdgroup (`q4q_route_simd`, the same arithmetic as `q4q_router_select`: group maxima, exp, sums in the same order, lowest id wins ties), keeps its own expert, and threadgroup (0, 0, t) writes the ids and weights for `moe_down`. 40 dispatches and 40 barriers fewer per window. The selection is computed 9 x ff/16 times per token instead of once, all from 1 KB of logits in cache. The dequant loops are untouched. `moe_gate_up_route_matches_select` checks ids, weights, gate/up output and the shared gate bitwise against select plus gate/up for n = 1, 2, 3, 16 at several start rows, with ties and an all-equal row.
+
+Two A/Bs of `LOOPY_QWEN4_ROUTE_GU=0` against `=1` (C X C X C, MTP mean of 4 prompts per process):
+
+| Run | C | X | C | X | C | off, C / X median | tg128 C / X |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| fx_route | 67.94 | 67.49 | 67.15 | 67.38 | 67.15 | 53.30 / 53.78 | 55.5 / 56.0 |
+| fx_route2 | 67.24 | 67.39 | 67.14 | 67.45 | 67.24 | 53.36 / 53.82 | |
+
+The first control's 67.94 comes from one short_qa run at 77.04 (the known short_qa outlier; its other runs are 74.2 to 74.3). Per-prompt MTP medians favour the candidate on all four prompts in both runs (+0.2 to +0.5%), off mode +0.9%, tg128 +0.9%. Small and consistent. Made the default.
+
+### 2026-12-07 20:12 UTC: decode attention loads 4 keys before using them (accepted)
+
+The ops bench put `q4o_qsa_attn` at 45 to 55 us per dispatch whatever the key count (4.7 GB/s at 128 keys), so it is bound by latency, not bytes: a simdgroup walks its keys one at a time, and each key's K row load, `simd_sum` and V row load wait on the one before. The kernel body is now a template over U, the keys whose K and V rows are loaded before any of them is used. The per-key arithmetic and the key order do not change, so every U gives the same bits (`qsa_attn_unroll_same_bits` checks U=4 against U=1 on dense windows of 1 to 16 tokens and a sparse window at position 2200).
+
+Ops bench, us per call (L keys, T tokens): U=1 56 / 55 / 86 / 187 / 267 for L=128, 512, 2048, 2048 T=4, 8000; U=4 53 / 49 / 76 / 224 / not run; U=8 55 / 61 / 91 / 283 / 297. Sweep on short_qa: U=4 -0.09 to -0.13 ms per 1-token window and -0.14 to -0.21 per 2-token window, U=8 about half that.
+
+Two A/Bs of `LOOPY_Q4O_ATTN_U=1` against `=4` (C X C X C, MTP mean of 4 prompts per process):
+
+| Run | C | X | C | X | C | off C / X | 2-token window C / X ms | tg128 C / X |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| fx_attn4 | 67.23 | 68.05 | 67.16 | 68.11 | 67.16 | 53.24 / 54.50 | 24.54 / 24.06 | 55.4 / 56.1 |
+| fx_attn4b | 67.74 | 68.12 | 67.18 | 68.10 | 67.11 | 53.30 / 54.41 | 24.56 / 24.05 | 55.5 / 56.1 |
+
+MTP +1.3% (all four prompts, short_qa 74.3 to 75.4, story_gen 59.7 to 60.7), off mode +2.1%, tg128 +1.1%. The second run also covered prefill (pp128 / 512 / 2048: 486.8 / 557.9 / 543.5 against 487.1 / 557.3 / 543.9, unchanged since prefill uses the tiled kernel) and batch (b=8 122.2 to 125.8, b=16 115.8 to 119.8 tok/s, step hashes identical). The window gains 0.5 ms, three times the sweep's estimate: the sweep times windows right after a 36-token prefill, while decode_bench averages windows over 128 generated tokens on all four prompts. Made the default.
+
+### 2026-12-07 20:46 UTC: decode attention with one key per lane (accepted)
+
+What the U=4 kernel still waits on, from timing variants of a kernel that gives each lane one key for the score (`q4o_qsa_attn_lpk`: lane j takes the whole 256-dim dot of key kb + j against q held in threadgroup memory, so a chunk of 32 keys needs no per-key `simd_sum`; the value pass keeps 8 dims per lane and reads each key's weight and position from threadgroup memory). Ops bench, us at L = 128 / 512 / 2048 / 2048 T=4 / 8000:
+
+| Variant | us |
+| --- | --- |
+| lpk | 47.6 / 46.7 / 68.9 / 150.6 / 200.0 |
+| lpk, value pass left out | 16.7 / 32.4 / 35.0 / 99.3 / 104.4 |
+| lpk, keys read from q instead of the cache | 54.3 / 49.2 / 70.2 / 232.6 / 252.5 |
+| lpk, values read from q instead of the cache | 34.0 / 41.5 / 46.9 / 216.7 / 226.2 |
+| lpk, values of 8 keys loaded before use (kept) | 42.0 / 38.6 / 58.0 / 168.8 / 199.9 |
+| same, 16 keys | 44.4 / 50.3 / 62.7 / 245.4 / 270.7 |
+| same, 4 partial sums per lane | 37.1 / 39.2 / 58.0 / 177.7 / 215.8 |
+| same, 8 partial sums per lane | 54.0 / 52.2 / 74.4 / 249.5 / 293.6 |
+| q4o_qsa_attn U=1 | 53.6 / 58.5 / 82.7 / 192.0 / 276.7 |
+
+The score pass is cheap once each lane owns a key; the value pass, a serial walk over keys, is where the time goes, and it is latency (values from threadgroup memory still cost 17 us at L=128). Loading 8 keys' values ahead helps; more partial sums or more keys in flight do not, since registers run out. The kernel's score sums run in another order than q4o_qsa_attn, so the bits differ; each token still depends only on its own keys and split, so token t of a window matches a 1-token call (`qsa_attn_dense_matches_cpu_and_is_token_invariant` passes, CPU f32 relative error 9.8e-8 dense and 2.4e-7 sparse against 1.5e-6 for the CPU f32 reference itself).
+
+`env_ab_fx.sh fx_lpk "LOOPY_Q4O_ATTN_U=4" "LOOPY_Q4O_ATTN_U=104"` (U=4 control, the kept lpk form as candidate), MTP mean per process: C 68.20, X 68.59, C 68.11, X 68.69, C 68.08 (+0.7%). Per prompt: long_context 68.83 to 70.50 (+2.4%, 16 splits of 128 keys over 2048 selected keys), code_refactor +0.5%, short_qa and story_gen +0.1%. Off mode 54.39 to 54.90, tg128 56.2 both. Made the default (`LOOPY_Q4O_ATTN_LPK=0` goes back to q4o_qsa_attn). Prefill keeps q4o_qsa_attn for its sparse tokens: the one-split form is slower with lpk (16.3 against 14.2 ms for 512 tokens).
+
+### 2026-12-07 21:36 UTC: 256 keys per attention split (rejected)
+
+Every prompt passes 128 keys during decode (short_qa does after 92 tokens), and from then on each QSA layer pays a merge dispatch and its barrier. With 256 keys per split (`LOOPY_QWEN4_ATTN_SPLIT=256`, an engine knob for the experiment) short_qa and story_gen never split. `env_ab_fx.sh fx_split` on the lpk head: MTP mean C 68.81, X 68.71, C 68.90, X 68.66, C 68.91. code_refactor loses 1.2% (fewer threadgroups for its 571 to 700 keys), the short prompts and long_context are flat, off mode -1.1%, tg128 +0.5%. Rejected, knob removed.
+
+### 2026-12-07 21:38 UTC: census and gates on the FUSE head (7c8a308)
+
+Same sweep as the first census, on the head (route in gate/up, lpk attention):
+
+| Stage | n=1 dispatches | n=2 dispatches | skip, n=1 ms | skip, n=2 ms |
+| --- | ---: | ---: | ---: | ---: |
+| router GEMV | 40 | 40 | -0.75 | -0.73 |
+| router top-k | 0 (in gate/up) | 0 | | |
+| moe_gate_up | 40 | 40 | -2.68 | -4.52 |
+| moe_down | 40 | 40 | -1.65 | -2.71 |
+| gdn | 30 | 30 | -1.06 | -0.90 |
+| qsa_attn | 10 | 10 | -0.23 | -0.23 |
+| qsa_prep | 10 | 10 | -0.07 | -0.09 |
+| total | 417 (416 barriers) | 498 (497 barriers) | 17.94 ms base | 23.91 ms base |
+
+The draft is 17 dispatches and 16 barriers (1.19 ms). Going back to the select dispatch (`route:0`) costs +0.16 / +0.05 ms in this sweep, going back to q4o_qsa_attn U=4 (`attn:4`) +0.01 / +0.05 ms (the sweep's short_qa context is short; the decode A/B above is the measure).
+
+Gates on this tree: `cargo test -p loopy-metal --release --test qwen4_quant_test --test qwen4_ops_test` with the real GGUF, 20 and 16 passed (1 ignored bench). `qwen4_spec_parity.sh fxg1_spec "off mtp1 auto"`: all three modes give the same 128 tokens on all 4 prompts; first divergence from the f64 reference none / none / none / 107 (short_qa / code_refactor / long_context / story_gen), against 92 / none / none / 107 before the track, so agreement is no worse (short_qa now matches f64 for all 128 tokens). `qwen4_batch_parity.sh fxg1_batch fxg1_spec 8,16`: 8 of 8 and 16 of 16 slots match single-stream.
+
+### STATUS 2026-12-07 23:45 UTC: FUSE track (branch qwen4-d3-fuse)
+
+Head against the pre-track kernels, one build, the old paths switched back on by env for the control (`LOOPY_QWEN4_ROUTE_GU=0 LOOPY_Q4O_ATTN_LPK=0 LOOPY_Q4O_ATTN_U=1`, which runs exactly the a8481f0 dispatches), `env_ab_fx.sh fx_final ... db,tg,pp,bs`, medians:
+
+| Metric | before | after | change |
+| --- | ---: | ---: | ---: |
+| MTP short_qa tok/s | 74.33 | 75.97 | +2.2% |
+| MTP code_refactor | 66.27 | 67.93 | +2.5% |
+| MTP long_context | 68.31 | 70.56 | +3.3% |
+| MTP story_gen | 59.69 | 61.12 | +2.4% |
+| MTP mean of 4, per process | 67.24 / 67.11 / 67.16 | 68.96 / 68.83 | +2.6% |
+| off mode (code_refactor / long_context / story_gen) | 53.86 / 51.20 / 54.62 | 55.76 / 53.41 / 56.47 | +3.5 to +4.3% |
+| tg128 | 55.5 | 56.8 | +2.3% |
+| 1-token window, GPU ms | 18.59 | 18.05 | -0.54 |
+| 2-token window, GPU ms | 24.46 | 23.97 | -0.49 |
+| draft, wall ms | 1.27 | 1.21 | -0.06 |
+| pp128 / pp512 / pp2048 | 487.7 / 558.1 / 548.2 | 486.0 / 557.6 / 545.8 | -0.3% / -0.1% / -0.4% (noise) |
+| batch-8 / batch-16 step tok/s | 122.1 / 116.9 | 127.0 / 120.0 | +4.0% / +2.7%, same step hashes |
+
+Accepted, one commit each: router top-k inside the per-token MoE gate/up (f16fa2d, 40 dispatches and barriers fewer per window), 4 keys per load step in q4o_qsa_attn (cd3338f, same bits), one key per lane in the decode attention scores (7c8a308, new bits, gates rerun). The census tooling is 2aa42ec. Rejected: replay dispatches spread over the draft's barrier segments (noise), 256 keys per attention split (-0.2%, code_refactor -1.2%). Gates on 7c8a308 all pass (see the census entry above).
+
+Why it stops: what is left in this track's scope is under 2% of a step. On the head the 2-token window is 23.9 ms. The small kernels left cost 0.23 ms (QSA attention) and 0.09 ms (QSA prep) when skipped outright, 1.3% together; the embed, PLE and lm_head reduce steps are one dispatch each per window. The GDN recurrence (0.9 to 1.06 ms) streams 30 states of about 4 MB at 230 GB/s, the box's bandwidth. Everything else on the critical path is the weight kernels (gate/up 4.5 ms, down 2.7 ms, router GEMV 0.7 ms, the projections) and HC, which belong to other tracks, and the barriers between dependent weight stages. Those barriers (router GEMV to gate/up to down, about 120 per window) are true data dependencies; removing them needs threadgroups of one dispatch to wait on each other, which Metal does not guarantee to make progress, and a hang would wedge the shared box. Not tried. Two encoders do not overlap on this GPU (SCHED track), so there is no other way to fill the gaps.
+
+Left on the table, each under 0.5% of a step: folding QSA prep into the attention prologue (each threadgroup would normalise and rope its window's new keys itself; at most 0.09 ms), a last-threadgroup merge for split attention (saves the merge dispatch once a prompt passes 128 keys), and more parallel indexer scoring (long_context only, 10 dispatches of about 30 us).
