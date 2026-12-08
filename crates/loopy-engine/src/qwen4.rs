@@ -557,6 +557,9 @@ pub struct MetalQwen4Engine {
     /// The split HC runs as one dispatch whose hcs_up threadgroups wait on the hcs_down ones
     /// (`LOOPY_QWEN4_HC_FUSE`, default on, 0 = two dispatches); same bits either way.
     hc_fuse: bool,
+    /// Poll cap of the one-dispatch split HC wait (`LOOPY_QWEN4_HC_SPIN_CAP`, default
+    /// `HC_SPIN_CAP`). Only for testing the overrun check: a cap of 1 forces overruns.
+    hc_spin_cap: u32,
     hc_slot: Cell<u32>,
     /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
     /// (`LOOPY_QWEN4_MOE_GV`); `LOOPY_QWEN4_MOE_V1=1` runs the original 32-pair tiles instead.
@@ -745,6 +748,7 @@ impl MetalQwen4Engine {
             hc_s_fin: env_usize("LOOPY_QWEN4_HC_S_FIN", 0),
             hc_s_two: env_usize("LOOPY_QWEN4_HC_S_TWO", 8),
             hc_fuse: std::env::var("LOOPY_QWEN4_HC_FUSE").map_or(true, |v| v.trim() != "0"),
+            hc_spin_cap: env_usize("LOOPY_QWEN4_HC_SPIN_CAP", HC_SPIN_CAP as usize).max(1) as u32,
             hc_slot: Cell::new(0),
             moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
             moe_gv_nt: env_usize(
@@ -1104,7 +1108,7 @@ impl MetalQwen4Engine {
         let lo = (self.hc_s_fin > 0 && n >= self.hc_s_fin).then(|| rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize));
         if self.hc_fuse && hc.down.ty == hc.up.ty {
             let slot = self.next_hc_slot();
-            self.q.hcs_fused(cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks, uc, lo.as_ref(), &s.hc_sync, slot, HC_SPIN_CAP)?;
+            self.q.hcs_fused(cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks, uc, lo.as_ref(), &s.hc_sync, slot, self.hc_spin_cap)?;
             return self.step(cmd, 1, stage);
         }
         self.q.hcs_down(cmd, &res, &hc.norm, &hc.down.q4w(), &part, &inv, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks)?;
@@ -1939,14 +1943,33 @@ impl MetalQwen4Engine {
         (at..at + n).map(|i| unsafe { p.add(i).read_volatile() }).collect()
     }
 
-    fn read_out_tok(&self, n: usize) -> Vec<u32> {
-        Self::read_u32(&self.s.out_tok, 0, n)
+    fn read_out_tok(&self, n: usize) -> Result<Vec<u32>> {
+        self.check_hc_overrun()?;
+        Ok(Self::read_u32(&self.s.out_tok, 0, n))
     }
 
-    fn read_logits(&self, row: usize) -> Vec<f32> {
+    fn read_logits(&self, row: usize) -> Result<Vec<f32>> {
+        self.check_hc_overrun()?;
         let v = self.cfg().vocab_size;
         let p = unsafe { self.s.logits.buffer.contents_ptr().add(self.s.logits.offset).cast::<f32>() };
-        unsafe { std::slice::from_raw_parts(p.add(row * v), v).to_vec() }
+        Ok(unsafe { std::slice::from_raw_parts(p.add(row * v), v).to_vec() })
+    }
+
+    /// The one-dispatch split HC (`q4q_hcs_fused`) has its up threadgroups wait on a device counter
+    /// for the down threadgroups of the same dispatch. Metal does not promise that those run first,
+    /// so the wait is capped at `HC_SPIN_CAP` polls and a capped wait sets word 2 of its sync slot.
+    /// After a capped wait the up threadgroups may have read unfinished partials, so any output read
+    /// fails instead of returning tokens. The flag is never cleared: one overrun ends the engine.
+    /// `LOOPY_QWEN4_HC_FUSE=0` selects the two-dispatch form, which has no wait.
+    fn check_hc_overrun(&self) -> Result<()> {
+        let words = Self::read_u32(&self.s.hc_sync, 0, 4 * HC_SYNC_SLOTS);
+        if let Some(slot) = words.chunks(4).position(|c| c[2] != 0) {
+            return Err(EngineError::Unsupported(format!(
+                "one-dispatch HC wait overran in sync slot {slot}: this GPU did not run the down threadgroups \
+                 before the waiting up threadgroups, so outputs may be wrong; rerun with LOOPY_QWEN4_HC_FUSE=0"
+            )));
+        }
+        Ok(())
     }
 
     /// Debug taps of the last forward (`LOOPY_QWEN4_DEBUG_TAPS=1`): `res_hc` after every
@@ -2025,17 +2048,17 @@ impl MetalQwen4Engine {
     pub fn forward_window(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<ForwardWindowOutput> {
         let n = tokens.len();
         let (gpu_ms, wall_ms) = self.run_window(tokens, sampling, n, false)?;
-        Ok(self.window_output(n, sampling, gpu_ms, wall_ms))
+        self.window_output(n, sampling, gpu_ms, wall_ms)
     }
 
-    fn window_output(&self, n: usize, sampling: SamplingMode, gpu_ms: f64, wall_ms: f64) -> ForwardWindowOutput {
-        match sampling {
-            SamplingMode::Greedy => ForwardWindowOutput { token_ids: self.read_out_tok(n), logits: None, gpu_ms, wall_ms },
+    fn window_output(&self, n: usize, sampling: SamplingMode, gpu_ms: f64, wall_ms: f64) -> Result<ForwardWindowOutput> {
+        Ok(match sampling {
+            SamplingMode::Greedy => ForwardWindowOutput { token_ids: self.read_out_tok(n)?, logits: None, gpu_ms, wall_ms },
             SamplingMode::Logits => {
-                let ids = (0..n).map(|r| argmax(&self.read_logits(r))).collect();
-                ForwardWindowOutput { token_ids: ids, logits: Some(self.read_logits(n - 1)), gpu_ms, wall_ms }
+                let ids = (0..n).map(|r| self.read_logits(r).map(|l| argmax(&l))).collect::<Result<Vec<_>>>()?;
+                ForwardWindowOutput { token_ids: ids, logits: Some(self.read_logits(n - 1)?), gpu_ms, wall_ms }
             }
-        }
+        })
     }
 
     /// Debug: resets, runs the first `n_layers` trunk layers over `tokens` as one prefill chunk
@@ -2187,7 +2210,7 @@ impl MetalQwen4Engine {
                         }
                         if class == "hcsf" {
                             let slot = self.next_hc_slot();
-                            self.q.hcs_fused(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, ks, uc, lo.as_ref(), &s.hc_sync, slot, HC_SPIN_CAP)?;
+                            self.q.hcs_fused(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, ks, uc, lo.as_ref(), &s.hc_sync, slot, self.hc_spin_cap)?;
                             bar(&cmd, 1, &mut nd);
                         }
                         if class == "hcs" || class == "hcs_dn" || class == "hcs_nbm" {
@@ -2366,9 +2389,9 @@ impl MetalQwen4Engine {
         }
         let wall_ms = wall.elapsed().as_secs_f64() * 1000.0;
         let (next_token_id, logits) = match sampling {
-            SamplingMode::Greedy => (self.read_out_tok(1)[0], None),
+            SamplingMode::Greedy => (self.read_out_tok(1)?[0], None),
             SamplingMode::Logits => {
-                let l = self.read_logits(0);
+                let l = self.read_logits(0)?;
                 (argmax(&l), Some(l))
             }
         };
@@ -2426,7 +2449,7 @@ impl MetalQwen4Engine {
             sq.parity ^= 1;
             sq.seq_len += 1;
         }
-        Ok((self.read_out_tok(n), gpu_ms))
+        Ok((self.read_out_tok(n)?, gpu_ms))
     }
 
     /// Greedy decode of up to `max_new` tokens after `first_tok`, pipelined across tokens (see
@@ -2498,7 +2521,7 @@ impl MetalQwen4Engine {
             self.seqs[0].parity ^= 1;
             self.seqs[0].seq_len += 1;
             produced += 1;
-            let tok = self.read_out_tok(1)[0];
+            let tok = self.read_out_tok(1)?[0];
             let keep = on_token(tok);
             let (Some(na), Some(nb)) = (next_a, next_b) else { break };
             if !keep {
@@ -2627,7 +2650,7 @@ impl MetalQwen4Engine {
         let sq = &mut self.seqs[0];
         sq.parity ^= 1;
         sq.seq_len += m;
-        let out = self.read_out_tok(m);
+        let out = self.read_out_tok(m)?;
         let kv = m - 1;
         let mut accepted = 0usize;
         while accepted < kv && drafts[accepted] == out[accepted] {
@@ -2735,7 +2758,7 @@ impl MetalQwen4Engine {
     pub fn forward_verify_with_replay(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<ForwardWindowOutput> {
         let n = tokens.len();
         let (gpu_ms, wall_ms) = self.run_window(tokens, sampling, n, true)?;
-        Ok(self.window_output(n, sampling, gpu_ms, wall_ms))
+        self.window_output(n, sampling, gpu_ms, wall_ms)
     }
 
     /// Keeps the first `n_keep` rows of the verify window that started at `verify_start_pos`.

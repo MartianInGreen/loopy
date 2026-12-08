@@ -1500,3 +1500,11 @@ What limits decode now:
 - Acceptance: about 1.8 tokens per verified step. The confidence gate saves the second row on low-confidence drafts; gated k=2 and k=3, a full-vocabulary draft head and a smaller shortlist all lost.
 
 Open items carried forward: R=2 at n=1 in the HC kernel (+2.2% plain decode, flat MTP), explicit release/acquire fences in the HC counter handoff, reading the HC overrun flag in the engine, folding the next layer's HC into the combine kernels that write res_hc, folding QSA prep into the attention prologue, and a last-threadgroup merge for split attention. Each of the last two is under 0.5% of a step.
+
+### 2026-12-08 04:30 UTC: the engine reads the HC overrun flag
+
+The one-dispatch split HC (`q4q_hcs_fused`) has its up threadgroups spin on a device counter until the down threadgroups of the same dispatch finish. Metal does not promise that the down threadgroups run first, so the wait is capped at `HC_SPIN_CAP` (2^22) polls and a capped wait sets word 2 of its sync slot. Until now nothing read that flag, so a capped wait would have returned tokens computed from unfinished partials.
+
+`read_out_tok` and `read_logits` now check every slot's flag first and return an error naming `LOOPY_QWEN4_HC_FUSE=0` (the two-dispatch form, no wait). The flag is never cleared, so one overrun ends the engine. `LOOPY_QWEN4_HC_SPIN_CAP` sets the cap, for testing only.
+
+Checks on the box (~/loopy, decode_bench): with the default cap, MTP k=1 77.88 / 69.91 / 72.20 / 65.25 tok/s and off 57.37 / 56.80 / 54.21 / 57.22, the same as the merged head (reading 256 words per output adds nothing measurable), with the same tokens. With `LOOPY_QWEN4_HC_SPIN_CAP=1` the first generate fails with "one-dispatch HC wait overran in sync slot 0". No overrun was seen at the default cap in any run on this VM. The ordering itself still relies on relaxed atomics plus `threadgroup_barrier(mem_device)`; explicit fences remain open.
