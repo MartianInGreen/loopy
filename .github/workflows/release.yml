@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p loopy-cli
+      - name: Package tarball and checksum
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="loopy-${TAG}-aarch64-apple-darwin.tar.gz"
+          cp target/release/loopy ./loopy
+          tar -czf "${PKG}" loopy LICENSE-MIT LICENSE-APACHE README.md
+          shasum -a 256 "${PKG}" > "${PKG}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            loopy-*-aarch64-apple-darwin.tar.gz
+            loopy-*-aarch64-apple-darwin.tar.gz.sha256
+
+  build-docker-and-linux-cuda:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags
+        id: meta
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${GITHUB_REF_NAME}"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "tags=${IMAGE}:${TAG},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+      - name: Build and push CUDA Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            LOOPY_CUDA_ARCHS=80,86,89,90,120
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Extract Linux CUDA binary tarball
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="loopy-${TAG}-x86_64-linux-cuda12.8.tar.gz"
+          CID=$(docker create "${{ steps.meta.outputs.image }}:${TAG}")
+          docker cp "${CID}:/usr/local/bin/loopy" ./loopy
+          docker rm "${CID}"
+          chmod +x ./loopy
+          tar -czf "${PKG}" loopy LICENSE-MIT LICENSE-APACHE README.md
+          sha256sum "${PKG}" > "${PKG}.sha256"
+      - name: Push CUDA Docker image
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          docker push "${{ steps.meta.outputs.image }}:${TAG}"
+          docker push "${{ steps.meta.outputs.image }}:latest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-cuda
+          path: |
+            loopy-*-x86_64-linux-cuda12.8.tar.gz
+            loopy-*-x86_64-linux-cuda12.8.tar.gz.sha256
+
+  publish-release:
+    needs: [build-macos-arm64, build-docker-and-linux-cuda]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

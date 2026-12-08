@@ -1,4 +1,11 @@
 target/
 *.gguf
+*.lpack
 *.bin
+*.part
+__pycache__/
+*.pyc
+.env
+.loopy/
+.claude/
 .DS_Store
