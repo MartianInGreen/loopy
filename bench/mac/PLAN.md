@@ -1036,3 +1036,106 @@ Final 5-round comparison, `bench/results/mac/comparison_qwen4_mac.{md,json}` (th
 Teacher-forced agreement was not rerun: the kernel track's change is bitwise identical and the scheduling track changes only the draft, so verify logits and greedy tokens are unchanged (the stored 509/512 for loopy stands).
 
 Where it stops: plain decode at 125 GB/s of the 200 GB/s ceiling, because the weight kernels are bound by instruction issue and per-dispatch latency (a barrier-free 2-token window still takes 18.5 ms, capping MTP near 96 tok/s); prefill at about 80 to 85% of the measured MMA ceiling; batch decode at about 0.7 TFLOPS in per-lane f32 GEMV, kept so slots match single-stream. 3x is reachable on none of the throughput metrics on this GPU without giving up the exactness rules. The levers left are a split-K hc_down with a decode-matching sum order (prefill and verify), better draft acceptance, and engine-level dispatch fusion.
+
+### 2026-12-07 17:05 UTC: HC track, class bench baseline (branch qwen4-d3-hc)
+
+This track owns the hyper-connection kernels (hc_down, hc_up_collapse, the hcx three-kernel path) and how `enc_hc_pre` encodes them. It runs in `~/loopy-hc` on the box. New tooling: `bench/mac/jobs/env_ab.sh` (control and candidate are two environment settings of one build, alternated C X C X C like `dir_ab.sh`), `LOOPY_CB_REPS` for `class_bench`, and class bench classes `hcs`, `hcs_dn`, `hcs_up`, `hcs_nbm` and `hcsf` for the forms below.
+
+Class bench on the branch start (a8481f0), ms per token over 40 layers (80 HC sites), with barriers / without:
+
+| Class | n=1 | n=2 |
+| --- | --- | --- |
+| hc (fused pair, the n=1 default) | 3.00 to 4.23 / 2.0 to 2.4 | 5.4 to 5.9 / 3.8 to 3.9 |
+| hcx (norm, down, up; the n=2..16 default) | 3.26 to 3.85 / 1.80 to 1.86 | 4.83 to 5.67 / 2.29 to 2.37 |
+| hcx_norm alone | 0.56 to 0.61 | 0.56 |
+| hcx_dn alone | 1.71 | 2.26 |
+| hcx_up alone | 1.80 | 2.52 |
+| empty dispatch | 3.1 us each | |
+
+The same class swings by up to 40% between runs in one job (hc n=1: 3.0, 3.1, 3.7, 4.2 ms), so class numbers only rank forms that run next to each other, and every verdict below rests on decode_bench A/B runs. HC moves 232 MB per token, 1.16 ms at 200 GB/s, so at n=1 it runs at 55 to 77 GB/s. Without barriers it reaches 107 to 129 GB/s: about half of every HC dispatch is the wait for its slowest threadgroup and the restart of the next dispatch.
+
+### 2026-12-07 18:40 UTC: HC split by stream, two dispatches (hcs): no win alone
+
+`hc_li[r] = scale * sum_s inv_s * P_s[r]` with `P_s[r] = W_down[r][s] . (res_s * nw_s)`: the inverse RMS moves out of the dot product, so every hcs_down threadgroup owns one stream and reads a quarter of the activations of the old kernels. Threadgroup 0 of hcs_down computes inv (the bits of `hc_down_inv`), and hcs_up sums the four partials in stream order, applies SiLU and runs the up GEMV and collapse. The sum order is new, so the bits differ from the old path; the engine runs it for every `Seq` window (decode, verify, batch) so token t of a window still equals a 1-token call, and batch slots still match single-stream. `LOOPY_QWEN4_HC_S` is the number of halves per row (ks, it sets the sum order), `LOOPY_QWEN4_HC_S_R`, `_R2`, `_RBIG` the rows per half for 1, 2 to 7 and 8 or more rows (grid only).
+
+Class bench (ms per token, barriers): hcs n=1 3.2 to 3.7, about the same as hc and hcx; n=2 4.5 to 6.4, no better than hcx (4.8 to 5.7). ks=8 lost everywhere; ks=1 with 4 rows per half gave the best hcs_dn at n=1 (1.76 ms). Without a barrier between the two kernels (class `hcs_nbm`, a timing bound) n=1 drops to 2.4 to 2.8 ms and n=2 to 3.4 to 3.8 ms. Cutting activation reads 4x bought nothing; the cost is the drain and restart between dependent dispatches.
+
+### 2026-12-07 19:00 UTC: HC as one dispatch (hcsf): accepted for decode, batch 16 fails
+
+`q4q_hcs_fused` runs both halves in one dispatch. Threadgroups 0 to n_dn-1 are the hcs_down grid; each stores its partials as relaxed device atomics and then bumps a counter. The hcs_up threadgroups (launched after them) spin on the counter until it reaches n_dn and read the partials as atomics. The last one to pass resets the slot; a wait is capped at 2^22 polls and records an overrun in the slot. `LOOPY_QWEN4_HC_FUSE`. Same arithmetic as the two-dispatch form, so the same bits; `hc_split_by_stream` checks fused against two-dispatch bitwise for Q5_K, Q6_K and Q4_K, n = 1, 2, 3, 4, 8, 16, three calls on one slot, and that every slot is zero afterwards.
+
+Class bench n=1 2.9 to 3.8 ms, n=2 4.4 to 5.2 ms.
+
+`env_ab.sh hc_ab1` (db only, control `HC_S=0`, candidate `HC_S=1 HC_FUSE=1`): MTP k=1 mean 67.20 to 68.58 tok/s (+2.1%), every MTP and off cell up, accept lengths unchanged, 1-token window 18.56 to 17.92 ms, 2-token window 24.28 to 23.80 ms.
+
+Gates on that build: `hc_split_by_stream` passes; `qwen4_spec_parity.sh hc_spec1` gives identical tokens for off, mtp1 and auto, f64 agreement short_qa 92, code_refactor 128/128, long_context 128/128, story_gen 107 (unchanged); `qwen4_batch_parity.sh hc_batch1` 8/8 and 16/16 slots match single-stream.
+
+`env_ab.sh hc_ab2` (db, tg, pp, bs, same envs), medians:
+
+| Metric | Control | Fused split HC |
+| --- | ---: | ---: |
+| MTP mean (4 prompts) | 67.21 | 68.40 (+1.8%) |
+| MTP per run | 67.23, 67.20, 67.29 | 68.20, 68.60 |
+| tg128 | 55.6 | 56.8 (+2.2%) |
+| pp128 / pp512 / pp2048 | 487.8 / 557.7 / 539.6 | 486.9 / 558.3 / 536.3 |
+| bs b=8 / b=16 tok/s | 122.2 / 119.0 | 121.3 / 114.3 (-3.9%) |
+| window n=1 / 2 / 3 GPU ms | 18.21 / 24.23 / 33.77 | 18.05 / 24.02 / 32.94 |
+
+Each candidate run beats both neighbouring controls on the MTP mean, but batch 16 loses 3.9%, past the 3% limit, so the change cannot go in as is. Class bench at n=16: hcsf 22.7 ms, two-dispatch hcs 23.3 ms, old hcx 19.0 ms. Batch must use the same split HC as single-stream (the old path has other bits), so the fix has to come from the split kernels at 8 and 16 rows.
+
+Rejected on the way (class bench, hcsf, within noise of the default in back-to-back runs): touching the hcs_up weight rows before the wait (`LOOPY_Q4_EXP=1`); plain loads of the partials and inv in hcs_up (`LOOPY_Q4_EXP=2`, also weaker on ordering); a backoff loop between polls (`LOOPY_Q4_EXP=4`). Rows per half: `R2=1` and `R2=4` lose at n=2 (5.6 and 5.5 ms against 4.3 to 4.7), `RBIG=1` and `RBIG=4` lose at n=16 (32.2 and 25.9 against 22.7).
+
+### 2026-12-07 23:10 UTC: hcs_up columns per half, and rows per half at n=1
+
+hcs_up gives each half JH output columns (4 * JH rows of W_up), so a threadgroup computes the lo prologue once for 8 * JH columns. Grid only, same bits (`hc_split_by_stream` checks JH 2 and 4 against JH 1 bitwise). `LOOPY_QWEN4_HC_S_UPJ` sets JH for 1 row, `LOOPY_QWEN4_HC_S_UPJ2` from 2 rows (4 falls back to 2 above 4 rows, the register budget). Class bench, hcsf: JH=2 takes n=2 from 4.8 to 3.8 to 3.9 ms and n=4 from 7.5 to 6.4, but costs n=1 about 0.2 to 0.5 ms, hence the separate knob; JH=4 looked as good at n=2 and better at n=4 (5.7 to 5.9).
+
+`env_ab.sh hc_ab3` (db, bs; control the fused default, three candidates, each run between two controls), MTP k=1 means:
+
+| Side | MTP mean | per run | 2-token window GPU ms | bs b=8 / b=16 |
+| --- | ---: | --- | ---: | --- |
+| control | 68.18 | 66.74 (first run, cold), then 68.14 to 68.22 | 24.25 | 122.5 / 114.0 |
+| X: UPJ2=2 | 69.21 (+1.5%) | 69.17, 69.25 | 23.95 | 120.4 / 114.5 |
+| Y: UPJ2=4 | 67.11 (-1.6%) | 67.12, 67.11 | 24.78 | 121.2 / 114.6 |
+| Z: R=2 at n=1 | 68.17 (0.0%) | 68.21, 68.13 | 24.20 | 122.2 / 114.1 |
+
+UPJ2=2 wins: both runs beat their neighbouring controls on every MTP prompt. UPJ2=4 loses in the model although it won in the class bench, a reminder that the class bench only ranks shapes. R=2 at n=1 is flat on the MTP mean and rejected under the rule, although plain decode (off) rose 2.2% (54.69 to 55.94, 52.10 to 53.25, 55.55 to 56.83) and the 1-token window fell 18.25 to 17.81 ms; worth a tg128-based retest if plain decode ever becomes the target.
+
+### 2026-12-07 23:45 UTC: lo once per call (finalizer threadgroup): rejected
+
+With `LOOPY_QWEN4_HC_S_FIN`, the last hcs_down threadgroup of the one-dispatch form to bump the counter computes hc_li and lo = SiLU(hc_li) for all tokens into scratch and bumps the counter again; the hcs_up threadgroups wait for n_dn + 1 and copy lo instead of each recomputing it from the four stream partials. Same bits (tested). Class bench, back to back: n=16 23.06 against 23.05 ms, n=1, 2 and 4 slightly worse (3.42 against 3.39, 4.99 against 4.76). The per-threadgroup lo prologue is not what makes the one-dispatch form slow at 16 rows. The decode A/B (`hc_ab4`) was stopped after one run to free the box.
+
+Class breakdown at 8 and 16 rows (hcs_up with JH=2, ms per token, barriers / none):
+
+| Class | n=2 | n=8 | n=16 |
+| --- | --- | --- | --- |
+| hcs_dn | 2.6 / 1.7 | 5.2 / 4.1 | 9.5 / 7.8 |
+| hcs_up | 2.4 to 2.7 / 1.4 | 6.3 / 4.7 | 11.1 / 9.5 |
+| hcsf (one dispatch) | 3.9 / 3.1 | 12.0 / 10.6 | 22.0 / 20.4 |
+| hcx_norm + hcx_dn + hcx_up | 5.3 / 2.3 | 11.6 / 7.3 | 19.0 / 14.1 |
+| hcx_dn | 2.3 / 1.3 | 5.9 / 3.1 | 9.2 / 6.0 |
+| hcx_up | 2.5 / 1.3 | 5.8 / 3.9 | 9.7 / 7.3 |
+
+From 8 rows on, the one dispatch is slower than its two halves run back to back (22.0 against 9.5 + 11.1 at n=16): the hcs_up threadgroups spinning on the counter take issue slots from the hcs_down threadgroups that share their cores, and at 16 rows the down half is long. The down half already matches hcx_dn; the up half is 1.3 ms behind hcx_up, which reads a ready lo from device memory with no prologue or barriers.
+
+### 2026-12-08 00:55 UTC: wide windows as two dispatches without a wait (hcs_down_fin + hcs_up_lo): accepted
+
+For 8 or more rows the one dispatch loses to its own halves, so those windows now run two dispatches. `q4q_hcs_down_fin` is the hcs_down grid with atomic stores; the last threadgroup to bump a counter (nobody waits on it) computes hc_li and lo = SiLU(hc_li) once for all tokens and resets the counter. `q4q_hcs_upd` then reads lo straight from device memory like hcx_up, with no per-threadgroup prologue and no barriers. Same expressions, so the same bits; `hc_split_by_stream` checks it against the reference for every type, token count, rows per half and column count, and that the counter is back to zero. `LOOPY_QWEN4_HC_S_TWO` is the smallest window that takes it.
+
+Class bench (UPJ2=2, two runs agreed within 1%):
+
+| Class | n=1 | n=2 | n=4 | n=8 | n=16 |
+| --- | --- | --- | --- | --- | --- |
+| hcsf | 3.3 to 3.8 | 3.9 | 6.4 | 12.0 | 22.0 |
+| hcs2 (two dispatches) | 3.6 | 4.4 to 4.5 | 7.0 | 10.7 | 18.2 |
+| hcs2_dn / hcs2_up | 2.2 / 1.5 | 2.3 / 2.1 | 3.4 / 3.4 | 5.7 / 4.8 | 10.4 / 7.7 |
+| hcx (old) | 3.8 to 3.9 | 5.3 | 8.7 | 11.6 | 19.0 |
+
+The crossing is between 4 and 8 rows. `env_ab.sh hc_ab5` (db, bs; control UPJ2=2; X `TWO=8`, Y `TWO=2`):
+
+| Side | MTP mean | 2-token window GPU ms | bs b=8 | bs b=16 |
+| --- | ---: | ---: | ---: | ---: |
+| control | 69.15 | 23.80 | 120.2 | 115.1 |
+| X: TWO=8 | 69.18 | 23.84 | 124.8 (+3.8%) | 118.2 (+2.7%) |
+| Y: TWO=2 | 67.89 (-1.8%) | 24.42 | 117.7 | 118.8 |
+
+TWO=8 leaves single-stream decode alone (it never runs 8-row windows) and wins both batch sizes in both runs; it takes batch 16 back to within 1% of the old path's 119.0 (hc_ab2). TWO=2 loses decode as the class bench said. New defaults: `HC_S=1`, `HC_FUSE` on, `HC_S_UPJ2=2`, `HC_S_TWO=8`.

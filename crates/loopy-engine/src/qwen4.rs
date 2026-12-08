@@ -74,6 +74,11 @@ const DEFAULT_MOE_GV_MAX: u32 = 4;
 /// Past about 200 rows the 32-row kernel has enough threadgroups and is faster.
 const DEFAULT_HC_NARROW_MAX: usize = 192;
 
+/// Counter slots of the split decode HC (one per call, round robin), and the poll cap of one
+/// wait in the one-dispatch form.
+const HC_SYNC_SLOTS: usize = 64;
+const HC_SPIN_CAP: u32 = 1 << 22;
+
 /// Row tile of the narrow prefill hc_down for a window of `n` rows (`LOOPY_QWEN4_HC_NARROW_TM`
 /// overrides it).
 fn hc_narrow_tm(n: usize) -> u32 {
@@ -152,6 +157,10 @@ struct Scratch {
     /// Normed `res_hc` and `SiLU(hc_li[..n_lr])` of the decode HC path, `[16][hc_dim]` / `[16][n_lr]`.
     hc_xn: BufferView,
     hc_lo: BufferView,
+    /// Stream partials of the split-by-stream decode HC, `[16][4][hc_li_stride]`.
+    hc_part: BufferView,
+    /// Wait counters of the one-dispatch split HC (`HC_SYNC_SLOTS` slots of 4 u32).
+    hc_sync: BufferView,
     cur: BufferView,
     qkvz: BufferView,
     ba: BufferView,
@@ -256,6 +265,8 @@ impl Scratch {
             inv: f(c * hc, "q4_inv")?,
             hc_xn: f(w * hcd, "q4_hc_xn")?,
             hc_lo: f(w * cfg.hc_low_rank, "q4_hc_lo")?,
+            hc_part: f(w * hc * li_stride, "q4_hc_part")?,
+            hc_sync: f(4 * HC_SYNC_SLOTS, "q4_hc_sync")?,
             cur: f(c * d, "q4_cur")?,
             qkvz: f(c * qkvz_w, "q4_qkvz")?,
             ba: f(c * ba_w, "q4_ba")?,
@@ -489,6 +500,30 @@ pub struct MetalQwen4Engine {
     /// Rows per half of hc_down_xn for windows of 8 or more rows (batch steps;
     /// `LOOPY_QWEN4_HC_XN_BIG`). Same bits as any other value.
     hc_xn_rows_big: u32,
+    /// Decode/verify windows run HC split by stream (hcs_down + hcs_up) with this many halves per
+    /// row (`LOOPY_QWEN4_HC_S`, default 1, 0 = off). It sets the summation order, so it is the
+    /// same for every window size. Rows per half: `LOOPY_QWEN4_HC_S_R` for 1 row,
+    /// `LOOPY_QWEN4_HC_S_R2` for 2 to 7, `LOOPY_QWEN4_HC_S_RBIG` from 8 (grid only, same bits).
+    hc_s_ks: u32,
+    hc_s_r: u32,
+    hc_s_r2: u32,
+    hc_s_rbig: u32,
+    /// Output columns per half of hcs_up: `LOOPY_QWEN4_HC_S_UPJ` for 1 row (default 1),
+    /// `LOOPY_QWEN4_HC_S_UPJ2` from 2 rows (default 1; 4 is cut to 2 above 4 rows). Grid only,
+    /// same bits.
+    hc_s_upj: u32,
+    hc_s_upj2: u32,
+    /// Windows of at least this many rows compute lo once in the last hcs_down threadgroup of the
+    /// one-dispatch split HC (`LOOPY_QWEN4_HC_S_FIN`, 0 = never, the default). Same bits.
+    hc_s_fin: usize,
+    /// Windows of at least this many rows run the split HC as hcs_down_fin + hcs_up_lo (two
+    /// dispatches, no wait) instead of the one-dispatch form (`LOOPY_QWEN4_HC_S_TWO`, default 8,
+    /// 0 = never). From 8 rows the waiting hcs_up threadgroups slow the hcs_down ones. Same bits.
+    hc_s_two: usize,
+    /// The split HC runs as one dispatch whose hcs_up threadgroups wait on the hcs_down ones
+    /// (`LOOPY_QWEN4_HC_FUSE`, default on, 0 = two dispatches); same bits either way.
+    hc_fuse: bool,
+    hc_slot: Cell<u32>,
     /// Prefill MoE: experts with at most this many pairs take the GEMV class of the v2 plan
     /// (`LOOPY_QWEN4_MOE_GV`); `LOOPY_QWEN4_MOE_V1=1` runs the original 32-pair tiles instead.
     moe_gv_max: u32,
@@ -636,6 +671,16 @@ impl MetalQwen4Engine {
             hc_inv_buf: std::env::var("LOOPY_QWEN4_HC_INV").map_or(true, |v| v.trim() != "0"),
             hc_xn_rows: env_usize("LOOPY_QWEN4_HC_XN", 1) as u32,
             hc_xn_rows_big: env_usize("LOOPY_QWEN4_HC_XN_BIG", 2) as u32,
+            hc_s_ks: env_usize("LOOPY_QWEN4_HC_S", 1) as u32,
+            hc_s_r: env_usize("LOOPY_QWEN4_HC_S_R", 4) as u32,
+            hc_s_r2: env_usize("LOOPY_QWEN4_HC_S_R2", 2) as u32,
+            hc_s_rbig: env_usize("LOOPY_QWEN4_HC_S_RBIG", 2) as u32,
+            hc_s_upj: env_usize("LOOPY_QWEN4_HC_S_UPJ", 1) as u32,
+            hc_s_upj2: env_usize("LOOPY_QWEN4_HC_S_UPJ2", 1) as u32,
+            hc_s_fin: env_usize("LOOPY_QWEN4_HC_S_FIN", 0),
+            hc_s_two: env_usize("LOOPY_QWEN4_HC_S_TWO", 8),
+            hc_fuse: std::env::var("LOOPY_QWEN4_HC_FUSE").map_or(true, |v| v.trim() != "0"),
+            hc_slot: Cell::new(0),
             moe_gv_max: env_usize("LOOPY_QWEN4_MOE_GV", DEFAULT_MOE_GV_MAX as usize) as u32,
             moe_gv_nt: env_usize(
                 "LOOPY_QWEN4_MOE_GV_NT",
@@ -861,6 +906,9 @@ impl MetalQwen4Engine {
         let cur = rows(&s.cur, t0, n, d);
         let nt = n as u32;
         match self.op_mode(mode, "hc") {
+            Mode::Seq if self.hc_s_ks > 0 && n <= QWEN4_METAL_MAX_WINDOW => {
+                self.enc_hcs(cmd, hc, t0, n, stage)?;
+            }
             Mode::Seq if self.hc_xn_rows > 0 && (2..=QWEN4_METAL_MAX_WINDOW).contains(&n) => {
                 // Scratch rows 0..n (the window may start past row 16 when a prefill runs its head).
                 let xn = rows(&s.hc_xn, 0, n, hcd);
@@ -897,6 +945,69 @@ impl MetalQwen4Engine {
                 self.step(cmd, 1, stage)?;
             }
         }
+        Ok(())
+    }
+
+    /// Next wait-counter slot of the one-dispatch split HC (round robin, so calls that may overlap
+    /// on the GPU, such as timing runs without barriers, do not share one).
+    fn next_hc_slot(&self) -> u32 {
+        let v = self.hc_slot.get();
+        self.hc_slot.set((v + 1) % HC_SYNC_SLOTS as u32);
+        v
+    }
+
+    /// Rows per half of hcs_down for an `n`-row window (grid only, same bits).
+    fn hc_s_rows(&self, n: usize) -> u32 {
+        if n >= 8 {
+            self.hc_s_rbig
+        } else if n >= 2 {
+            self.hc_s_r2
+        } else {
+            self.hc_s_r
+        }
+    }
+
+    /// Output columns per half of hcs_up for an `n`-row window (grid only, same bits).
+    fn hc_s_cols(&self, n: usize) -> u32 {
+        match n {
+            1 => self.hc_s_upj,
+            2..=4 => self.hc_s_upj2,
+            _ => self.hc_s_upj2.min(2),
+        }
+    }
+
+    /// Split-by-stream decode HC over window rows `t0..t0+n` (scratch rows `0..n`).
+    fn enc_hcs(&self, cmd: &mut CommandBatch<'_>, hc: &Qwen4HcWeights, t0: usize, n: usize, stage: &str) -> Result<()> {
+        let s = &self.s;
+        let hcd = self.cfg().hc_dim();
+        let li = self.hc_shape.hc_li_stride as usize;
+        let d = self.cfg().hidden_size;
+        let res = rows(&s.res_hc, t0, n, hcd);
+        let hc_li = rows(&s.hc_li, t0, n, li);
+        let cur = rows(&s.cur, t0, n, d);
+        let inv = rows(&s.inv, t0, n, 4);
+        let part = rows(&s.hc_part, 0, n, 4 * li);
+        let nt = n as u32;
+        let r = self.hc_s_rows(n);
+        let uc = self.hc_s_cols(n);
+        if self.hc_s_two > 0 && n >= self.hc_s_two {
+            let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
+            let slot = self.next_hc_slot();
+            self.q.hcs_down_fin(cmd, &res, &hc.norm, &hc.down.q4w(), &part, &inv, &lo, &hc_li, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks, &s.hc_sync, slot)?;
+            self.step(cmd, 1, stage)?;
+            self.q.hcs_up_lo(cmd, &res, &hc.norm, &lo, &inv, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt, uc)?;
+            return self.step(cmd, 1, stage);
+        }
+        let lo = (self.hc_s_fin > 0 && n >= self.hc_s_fin).then(|| rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize));
+        if self.hc_fuse && hc.down.ty == hc.up.ty {
+            let slot = self.next_hc_slot();
+            self.q.hcs_fused(cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks, uc, lo.as_ref(), &s.hc_sync, slot, HC_SPIN_CAP)?;
+            return self.step(cmd, 1, stage);
+        }
+        self.q.hcs_down(cmd, &res, &hc.norm, &hc.down.q4w(), &part, &inv, hc.down.rows(), &self.hc_shape, nt, r, self.hc_s_ks)?;
+        self.step(cmd, 1, stage)?;
+        self.q.hcs_up(cmd, &res, &hc.norm, &part, &inv, &hc_li, &hc.up.q4w(), &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, uc)?;
+        self.step(cmd, 1, stage)?;
         Ok(())
     }
 
@@ -1877,6 +1988,42 @@ impl MetalQwen4Engine {
                         }
                         if class == "hcx" || class == "hcx_up" {
                             self.q.hc_up_xn(&cmd, &xn, &lo, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                    }
+                    if class.starts_with("hcs") {
+                        let part = rows(&s.hc_part, 0, n, 4 * li);
+                        let r = self.hc_s_rows(n);
+                        let ks = self.hc_s_ks.max(1);
+                        let uc = self.hc_s_cols(n);
+                        let lo = (self.hc_s_fin > 0 && n >= self.hc_s_fin).then(|| rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize));
+                        if class == "hcs2" || class == "hcs2_dn" {
+                            let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
+                            let slot = self.next_hc_slot();
+                            self.q.hcs_down_fin(&cmd, &res, &hc.norm, &hc.down.q4w(), &part, &inv, &lo, &hc_li, hc.down.rows(), &self.hc_shape, nt, r, ks, &s.hc_sync, slot)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                        if class == "hcs2" || class == "hcs2_up" {
+                            let lo = rows(&s.hc_lo, 0, n, self.hc_shape.n_lr as usize);
+                            self.q.hcs_up_lo(&cmd, &res, &hc.norm, &lo, &inv, &hc.up.q4w(), &cur, d as u32, &self.hc_shape, nt, uc)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                        if class == "hcsf" {
+                            let slot = self.next_hc_slot();
+                            self.q.hcs_fused(&cmd, &res, &hc.norm, &hc.down.q4w(), &hc.up.q4w(), &part, &inv, &hc_li, &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, r, ks, uc, lo.as_ref(), &s.hc_sync, slot, HC_SPIN_CAP)?;
+                            bar(&cmd, 1, &mut nd);
+                        }
+                        if class == "hcs" || class == "hcs_dn" || class == "hcs_nbm" {
+                            self.q.hcs_down(&cmd, &res, &hc.norm, &hc.down.q4w(), &part, &inv, hc.down.rows(), &self.hc_shape, nt, r, ks)?;
+                            // hcs_nbm: no barrier between the two kernels (timing bound of a merge).
+                            if class == "hcs_nbm" {
+                                nd += 1;
+                            } else {
+                                bar(&cmd, 1, &mut nd);
+                            }
+                        }
+                        if class == "hcs" || class == "hcs_up" || class == "hcs_nbm" {
+                            self.q.hcs_up(&cmd, &res, &hc.norm, &part, &inv, &hc_li, &hc.up.q4w(), &cur, d as u32, hc.down.rows(), &self.hc_shape, nt, uc)?;
                             bar(&cmd, 1, &mut nd);
                         }
                     }

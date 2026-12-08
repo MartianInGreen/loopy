@@ -259,10 +259,10 @@ fn class_bytes(w: &Qwen4Weights, class: &str) -> (f64, f64) {
     };
     for lw in w.layers.iter().take(n_trunk) {
         for hc in [&lw.hc_attn, &lw.hc_ffn] {
-            if matches!(class, "hc" | "hcx" | "hc_down" | "hcx_dn") {
+            if matches!(class, "hc" | "hcx" | "hc_down" | "hcx_dn" | "hcs" | "hcs_dn" | "hcs_nbm" | "hcsf" | "hcs2" | "hcs2_dn") {
                 add(t(&hc.down));
             }
-            if matches!(class, "hc" | "hcx" | "hc_up" | "hcx_up") {
+            if matches!(class, "hc" | "hcx" | "hc_up" | "hcx_up" | "hcs" | "hcs_up" | "hcs_nbm" | "hcsf" | "hcs2" | "hcs2_up") {
                 add(t(&hc.up));
             }
         }
@@ -316,6 +316,7 @@ fn class_bench() {
         .split(',')
         .map(|s| s.to_string())
         .collect();
+    let cb_reps: usize = std::env::var("LOOPY_CB_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
     let ns: Vec<usize> = std::env::var("LOOPY_CB_NS").unwrap_or("1,2".into()).split(',').map(|x| x.parse().unwrap()).collect();
     // Warm the weights once.
     for c in &classes {
@@ -323,8 +324,8 @@ fn class_bench() {
     }
     for c in &classes {
         for &n in &ns {
-            let (b, nd) = e.debug_class_bench(c, n, true, 7).unwrap();
-            let (nb, _) = e.debug_class_bench(c, n, false, 7).unwrap();
+            let (b, nd) = e.debug_class_bench(c, n, true, cb_reps).unwrap();
+            let (nb, _) = e.debug_class_bench(c, n, false, cb_reps).unwrap();
             let (bytes, nw) = class_bytes(&w, c);
             println!(
                 "CB {c:8} n={n} dispatches {nd:4}: barriers {b:7.3} ms ({:6.2} us/disp), no barriers {nb:7.3} ms | {:6.1} MB/tok {:6.1} GB/s ({:6.1} nb) {:5.0} Kw*t/us ({:5.0} nb)",
