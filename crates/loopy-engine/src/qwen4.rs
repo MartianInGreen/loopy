@@ -509,7 +509,7 @@ pub struct MetalQwen4Engine {
     hc_s_r2: u32,
     hc_s_rbig: u32,
     /// Output columns per half of hcs_up: `LOOPY_QWEN4_HC_S_UPJ` for 1 row (default 1),
-    /// `LOOPY_QWEN4_HC_S_UPJ2` from 2 rows (default 1; 4 is cut to 2 above 4 rows). Grid only,
+    /// `LOOPY_QWEN4_HC_S_UPJ2` from 2 rows (default 2; 4 is cut to 2 above 4 rows). Grid only,
     /// same bits.
     hc_s_upj: u32,
     hc_s_upj2: u32,
@@ -676,7 +676,7 @@ impl MetalQwen4Engine {
             hc_s_r2: env_usize("LOOPY_QWEN4_HC_S_R2", 2) as u32,
             hc_s_rbig: env_usize("LOOPY_QWEN4_HC_S_RBIG", 2) as u32,
             hc_s_upj: env_usize("LOOPY_QWEN4_HC_S_UPJ", 1) as u32,
-            hc_s_upj2: env_usize("LOOPY_QWEN4_HC_S_UPJ2", 1) as u32,
+            hc_s_upj2: env_usize("LOOPY_QWEN4_HC_S_UPJ2", 2) as u32,
             hc_s_fin: env_usize("LOOPY_QWEN4_HC_S_FIN", 0),
             hc_s_two: env_usize("LOOPY_QWEN4_HC_S_TWO", 8),
             hc_fuse: std::env::var("LOOPY_QWEN4_HC_FUSE").map_or(true, |v| v.trim() != "0"),
