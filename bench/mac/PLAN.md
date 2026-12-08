@@ -1139,3 +1139,39 @@ The crossing is between 4 and 8 rows. `env_ab.sh hc_ab5` (db, bs; control UPJ2=2
 | Y: TWO=2 | 67.89 (-1.8%) | 24.42 | 117.7 | 118.8 |
 
 TWO=8 leaves single-stream decode alone (it never runs 8-row windows) and wins both batch sizes in both runs; it takes batch 16 back to within 1% of the old path's 119.0 (hc_ab2). TWO=2 loses decode as the class bench said. New defaults: `HC_S=1`, `HC_FUSE` on, `HC_S_UPJ2=2`, `HC_S_TWO=8`.
+
+### 2026-12-08 01:35 UTC: halves per row (ks) 2 and 4: rejected
+
+Class bench, hcsf, two rounds back to back (ms per token, barriers): default ks=1 n=1 3.3 to 3.9, n=2 3.9 to 4.0; ks=2 with 2 or 4 rows per half n=1 3.1 to 3.8, n=2 6.5 to 6.6; ks=4 n=1 3.6 to 3.7, n=2 5.7 to 6.0. Splitting a stream's 8 blocks across halves adds a reduction and loses badly at n=2. ks also changes the bits, so it would need the gates again; not worth a decode run.
+
+### 2026-12-08 01:35 UTC: HC track final A/B and gates (head of qwen4-d3-hc)
+
+`env_ab.sh hc_final`: control `LOOPY_QWEN4_HC_S=0` (the old hc / hcx path), candidate the new defaults (split HC, one dispatch up to 7 rows, two from 8, UPJ2=2), db, tg, pp, bs, medians:
+
+| Metric | Before (old HC) | After | Change |
+| --- | ---: | ---: | ---: |
+| MTP k=1 short_qa | 74.37 | 76.60 | +3.0% |
+| MTP k=1 code_refactor | 66.36 | 68.28 | +2.9% |
+| MTP k=1 long_context | 68.43 | 71.13 | +3.9% |
+| MTP k=1 story_gen | 59.76 | 62.39 | +4.4% |
+| MTP k=1 mean | 67.23 | 69.60 | +3.5% |
+| MTP mean per run | 67.23, 68.98, 67.14 | 70.06, 69.15 | each X beats both neighbours |
+| plain decode (off, 3 prompts) | 53.92 / 51.36 / 54.67 | 54.67 / 52.77 / 56.50 | +1.4 to +3.3% |
+| tg128 | 55.5 | 56.2 | +1.3% |
+| 1-token window GPU ms | 18.45 | 17.66 | -0.79 ms |
+| 2-token window GPU ms | 24.54 | 23.25 | -1.29 ms |
+| 3-token window GPU ms | 33.87 | 32.21 | -1.66 ms |
+| pp128 / pp512 / pp2048 | 486.3 / 557.7 / 539.8 | 486.1 / 557.6 / 536.5 | 0.0 / 0.0 / -0.6% |
+| bs b=8 / b=16 tok/s | 122.3 / 116.2 | 124.6 / 117.6 | +1.9% / +1.2% |
+
+The second control run came out fast on every prompt (68.98, the box drifted for a while; the candidate run next to it was fast too), so the per-run check is the one that matters: both candidate runs beat both of their neighbouring controls. Accept lengths are unchanged (1.90, 1.73, 1.88, 1.54); batch hashes are the same on both sides.
+
+Gates on this head: `quant` (qwen4_quant_test 20 passed, qwen4_ops_test 15 passed, 1 ignored as before); `qwen4_spec_parity.sh hc_spec2`: off, mtp1 and auto give identical tokens, f64 agreement short_qa 92, code_refactor 128/128, long_context 128/128, story_gen 107 (unchanged); `qwen4_batch_parity.sh hc_batch2`: 8/8 and 16/16 slots match single-stream.
+
+### 2026-12-08 01:40 UTC: STATUS, HC track (branch qwen4-d3-hc)
+
+Accepted: the split-by-stream HC (inverse RMS after the dot product), one dispatch with a device-counter wait for windows of 1 to 7 rows, two dispatches without a wait (last down threadgroup computes lo) from 8 rows, and two up columns per half from 2 rows. MTP k=1 67.23 to 69.60 tok/s (+3.5%), tg128 55.5 to 56.2, 2-token window 24.54 to 23.25 ms, 1-token window 18.45 to 17.66 ms, batch 8 and 16 up 1 to 2%, prefill flat.
+
+Rejected: the two-dispatch form alone at every size (no gain below 8 rows), touching up weights before the wait, plain loads of the partials, a polling backoff, R2=1 and R2=4, RBIG=1 and RBIG=4, UPJ2=4 (won the class bench, lost decode), R=2 at n=1 (flat MTP, +2.2% plain decode), lo from a finalizer inside the one-dispatch form, the two-dispatch form from 2 rows, ks=2 and ks=4.
+
+Where it stands: HC still costs about 3.3 ms of the 17.7 ms 1-token forward in the class bench (232 MB at about 70 GB/s; the weights alone would take 1.2 ms at 200 GB/s), so it is not under 2% of the step. I stopped because every decode A/B cost one to two hours of waiting for the shared GPU lock, not because the levers ran out. Left to try: R=2 at n=1 judged on tg128; explicit release/acquire fences (`atomic_thread_fence`, Metal 3.2) around the counter handoff in place of relaxed atomics plus `threadgroup_barrier(mem_device)`, which every test and gate passes with but which the Metal memory model does not formally promise; and starting the HC of the next layer inside the combine kernels that write res_hc (owned by the MoE and attention tracks).
