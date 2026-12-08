@@ -204,36 +204,38 @@ The Metal backend runs `Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf` with its built-
 - llama.cpp: master at `56354d96`, Metal build, with [bench/mac/llama_force_simdgroup.patch](bench/mac/llama_force_simdgroup.patch) applied, run with `GGML_METAL_FORCE_SIMDGROUP=1` and the default mmap load.
 - llama.cpp numbers are stored runs from `bench/mac/llama_baseline_mac.sh` and `bench/mac/llama_batch_mac.sh`, taken on the same box the same day with nothing else running. loopy numbers come from `bench/mac/jobs/qwen4_compare.sh` on the committed tree: 5 interleaved rounds, medians, greedy, `128` tokens per prompt.
 
-Full tables are in [comparison_qwen4_mac.md](bench/results/mac/comparison_qwen4_mac.md), raw data in [comparison_qwen4_mac.json](bench/results/mac/comparison_qwen4_mac.json). Earlier runs are kept: [comparison_qwen4_mac_v1.md](bench/results/mac/comparison_qwen4_mac_v1.md) is the first working port, and [comparison_qwen4_mac_v2.md](bench/results/mac/comparison_qwen4_mac_v2.md) is the tree before the second decode round.
+Full tables are in [comparison_qwen4_mac.md](bench/results/mac/comparison_qwen4_mac.md), raw data in [comparison_qwen4_mac.json](bench/results/mac/comparison_qwen4_mac.json). Earlier runs are kept: [comparison_qwen4_mac_v1.md](bench/results/mac/comparison_qwen4_mac_v1.md) is the first working port, [comparison_qwen4_mac_v2.md](bench/results/mac/comparison_qwen4_mac_v2.md) is the tree before the second decode round, and [comparison_qwen4_mac_v3.md](bench/results/mac/comparison_qwen4_mac_v3.md) the tree before the third.
 
 | Metric | llama.cpp | loopy | vs llama.cpp | 3x llama.cpp | ceiling on this GPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `pp128` prefill tok/s | 268.8 | 486.3 | 1.81x | 806 | |
-| `pp512` prefill tok/s | 315.0 | 557.6 | 1.77x | 945 | about 650 to 700 |
-| `pp2048` prefill tok/s | 474.3 | 549.2 | 1.16x | 1423 | about 665 |
-| `tg128` decode tok/s, no speculation | 43.6 | 55.3 | 1.27x | 131 | 88.7 |
-| decode tok/s, no speculation, mean of 4 prompts | 43.7 | 53.7 | 1.23x | 131 | 88.7 |
-| decode tok/s with MTP, mean of 4 prompts | 45.3 | 67.3 | 1.48x | 136 | about 96 with today's kernels, about 130 at full bandwidth |
-| `long_context` (3029 tokens) TTFT ms | 6861 | 6275 | 1.09x | | |
-| `short_qa` (36 tokens) TTFT ms | 528 | 168 | 3.14x | | |
-| batch-8 aggregate decode tok/s | 79.1 | 114.3 | 1.44x | 237 | |
-| batch-8 end-to-end generation tok/s | 37.7 | 61.9 | 1.64x | | |
-| batch-8 mean TTFT ms | 14868 | 2421 | 6.1x | | |
-| batch-16 aggregate decode tok/s | 3.6 | 112.8 | 31x | | |
-| batch-16 wall time s | 604.9 | 27.7 | 21.9x | | |
+| `pp128` prefill tok/s | 268.8 | 486.7 | 1.81x | 806 | |
+| `pp512` prefill tok/s | 315.0 | 558.1 | 1.77x | 945 | about 650 to 700 |
+| `pp2048` prefill tok/s | 474.3 | 547.5 | 1.15x | 1423 | about 665 |
+| `tg128` decode tok/s, no speculation | 43.6 | 57.3 | 1.31x | 131 | 88.7 |
+| decode tok/s, no speculation, mean of 4 prompts | 43.7 | 56.2 | 1.29x | 131 | 88.7 |
+| decode tok/s with MTP, mean of 4 prompts | 45.3 | 71.6 | 1.58x | 136 | about 87 with today's kernels, about 130 at full bandwidth |
+| `long_context` (3029 tokens) TTFT ms | 6861 | 6298 | 1.09x | | |
+| `short_qa` (36 tokens) TTFT ms | 528 | 171 | 3.10x | | |
+| batch-8 aggregate decode tok/s | 79.1 | 118.7 | 1.50x | 237 | |
+| batch-8 end-to-end generation tok/s | 37.7 | 63.1 | 1.67x | | |
+| batch-8 mean TTFT ms | 14868 | 2427 | 6.1x | | |
+| batch-16 aggregate decode tok/s | 3.6 | 116.4 | 32x | | |
+| batch-16 wall time s | 604.9 | 27.8 | 21.8x | | |
 
-llama.cpp's MTP row is its built-in `draft-mtp` with 3 draft tokens, and loopy's is `mtp`. With MTP, loopy decodes `74.4`, `66.6`, `68.4` and `59.6 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, accepting `1.90`, `1.73`, `1.88` and `1.54` tokens per step. llama.cpp decodes `46.5`, `51.3`, `48.1` and `35.5`. Without speculation loopy decodes `54.8`, `54.0`, `51.3` and `54.6 tok/s` against `43.4` to `44.3` for llama.cpp. The MTP draft head scans a 32768-row shortlist of the output head plus the rows of every token already in the context, and the verify window is queued behind the draft while the CPU encodes the rest. A wrong draft only costs time, because the verify window still decides every token.
+llama.cpp's MTP row is its built-in `draft-mtp` with 3 draft tokens, and loopy's is `mtp`. With MTP, loopy decodes `78.3`, `70.2`, `72.5` and `65.3 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, accepting `1.91`, `1.74`, `1.92` and `1.69` tokens per verified step. llama.cpp decodes `46.5`, `51.3`, `48.1` and `35.5`. Without speculation loopy decodes `57.1`, `56.6`, `54.1` and `57.0 tok/s` against `43.4` to `44.3` for llama.cpp. The MTP draft head scans a 32768-row shortlist of the output head plus the rows of every token already in the context, and the verify window is queued behind the draft while the CPU encodes the rest. When the draft's own softmax over the head's partial maxima gives it less than 0.3, the step skips the verify and runs a plain 1-token window, which is cheaper than a 2-token window that would probably reject the draft. A wrong or skipped draft only costs time, because the target model still decides every token.
+
+The third decode round took the MTP mean from `67.3` to `71.6 tok/s` and `tg128` from `55.3` to `57.3`. Three changes did it. HC runs split by stream, in one dispatch for windows up to 7 rows. The router's top-k runs inside the MoE gate/up kernel, and decode attention gives each lane one key. And the confidence gate above. Switching each one off in the merged build costs 2.5%, 2.3% and 1.3% of MTP decode. Batch-8 and batch-16 gained 3 to 6% along the way, and prefill did not move.
 
 The 3x target is not met on any throughput metric. The ceilings come from [THEORY.md](bench/mac/THEORY.md):
 
-- Plain decode reads 2.255 GB of weights per token, which caps it at 88.7 tok/s at the measured 200 GB/s. `tg128` runs at 125 GB/s. Small HC and MoE kernels reach only 50 to 100 GB/s, and a token takes about 450 dispatches at 4 to 5 us each.
-- MTP with one draft token could reach about 130 tok/s, but only with kernels near the bandwidth limit. A 2-token verify window takes 24.4 ms of GPU time, 1.32x a decode token, where the bytes alone would allow 1.12x. With every barrier removed (a timing-only knob that gives wrong results) the window still takes 18.5 ms, which caps MTP near 96 tok/s with today's kernels. The weight kernels are bound by instruction issue and per-dispatch latency, not bytes. Every threadgroup shape, dequant layout and unrolling change tried in two rounds was slower, and two encoders do not overlap on the paravirtual GPU. Drafting 2 or 3 tokens loses 10 to 28%, because the second draft is accepted only 20 to 35% of the time.
+- Plain decode reads 2.255 GB of weights per token, which caps it at 88.7 tok/s at the measured 200 GB/s. `tg128` runs at 129 GB/s. Small HC and MoE kernels reach only 50 to 100 GB/s, and a token takes about 417 dispatches at 4 to 5 us each.
+- MTP with one draft token could reach about 130 tok/s, but only with kernels near the bandwidth limit. A 2-token verify window takes 23.5 ms of GPU time, 1.32x a 17.8 ms decode token, where the bytes alone would allow 1.12x. With every barrier removed (a timing-only knob that gives wrong results) the window still takes 19.2 ms, which caps MTP near 87 tok/s with today's kernels. That bound was 18.5 ms before the third round. The HC kernel now waits inside its own dispatch for windows up to 7 rows, and the knob cannot remove that wait. The weight kernels are bound by instruction issue and per-dispatch latency, not bytes. Every threadgroup shape, dequant layout and unrolling change tried in three rounds was slower, and two encoders do not overlap on the paravirtual GPU. Drafting 2 or 3 tokens loses 10 to 28%, because the second draft is accepted only 20 to 35% of the time, and gating the extra drafts on confidence does not recover it.
 - Prefill at 3x `pp512` needs 5.26 TFLOPS on the GEMMs alone, the most a threadgroup-fed `simdgroup_float8x8` GEMM measures on this GPU, with nothing left for dequantization, attention or GDN. 3x `pp2048` needs 7.9 TFLOPS, above the 6.2 TFLOPS register-only peak.
 - A batch-8 step takes 66 ms of GPU time at about 0.7 TFLOPS in the per-lane f32 GEMV kernels. MMA tiles would be faster but would change the summation order, and then slots would stop matching single-stream output.
 
 ### Accuracy
 
-`loopy reference --device cpu` is the same f64 reference as in the RTX 5090 section. It ran on the box against the same GGUF and wrote [qwen4_iq2xs_f64_reference.json](bench/results/mac/qwen4_iq2xs_f64_reference.json). `bench/mac/jobs/qwen4_teacher_forced.sh` reran it with each engine's greedy tokens fed back in and wrote [qwen4_iq2xs_f64_teacher_forced.json](bench/results/mac/qwen4_iq2xs_f64_teacher_forced.json). The reference regenerated the same 512 tokens as the stored run.
+`loopy reference --device cpu` is the same f64 reference as in the RTX 5090 section. It ran on the box against the same GGUF and wrote [qwen4_iq2xs_f64_reference.json](bench/results/mac/qwen4_iq2xs_f64_reference.json). `bench/mac/jobs/qwen4_teacher_forced.sh` reran it with each engine's greedy tokens fed back in and wrote [qwen4_iq2xs_f64_teacher_forced.json](bench/results/mac/qwen4_iq2xs_f64_teacher_forced.json). The reference regenerated the same 512 tokens as the stored run. The teacher-forced run was repeated on the tree after the third decode round with the same result.
 
 | Prompt | loopy first divergence | llama.cpp first divergence | loopy teacher-forced agreement | llama.cpp teacher-forced agreement |
 | --- | --- | --- | ---: | ---: |

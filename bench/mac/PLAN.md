@@ -1425,3 +1425,78 @@ Gates on the final head (job `spfinal`): kernel suites pass (19 quant, 15 ops). 
 Rejected: gated k=2 and k=3 (log replay never beats k=1), full-vocabulary draft head (0.5% to 2.6% more acceptance for 1.45 ms), the MoE pair form for 2-token windows (-0.1% to -0.2%, kernel removed), gate refinements (within 0.1% in replay), skipping the draft after a gated step (a skip would drop a good draft 3 times in 4), suffix extension past the MTP draft (under 1% on the mean at best), and a 16384- or 24576-row shortlist (-0.9%).
 
 Where it stops. A verified step is 25.5 ms wall: draft 1.42, part A 0.45, part B 23.5 GPU ms. A gated one is 19.9 ms. In this track's scope: the policy has no variant left in the log worth more than 0.1%; the draft's shortlist head is 0.3 to 0.4 ms (1.5% of a step) and cutting it costs more acceptance than it saves; the rest of the draft is one MTP layer of trunk kernels. The second token of a window costs 5.4 to 5.9 ms, of which hc is 2.3 ms (kernel track, not touched here) and the MoE 3.0 ms. The MoE part is mostly the extra distinct experts the second token reads; the part a shared read could save is at most 0.5 ms (2% of a step), and the barrier-bound chain did not let the pair form reach it. So what is left in this track is under 2% of the step per lever. The bigger levers are outside it: hc at 2 rows, and per-dispatch latency in the MoE kernels at 1 and 2 rows (78 to 104 GB/s against 200).
+
+### 2026-12-08 02:20 UTC: third decode round merged (HC, then FUSE, then SPEC)
+
+Merged into `t3/qwen-mac-mini-speedup` in that order, one merge commit per track (`aa757fd`, `c0cc812`, `ae2e4dd`). The only code conflict was in `enc_moe`: FUSE split the router into a GEMV and a select (and folds the select into the per-token gate/up), while SPEC had added a debug copy of the top-k ids for `LOOPY_QWEN4_SPEC_LOG=3` after the old fused router dispatch. The merge keeps FUSE's encoding and moves the debug copy into `spec_dbg_copy_topk`, called after whichever dispatch writes the ids (the select, or the routed gate/up). It only runs with `SPEC_LOG=3`. PLAN.md conflicts were three appended sections, all kept.
+
+Kernel suites after each merge, in `~/loopy` on the box: HC merge 20 quant and 15 ops passed (1 ignored bench); HC+FUSE 21 and 16; full merge 21 and 16. A sync note: tar keeps each file's mtime, so syncing an older checkout over a newer build can leave cargo thinking nothing changed. The first HC+FUSE run reused the HC build (15 ops tests). I touched the sources and reran it. Every later sync in this round touches the sources first.
+
+Gates on the full merge: `qwen4_spec_parity.sh d3_spec "off mtp1 auto"`: off, mtp1 and auto give the same 128 tokens on all 4 prompts, f64 first divergence 92 / none / none / 107 (unchanged; FUSE alone had moved short_qa to none, the merge has the HC summation order too and lands back on the old near-tie at 92). `qwen4_batch_parity.sh d3_batch d3_spec 8,16`: 8/8 and 16/16 slots match single-stream.
+
+Merged tree against `a8481f0`, `dir_ab.sh d3_ab ~/loopy-d3base ~/loopy`, C X C X C, medians:
+
+| Metric | a8481f0 | merged | change |
+| --- | ---: | ---: | ---: |
+| MTP short_qa tok/s | 74.34 | 77.84 | +4.7% |
+| MTP code_refactor | 66.38 | 69.60 | +4.9% |
+| MTP long_context | 68.38 | 72.25 | +5.7% |
+| MTP story_gen | 59.82 | 65.23 | +9.0% |
+| MTP mean of 4 | 67.23 | 71.23 | +5.9% |
+| auto mean of 4 | 67.21 | 71.20 | +5.9% |
+| off code_refactor / long_context / story_gen | 53.82 / 51.30 / 54.71 | 56.39 / 53.97 / 57.15 | +4.5 to +5.2% |
+| tg128 | 55.5 | 57.4 | +3.4% |
+| 1-token window, GPU ms | 18.58 | 17.78 | -0.80 |
+| 2-token window, GPU ms | 24.52 | 23.45 | -1.07 |
+| 3-token window, GPU ms | 33.77 | 32.39 | -1.38 |
+| draft, wall ms | 1.29 | 1.22 | -0.07 |
+| pp128 / pp512 / pp2048 | 487.5 / 557.7 / 540.2 | 487.0 / 557.8 / 536.1 | flat (pp2048 -0.8%, inside its spread of 533 to 549) |
+| batch-8 / batch-16 step tok/s | 122.5 / 116.1 | 130.4 / 122.0 | +6.5% / +5.1%, same step hashes |
+
+Accept lengths: 1.90 / 1.73 / 1.88 / 1.54 before, 1.91 / 1.74 / 1.92 / 1.69 after. The gate stops counting gated steps as rejected drafts, so most of story_gen's change there is bookkeeping, not better drafts.
+
+The three tracks measured +3.5%, +2.6% and +1.3% on their own, about +7.4% if they simply added; the merge gives +5.9%. To check that none of them stopped paying on the merged tree, `env_ab.sh d3_loo` ran the merged build with each track switched off by its env knob (control: merged defaults, 7 control processes against 2 of each candidate, medians):
+
+| Variant | MTP mean | tg128 | 1-token ms | 2-token ms |
+| --- | ---: | ---: | ---: | ---: |
+| merged defaults | 71.19 | 57.4 | 17.77 | 23.45 |
+| HC off (`LOOPY_QWEN4_HC_S=0`) | 69.42 (-2.5%) | 56.8 | 18.00 | 24.01 |
+| FUSE off (`ROUTE_GU=0 ATTN_LPK=0 ATTN_U=1`) | 69.55 (-2.3%) | 56.1 | 18.22 | 23.79 |
+| gate off (`LOOPY_QWEN4_SPEC_GATE=off`) | 70.23 (-1.3%) | 57.4 | 17.74 | 23.48 |
+
+All three still pay on every prompt. HC and FUSE each lose a little next to the other, because both take time out of the same 2-token window: HC now saves 0.56 ms of it, against 1.29 alone, and FUSE 0.34, against 0.49 alone. Nothing is reverted.
+
+Gate threshold: not retuned. The break-even draft acceptance is (2-token window - 1-token window) / (1-token window + draft) = (23.45 - 17.77) / (17.77 + 1.22) = 0.30 on the merged tree, the same as the 0.30 the SPEC track derived from the old costs, and p:0.25 tied p:0.3 on the mean there.
+
+### 2026-12-08 04:20 UTC: barrier-free bound on the merged tree
+
+`LOOPY_QWEN4_NOBARRIER=1` (timing only) against the defaults, decode_bench window timing after short_qa, C N C N in one lock: 1-token window 17.58 to 17.80 ms with barriers, 14.68 to 15.00 without; 2-token window 23.24 to 23.95 with, 19.16 to 19.35 without. Before this round the barrier-free numbers were 13.8 and 18.5 ms. The bound went up because the one-dispatch HC (windows of 1 to 7 rows) waits on a device counter inside the dispatch, which the knob does not remove. What barriers cost now is about 2.9 ms of the 1-token window and 4.1 ms of the 2-token window, against 4.4 and 6 before.
+
+### STATUS 2026-12-08 04:25 UTC: after the third decode round
+
+Head `t3/qwen-mac-mini-speedup` with the HC, FUSE and SPEC tracks merged. Gates on the merged tree: kernel suites 21 quant and 16 ops passed; off, mtp1 and auto identical on all 4 prompts, f64 first divergence 92 / none / none / 107; batch 8 and 16 slots match single-stream 8/8 and 16/16, step hashes identical to `a8481f0`. Teacher-forced agreement rerun (`qwen4_teacher_forced.sh` on the new comparison): loopy 509/512 (127 / 128 / 128 / 126, the same three misses at short_qa 92, story_gen 107 and 120), llama.cpp 494/512.
+
+Final 5-round comparison, `bench/results/mac/comparison_qwen4_mac.{md,json}`. The previous run is kept as `comparison_qwen4_mac_v3.*`.
+
+| Metric | llama.cpp | start of round (v3) | final | vs llama.cpp | ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP decode, mean of 4 prompts | 45.3 | 67.3 | 71.6 | 1.58x | about 87 barrier-free, about 130 at 200 GB/s |
+| MTP short_qa / code_refactor / long_context / story_gen | 46.5 / 51.3 / 48.1 / 35.5 | 74.4 / 66.6 / 68.4 / 59.6 | 78.3 / 70.2 / 72.5 / 65.3 | | |
+| accepted tokens per verified step | | 1.90 / 1.73 / 1.88 / 1.54 | 1.91 / 1.74 / 1.92 / 1.69 | | |
+| auto, mean of 4 | | 67.2 | 71.6 | | |
+| plain decode, mean of 4 | 43.7 | 53.7 | 56.2 | 1.29x | 88.7 |
+| tg128 | 43.6 | 55.3 | 57.3 | 1.31x | 88.7 |
+| pp128 / pp512 / pp2048 | 268.8 / 315.0 / 474.3 | 486.3 / 557.6 / 549.2 | 486.7 / 558.1 / 547.5 | 1.81x / 1.77x / 1.15x | pp512 about 650 to 700 |
+| batch-8 aggregate decode | 79.1 | 114.3 | 118.7 | 1.50x | |
+| batch-16 aggregate decode | 3.6 | 112.8 | 116.4 | 32x | |
+| short_qa TTFT ms | 528 | 168 | 171 | 3.10x | |
+
+In the same-lock A/B against `a8481f0` (entry above) the gains are MTP +5.9%, plain decode +4.5 to +5.2%, tg128 +3.4%, batch +5.1 to +6.5%, prefill flat. GPU time: 1-token window 17.8 ms (was 18.6), 2-token window 23.45 ms (was 24.5), draft 1.22 ms (was 1.29). The 2-token window is still 1.85x its 12.7 ms bytes floor, and plain decode runs at 129 GB/s of 200.
+
+What limits decode now:
+
+- Barriers between truly dependent stages: about 4.1 ms of the 2-token window and 2.9 ms of the 1-token window. Most of them sit in the MoE chain (router GEMV, routed gate/up, down) and around the attention and GDN blocks. Removing them needs threadgroups of one dispatch to wait on each other. The HC track does that for HC with a spin wait capped at 2^22 polls, which relies on threadgroups launching in order (not promised by Metal) and on relaxed atomics plus `threadgroup_barrier(mem_device)` for ordering. Every gate passes, but extending the same trick to the MoE chain carries the hang risk FUSE declined to take on the shared box.
+- The weight kernels at 1 and 2 rows: MoE gate/up and down at 50 to 100 GB/s, HC at about 70 GB/s (3.3 ms of a 1-token forward). They are bound by issue and per-dispatch latency, not bytes. Two encoders do not overlap on this GPU.
+- Acceptance: about 1.8 tokens per verified step. The confidence gate saves the second row on low-confidence drafts; gated k=2 and k=3, a full-vocabulary draft head and a smaller shortlist all lost.
+
+Open items carried forward: R=2 at n=1 in the HC kernel (+2.2% plain decode, flat MTP), explicit release/acquire fences in the HC counter handoff, reading the HC overrun flag in the engine, folding the next layer's HC into the combine kernels that write res_hc, folding QSA prep into the attention prologue, and a last-threadgroup merge for split attention. Each of the last two is under 0.5% of a step.
