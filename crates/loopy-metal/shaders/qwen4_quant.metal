@@ -1506,6 +1506,558 @@ kernel void q4q_hc_up_xn(
 #undef Q4Q_HCUX_CALL
 }
 
+// ----------------------------------------------------------------------------
+// Decode HC split by stream (hcs). The low-rank GEMV of hc_down is linear in the normalized
+// input, and the grouped RMSNorm scales each stream by one number, so
+//   hc_li[r] = scale * sum_s inv_s * P_s[r],  P_s[r] = W[r][s*d ..] . (res_s * nw_s).
+// q4q_hcs_down gives every (stream, row tile) its own threadgroup, so a threadgroup reads one
+// stream (8 KB) of the activation instead of all four (32 KB), and writes P [T][4][hc_li_stride].
+// Threadgroup 0 computes inv [T][4] with the arithmetic of q4q_hc_inv_group (the bits hc_down
+// uses). q4q_hcs_up adds the four stream partials in stream order, writes hc_li (threadgroup 0)
+// and SiLU of it to threadgroup memory, then runs the hc_up_collapse GEMV and collapse. The
+// per-token instruction sequence does not depend on the window size, so token t of a T-token
+// call equals a 1-token call.
+// ----------------------------------------------------------------------------
+
+// Stores and loads of values another threadgroup of the same dispatch reads or wrote
+// (q4q_hcs_fused): as relaxed device atomics, so they go through the coherent cache level.
+inline void q4q_stf(device float* p, uint i, float v, bool at) {
+    if (at) {
+        atomic_store_explicit((device atomic_uint*)(p + i), as_type<uint>(v), memory_order_relaxed);
+    } else {
+        p[i] = v;
+    }
+}
+
+inline float q4q_ldf(device const float* p, uint i, bool at) {
+    if (at) {
+        return as_type<float>(atomic_load_explicit((device atomic_uint*)(p + i), memory_order_relaxed));
+    }
+    return p[i];
+}
+
+// x[k] = res[k] * nw[k] (one stream, inverse RMS applied after the dot product).
+template <uint NT>
+struct Q4qXsMul {
+    device const float* res;
+    device const float* nw;
+    uint off[NT];
+};
+
+template <uint NT>
+inline float4 q4q_xld(thread const Q4qXsMul<NT>& xs, uint t, uint k) {
+    float4 x = *(device const float4*)(xs.res + xs.off[t] + k);
+    float4 w = *(device const float4*)(xs.nw + k);
+    return x * w;
+}
+
+template <uint QT, uint NT, uint R, bool AT>
+inline void q4q_hcs_down_body(
+    device const uchar* w, device const float* res, device const float* nw, device float* pout,
+    constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
+    threadgroup const uint* grid, threadgroup float* part)
+{
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint ks = p.ks;
+    uint kidx = hid % ks;
+    uint rg = hid / ks;
+    uint rows_per_tg = R * (8u / ks);
+    uint n_tiles = (p.n_out + rows_per_tg - 1u) / rows_per_tg;
+    uint s = tg / n_tiles;
+    uint row0 = (tg % n_tiles) * rows_per_tg + rg * R;
+    uint nblk = p.d >> 8;
+    device const uchar* rp[R];
+    for (uint r = 0u; r < R; ++r) {
+        rp[r] = w + min(row0 + r, p.n_out - 1u) * p.row_bytes + s * nblk * q4q_bb<QT>();
+    }
+    for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
+        uint nt = min(NT, p.n_tok - t0);
+        Q4qXsMul<NT> xs;
+        xs.res = res + s * p.d;
+        xs.nw = nw + s * p.d;
+        for (uint t = 0u; t < NT; ++t) xs.off[t] = min(t0 + t, p.n_tok - 1u) * p.res_tok_stride;
+        float acc[R * NT];
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, R>(rp, kidx, ks, nblk, xs, nt, sub, grid, acc);
+        q4q_reduce<R, NT>(acc, ks, hid, sub, part, Q4Q_PAR_EPI);
+        if (Q4Q_PAR_EPI) {
+            uint t = sub;
+            if (kidx == 0u && t < nt) {
+                for (uint r = 0u; r < R; ++r) {
+                    uint row = row0 + r;
+                    if (row >= p.n_out) continue;
+                    q4q_stf(pout, ((t0 + t) * 4u + s) * p.hc_li_stride + row, q4q_pick<NT>(acc + r * NT, t), AT);
+                }
+            }
+        } else if (kidx == 0u && sub == 0u) {
+            for (uint r = 0u; r < R; ++r) {
+                uint row = row0 + r;
+                if (row >= p.n_out) continue;
+                for (uint t = 0u; t < NT; ++t) {
+                    if (t < nt) q4q_stf(pout, ((t0 + t) * 4u + s) * p.hc_li_stride + row, acc[r * NT + t], AT);
+                }
+            }
+        }
+    }
+}
+
+// Grid: 1 + 4 * n_tiles threadgroups of 128 threads. Threadgroup 0 writes inv, threadgroup
+// 1 + s * n_tiles + tile the partials of stream s for one row tile.
+kernel void q4q_hcs_down(
+    device const uchar* w [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device float* pout [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    device float* inv_out [[buffer(5)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg == 0u) {
+        // Same function and arguments as q4q_hc_inv_group (simdgroup s, stream s).
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            float v = q4q_inv_rms(res + t * p.res_tok_stride + sgid * p.d, p.d, lane, p.eps);
+            if (lane == 0u) inv_out[t * 4u + sgid] = v;
+        }
+        return;
+    }
+    threadgroup float part[8u * 4u * Q4Q_NT];
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCS_NT(Q, NTV)                                                                         \
+    if (p.r == 1u) q4q_hcs_down_body<Q, NTV, 1u, false>(w, res, nw, pout, p, tg - 1u, sgid, lane, grid, part);  \
+    else if (p.r == 2u) q4q_hcs_down_body<Q, NTV, 2u, false>(w, res, nw, pout, p, tg - 1u, sgid, lane, grid, part); \
+    else q4q_hcs_down_body<Q, NTV, 4u, false>(w, res, nw, pout, p, tg - 1u, sgid, lane, grid, part);
+#define Q4Q_HCS_CALL(Q)                                                                            \
+    if (FC_N_TOK == 1u) { Q4Q_HCS_NT(Q, 1u) }                                                      \
+    else if (FC_N_TOK == 2u) { Q4Q_HCS_NT(Q, 2u) }                                                 \
+    else if (FC_N_TOK == 4u) { Q4Q_HCS_NT(Q, 4u) }                                                 \
+    else { Q4Q_HCS_NT(Q, Q4Q_NT) }
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCS_CALL)
+#undef Q4Q_HCS_CALL
+#undef Q4Q_HCS_NT
+}
+
+// hc_li[t][r] = scale * (((inv0 P0 + inv1 P1) + inv2 P2) + inv3 P3), as written below.
+inline float q4q_hcs_li(device const float* pt, threadgroup const float* inv, uint stride, uint r, float scale, bool at) {
+    float a = inv[0] * q4q_ldf(pt, r, at);
+    a = fma(inv[1], q4q_ldf(pt, stride + r, at), a);
+    a = fma(inv[2], q4q_ldf(pt, 2u * stride + r, at), a);
+    a = fma(inv[3], q4q_ldf(pt, 3u * stride + r, at), a);
+    return scale * a;
+}
+
+inline float q4q_hcs_li(device const float* pt, thread const float* inv, uint stride, uint r, float scale, bool at) {
+    float a = inv[0] * q4q_ldf(pt, r, at);
+    a = fma(inv[1], q4q_ldf(pt, stride + r, at), a);
+    a = fma(inv[2], q4q_ldf(pt, 2u * stride + r, at), a);
+    a = fma(inv[3], q4q_ldf(pt, 3u * stride + r, at), a);
+    return scale * a;
+}
+
+// The finalizer of q4q_hcs_fused (the last hcs_down threadgroup to finish): hc_li for all n_out
+// rows and lo = SiLU(hc_li[0..n_lr]) (`[T][n_lr]`, device atomics) for every token, the same
+// expressions as the q4q_hcs_up_body prologue.
+inline void q4q_hcs_fin(
+    device const float* pin, device const float* inv_buf, device float* hc_li, device float* lo_out,
+    constant Q4qHcParams& p, uint tid)
+{
+    for (uint t = 0u; t < p.n_tok; ++t) {
+        device const float* pt = pin + t * 4u * p.hc_li_stride;
+        float iv[4];
+        for (uint s = 0u; s < 4u; ++s) iv[s] = q4q_ldf(inv_buf, t * 4u + s, true);
+        for (uint i = tid; i < p.n_out; i += 128u) {
+            float v = q4q_hcs_li(pt, iv, p.hc_li_stride, i, p.scale, true);
+            hc_li[t * p.hc_li_stride + i] = v;
+            if (i < p.n_lr) q4q_stf(lo_out, t * p.n_lr + i, q4q_silu(v), true);
+        }
+    }
+}
+
+// Each half owns JH output columns j (4 rows each, one per stream), a threadgroup 8 * JH columns.
+// With `fin`, lo comes ready from lo_in (`[T][n_lr]`, written by q4q_hcs_fin) and hc_li is
+// already written.
+template <uint QT, uint NT, bool AT, uint JH>
+inline void q4q_hcs_up_body(
+    device const uchar* w, device const float* res, device const float* nw,
+    device const float* pin, device const float* inv_in, device float* hc_li, device float* cur,
+    constant Q4qHcParams& p, uint tg, uint tid, uint sgid, uint lane,
+    threadgroup const uint* grid, threadgroup float* lo, threadgroup float* inv,
+    device const float* lo_in, bool fin)
+{
+    const uint R = 4u * JH; // r = jj * 4 + s
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint j0 = (tg * 8u + hid) * JH;
+    device const uchar* rp[R];
+    for (uint jj = 0u; jj < JH; ++jj) {
+        for (uint s = 0u; s < 4u; ++s) rp[jj * 4u + s] = w + (s * p.d + j0 + jj) * p.row_bytes;
+    }
+    uint nblk = p.n_lr >> 8;
+    for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
+        uint nt = min(NT, p.n_tok - t0);
+        if (tid < nt * 4u) inv[tid] = q4q_ldf(inv_in, t0 * 4u + tid, AT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0u; t < nt; ++t) {
+            if (fin) {
+                for (uint i = tid; i < p.n_lr; i += 128u) lo[t * p.n_lr + i] = q4q_ldf(lo_in, (t0 + t) * p.n_lr + i, AT);
+                continue;
+            }
+            device const float* pt = pin + (t0 + t) * 4u * p.hc_li_stride;
+            threadgroup const float* iv = inv + t * 4u;
+            for (uint i = tid; i < p.n_lr; i += 128u) {
+                float v = q4q_hcs_li(pt, iv, p.hc_li_stride, i, p.scale, AT);
+                lo[t * p.n_lr + i] = q4q_silu(v);
+                if (tg == 0u) hc_li[(t0 + t) * p.hc_li_stride + i] = v;
+            }
+            if (tg == 0u && tid < p.n_out - p.n_lr) {
+                uint i = p.n_lr + tid;
+                hc_li[(t0 + t) * p.hc_li_stride + i] = q4q_hcs_li(pt, iv, p.hc_li_stride, i, p.scale, AT);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Q4qXsTg xs;
+        xs.base = lo;
+        xs.stride = p.n_lr;
+        float acc[R * NT];
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, R>(rp, 0u, 1u, nblk, xs, nt, sub, grid, acc);
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = q4q_red16(acc[i]);
+        // The collapse of q4q_hc_up_body with inv_buf.
+        for (uint jj = 0u; jj < JH; ++jj) {
+            uint j = j0 + jj;
+            if (Q4Q_PAR_EPI) {
+                uint t = sub;
+                if (t < nt) {
+                    device const float* rt = res + (t0 + t) * p.res_tok_stride;
+                    threadgroup const float* iv = inv + t * 4u;
+                    float sum = 0.0f;
+                    for (uint s = 0u; s < 4u; ++s) {
+                        float xv = rt[s * p.d + j] * iv[s];
+                        float xn = xv * nw[s * p.d + j];
+                        float g = q4q_pick<NT>(acc + (jj * 4u + s) * NT, t);
+                        float prod = xn * q4q_sigmoid(g);
+                        sum = sum + prod;
+                    }
+                    cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+                }
+            } else if (sub == 0u) {
+                for (uint t = 0u; t < NT; ++t) {
+                    if (t >= nt) continue;
+                    device const float* rt = res + (t0 + t) * p.res_tok_stride;
+                    threadgroup const float* iv = inv + t * 4u;
+                    float sum = 0.0f;
+                    for (uint s = 0u; s < 4u; ++s) {
+                        float xv = rt[s * p.d + j] * iv[s];
+                        float xn = xv * nw[s * p.d + j];
+                        float g = acc[(jj * 4u + s) * NT + t];
+                        float prod = xn * q4q_sigmoid(g);
+                        sum = sum + prod;
+                    }
+                    cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// q4q_hcs_up_body with JH = p.r (1, 2, or 4 columns per half; 4 only for token groups of at
+// most 4, the host checks).
+template <uint QT, uint NT, bool AT>
+inline void q4q_hcs_up_jh(
+    device const uchar* w, device const float* res, device const float* nw,
+    device const float* pin, device const float* inv_in, device float* hc_li, device float* cur,
+    constant Q4qHcParams& p, uint tg, uint tid, uint sgid, uint lane,
+    threadgroup const uint* grid, threadgroup float* lo, threadgroup float* inv,
+    device const float* lo_in, bool fin)
+{
+    if (p.r == 4u) {
+        q4q_hcs_up_body<QT, NT, AT, (NT <= 4u ? 4u : 2u)>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, lo_in, fin);
+    } else if (p.r == 2u) {
+        q4q_hcs_up_body<QT, NT, AT, 2u>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, lo_in, fin);
+    } else {
+        q4q_hcs_up_body<QT, NT, AT, 1u>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, lo_in, fin);
+    }
+}
+
+kernel void q4q_hcs_up(
+    device const uchar* w [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device const float* pin [[buffer(3)]],
+    device float* cur [[buffer(4)]],
+    constant Q4qHcParams& p [[buffer(5)]],
+    device const float* inv_in [[buffer(6)]],
+    device float* hc_li [[buffer(7)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float4 lo4[Q4Q_NT * 64u];
+    threadgroup float* lo = (threadgroup float*)lo4;
+    threadgroup float inv[Q4Q_NT * 4u];
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCSU_CALL(Q)                                                                                       \
+    if (FC_N_TOK == 1u) q4q_hcs_up_jh<Q, 1u, false>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, pin, false); \
+    else if (FC_N_TOK == 2u) q4q_hcs_up_jh<Q, 2u, false>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, pin, false); \
+    else if (FC_N_TOK == 4u) q4q_hcs_up_jh<Q, 4u, false>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, pin, false); \
+    else q4q_hcs_up_jh<Q, Q4Q_NT, false>(w, res, nw, pin, inv_in, hc_li, cur, p, tg, tid, sgid, lane, grid, lo, inv, pin, false);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCSU_CALL)
+#undef Q4Q_HCSU_CALL
+}
+
+// hcs_down and hcs_up in one dispatch. Threadgroups 0 .. n_dn-1 are the hcs_down grid (inverse
+// RMS, stream partials); each one stores its results as device atomics and then bumps
+// sync[4 * slot]. The hcs_up threadgroups (n_dn ..) wait until that count reaches n_dn and read the
+// partials and inv as device atomics. A wait is capped at spin_cap polls (sync[4 * slot + 2] then
+// records the overrun). The last hcs_up threadgroup past the wait resets the slot. Same arithmetic
+// as hcs_down followed by hcs_up, so the same bits. With `fin`, the last hcs_down threadgroup to
+// finish also runs q4q_hcs_fin and bumps the count once more; the hcs_up threadgroups then wait
+// for n_dn + 1 and read lo from lo_buf instead of each computing it from the partials.
+struct Q4qHcsSync {
+    uint slot;
+    uint n_dn;
+    uint n_up;
+    uint spin_cap;
+    uint fin;
+};
+
+kernel void q4q_hcs_fused(
+    device const uchar* w_dn [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device float* part [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    device float* inv_buf [[buffer(5)]],
+    device const uchar* w_up [[buffer(6)]],
+    device float* cur [[buffer(7)]],
+    device float* hc_li [[buffer(8)]],
+    device atomic_uint* sync [[buffer(9)]],
+    constant Q4qHcParams& pu [[buffer(10)]],
+    constant Q4qHcsSync& sy [[buffer(11)]],
+    device float* lo_buf [[buffer(12)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part_tg[8u * 4u * Q4Q_NT];
+    threadgroup float4 lo4[Q4Q_NT * 64u];
+    threadgroup float* lo = (threadgroup float*)lo4;
+    threadgroup float inv[Q4Q_NT * 4u];
+    threadgroup uint last_dn;
+    device atomic_uint* cnt = sync + 4u * sy.slot;
+    if (tg < sy.n_dn) {
+        if (tg == 0u) {
+            for (uint t = 0u; t < p.n_tok; ++t) {
+                float v = q4q_inv_rms(res + t * p.res_tok_stride + sgid * p.d, p.d, lane, p.eps);
+                if (lane == 0u) q4q_stf(inv_buf, t * 4u + sgid, v, true);
+            }
+        } else {
+            q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCF_NT(Q, NTV)                                                                                   \
+            if (p.r == 1u) q4q_hcs_down_body<Q, NTV, 1u, true>(w_dn, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg);  \
+            else if (p.r == 2u) q4q_hcs_down_body<Q, NTV, 2u, true>(w_dn, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg); \
+            else q4q_hcs_down_body<Q, NTV, 4u, true>(w_dn, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg);
+#define Q4Q_HCF_CALL(Q)                                                                                      \
+            if (FC_N_TOK == 1u) { Q4Q_HCF_NT(Q, 1u) }                                                        \
+            else if (FC_N_TOK == 2u) { Q4Q_HCF_NT(Q, 2u) }                                                   \
+            else if (FC_N_TOK == 4u) { Q4Q_HCF_NT(Q, 4u) }                                                   \
+            else { Q4Q_HCF_NT(Q, Q4Q_NT) }
+            Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCF_CALL)
+#undef Q4Q_HCF_CALL
+#undef Q4Q_HCF_NT
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (sy.fin == 0u) {
+            if (tid == 0u) atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
+            return;
+        }
+        if (tid == 0u) last_dn = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == sy.n_dn - 1u ? 1u : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (last_dn == 0u) return;
+        q4q_hcs_fin(part, inv_buf, hc_li, lo_buf, pu, tid);
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0u) atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed);
+        return;
+    }
+    if (tid == 0u) {
+        uint polls = 0u;
+        while (atomic_load_explicit(cnt, memory_order_relaxed) < sy.n_dn + sy.fin) {
+            if (++polls >= sy.spin_cap) {
+                atomic_store_explicit(cnt + 2u, 1u, memory_order_relaxed);
+                break;
+            }
+        }
+        uint done = atomic_fetch_add_explicit(cnt + 1u, 1u, memory_order_relaxed);
+        if (done == sy.n_up - 1u) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed);
+            atomic_store_explicit(cnt + 1u, 0u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCFU_CALL(Q)                                                                                                \
+    if (FC_N_TOK == 1u) q4q_hcs_up_jh<Q, 1u, true>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else if (FC_N_TOK == 2u) q4q_hcs_up_jh<Q, 2u, true>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else if (FC_N_TOK == 4u) q4q_hcs_up_jh<Q, 4u, true>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u); \
+    else q4q_hcs_up_jh<Q, Q4Q_NT, true>(w_up, res, nw, part, inv_buf, hc_li, cur, pu, tg - sy.n_dn, tid, sgid, lane, grid, lo, inv, lo_buf, sy.fin != 0u);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCFU_CALL)
+#undef Q4Q_HCFU_CALL
+}
+
+// Split HC for wide windows as two dispatches without a wait. q4q_hcs_down_fin is the hcs_down
+// grid storing as device atomics; the last threadgroup to finish (a counter in sync[4 * slot],
+// reset by that threadgroup) runs q4q_hcs_fin, so hc_li and lo = SiLU(hc_li[0..n_lr]) are ready
+// for the next dispatch. q4q_hcs_upd then reads lo straight from device memory (no threadgroup
+// copy, no barriers) like q4q_hc_up_xn. Same expressions as hcs_down + hcs_up, so the same bits.
+kernel void q4q_hcs_down_fin(
+    device const uchar* w [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device float* part [[buffer(3)]],
+    constant Q4qHcParams& p [[buffer(4)]],
+    device float* inv_buf [[buffer(5)]],
+    device float* lo_buf [[buffer(6)]],
+    device float* hc_li [[buffer(7)]],
+    device atomic_uint* sync [[buffer(8)]],
+    constant Q4qHcsSync& sy [[buffer(9)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part_tg[8u * 4u * Q4Q_NT];
+    threadgroup uint last_dn;
+    device atomic_uint* cnt = sync + 4u * sy.slot;
+    if (tg == 0u) {
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            float v = q4q_inv_rms(res + t * p.res_tok_stride + sgid * p.d, p.d, lane, p.eps);
+            if (lane == 0u) q4q_stf(inv_buf, t * 4u + sgid, v, true);
+        }
+    } else {
+        q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCDF_NT(Q, NTV)                                                                                   \
+        if (p.r == 1u) q4q_hcs_down_body<Q, NTV, 1u, true>(w, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg);  \
+        else if (p.r == 2u) q4q_hcs_down_body<Q, NTV, 2u, true>(w, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg); \
+        else q4q_hcs_down_body<Q, NTV, 4u, true>(w, res, nw, part, p, tg - 1u, sgid, lane, grid, part_tg);
+#define Q4Q_HCDF_CALL(Q)                                                                                      \
+        if (FC_N_TOK == 1u) { Q4Q_HCDF_NT(Q, 1u) }                                                        \
+        else if (FC_N_TOK == 2u) { Q4Q_HCDF_NT(Q, 2u) }                                                   \
+        else if (FC_N_TOK == 4u) { Q4Q_HCDF_NT(Q, 4u) }                                                   \
+        else { Q4Q_HCDF_NT(Q, Q4Q_NT) }
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCDF_CALL)
+#undef Q4Q_HCDF_CALL
+#undef Q4Q_HCDF_NT
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) last_dn = atomic_fetch_add_explicit(cnt, 1u, memory_order_relaxed) == sy.n_dn - 1u ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_dn == 0u) return;
+    q4q_hcs_fin(part, inv_buf, hc_li, lo_buf, p, tid);
+    if (tid == 0u) atomic_store_explicit(cnt, 0u, memory_order_relaxed);
+}
+
+// Each half owns JH output columns (4 rows each, one per stream); lo `[T][n_lr]` and inv `[T][4]`
+// come from the previous dispatch. Same GEMV and collapse as q4q_hcs_up_body.
+template <uint QT, uint NT, uint JH>
+inline void q4q_hcs_upd_body(
+    device const uchar* w, device const float* res, device const float* nw, device const float* lo,
+    device const float* inv_in, device float* cur, constant Q4qHcParams& p, uint tg, uint sgid, uint lane,
+    threadgroup const uint* grid)
+{
+    const uint R = 4u * JH; // r = jj * 4 + s
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint j0 = (tg * 8u + hid) * JH;
+    device const uchar* rp[R];
+    for (uint jj = 0u; jj < JH; ++jj) {
+        for (uint s = 0u; s < 4u; ++s) rp[jj * 4u + s] = w + (s * p.d + j0 + jj) * p.row_bytes;
+    }
+    uint nblk = p.n_lr >> 8;
+    for (uint t0 = 0u; t0 < p.n_tok; t0 += NT) {
+        uint nt = min(NT, p.n_tok - t0);
+        Q4qXs<NT> xs;
+        xs.base = lo;
+        for (uint t = 0u; t < NT; ++t) xs.off[t] = min(t0 + t, p.n_tok - 1u) * p.n_lr;
+        float acc[R * NT];
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, R>(rp, 0u, 1u, nblk, xs, nt, sub, grid, acc);
+        for (uint i = 0u; i < R * NT; ++i) acc[i] = q4q_red16(acc[i]);
+        for (uint jj = 0u; jj < JH; ++jj) {
+            uint j = j0 + jj;
+            if (Q4Q_PAR_EPI) {
+                uint t = sub;
+                if (t < nt) {
+                    device const float* rt = res + (t0 + t) * p.res_tok_stride;
+                    device const float* iv = inv_in + (t0 + t) * 4u;
+                    float sum = 0.0f;
+                    for (uint s = 0u; s < 4u; ++s) {
+                        float xv = rt[s * p.d + j] * iv[s];
+                        float xn = xv * nw[s * p.d + j];
+                        float g = q4q_pick<NT>(acc + (jj * 4u + s) * NT, t);
+                        float prod = xn * q4q_sigmoid(g);
+                        sum = sum + prod;
+                    }
+                    cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+                }
+            } else if (sub == 0u) {
+                for (uint t = 0u; t < NT; ++t) {
+                    if (t >= nt) continue;
+                    device const float* rt = res + (t0 + t) * p.res_tok_stride;
+                    device const float* iv = inv_in + (t0 + t) * 4u;
+                    float sum = 0.0f;
+                    for (uint s = 0u; s < 4u; ++s) {
+                        float xv = rt[s * p.d + j] * iv[s];
+                        float xn = xv * nw[s * p.d + j];
+                        float g = acc[(jj * 4u + s) * NT + t];
+                        float prod = xn * q4q_sigmoid(g);
+                        sum = sum + prod;
+                    }
+                    cur[(t0 + t) * p.out_stride + j] = p.scale * sum;
+                }
+            }
+        }
+    }
+}
+
+kernel void q4q_hcs_upd(
+    device const uchar* w [[buffer(0)]],
+    device const float* res [[buffer(1)]],
+    device const float* nw [[buffer(2)]],
+    device const float* lo [[buffer(3)]],
+    device float* cur [[buffer(4)]],
+    constant Q4qHcParams& p [[buffer(5)]],
+    device const float* inv_in [[buffer(6)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    q4q_load_grid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_HCUD_NT(Q, NTV)                                                                                \
+    if (p.r == 4u) q4q_hcs_upd_body<Q, NTV, (NTV <= 4u ? 4u : 2u)>(w, res, nw, lo, inv_in, cur, p, tg, sgid, lane, grid); \
+    else if (p.r == 2u) q4q_hcs_upd_body<Q, NTV, 2u>(w, res, nw, lo, inv_in, cur, p, tg, sgid, lane, grid);              \
+    else q4q_hcs_upd_body<Q, NTV, 1u>(w, res, nw, lo, inv_in, cur, p, tg, sgid, lane, grid);
+#define Q4Q_HCUD_CALL(Q)                                                                                   \
+    if (FC_N_TOK == 1u) { Q4Q_HCUD_NT(Q, 1u) }                                                     \
+    else if (FC_N_TOK == 2u) { Q4Q_HCUD_NT(Q, 2u) }                                                \
+    else if (FC_N_TOK == 4u) { Q4Q_HCUD_NT(Q, 4u) }                                                \
+    else { Q4Q_HCUD_NT(Q, Q4Q_NT) }
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_HCUD_CALL)
+#undef Q4Q_HCUD_CALL
+#undef Q4Q_HCUD_NT
+}
+
 // ============================================================================
 // Router: softmax over the 256 logits, top-8 (ties to the lower id), renormalized weights.
 // One threadgroup of n_exp (= 256) threads per token. Logits come from q4q_gemv_multi (F32).

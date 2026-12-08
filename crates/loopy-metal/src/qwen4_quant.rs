@@ -897,6 +897,300 @@ impl Qwen4QuantKernels {
         Ok(())
     }
 
+    /// Decode HC split by stream, step 1 of 2: the stream partials
+    /// `part[t][s][r] = W_down[r][s*d..(s+1)*d] . (res_hc[t][s] * norm_w[s])` (`[T][4][hc_li_stride]`)
+    /// and the inverse RMS `inv_out [T][4]` (the bits of `hc_down_inv`). Every (stream, row tile)
+    /// is its own threadgroup. `rows_per_half` (1, 2 or 4) only changes the grid; `ks` (1, 2, 4
+    /// or 8 halves per row, splitting the 8 blocks of a stream) sets the summation order, so the
+    /// engine keeps it fixed for every window size.
+    pub fn hcs_down(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        w_down: &Q4Weight,
+        part: &BufferView,
+        inv_out: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        rows_per_half: u32,
+        ks: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hcs_down", w_down.ty)?;
+        check_w("hcs_down", &w_down.view, w_down.ty)?;
+        check_x("hcs_down", res_hc, 4)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        if n_tok == 0 || !matches!(rows_per_half, 1 | 2 | 4) || !matches!(ks, 1 | 2 | 4 | 8) || ks > shape.d / 256 {
+            return Err(invalid(format!("hcs_down: n_tok={n_tok} rows_per_half={rows_per_half} ks={ks}")));
+        }
+        if part.len < (n_tok * 4 * shape.hc_li_stride) as usize * 4 || inv_out.len < n_tok as usize * 16 {
+            return Err(invalid("hcs_down: short part/inv buffers".into()));
+        }
+        let cols = shape.n_streams * shape.d;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, cols);
+        p.ks = ks;
+        p.r = rows_per_half;
+        let rows_per_tg = rows_per_half * (8 / ks);
+        let n_tiles = n_out.div_ceil(rows_per_tg);
+        self.bind_fc27(cmd, "q4q_hcs_down", w_down.ty, w_down.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, part);
+        cmd.set_bytes(4, &p);
+        cmd.set_view(5, inv_out);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([1 + shape.n_streams * n_tiles, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// `hcs_down` and `hcs_up` as one dispatch: the hcs_up threadgroups wait on a counter in
+    /// `sync` (4 u32 per slot, zero on entry and reset on exit) until every hcs_down threadgroup
+    /// has stored its results. `slot` (< sync.len / 16) separates calls that may overlap on the
+    /// GPU. Same bits as the two-dispatch form. `sync[4 * slot + 2]` becomes nonzero if a wait hit
+    /// `spin_cap` polls. `up_cols` as in `hcs_up`. With `lo` (`[n_tok][n_lr]` f32 scratch), the last
+    /// hcs_down threadgroup to finish computes hc_li and lo once for all hcs_up threadgroups (same
+    /// expressions, same bits).
+    pub fn hcs_fused(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        w_down: &Q4Weight,
+        w_up: &Q4Weight,
+        part: &BufferView,
+        inv: &BufferView,
+        hc_li: &BufferView,
+        cur: &BufferView,
+        cur_stride: u32,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        rows_per_half: u32,
+        ks: u32,
+        up_cols: u32,
+        lo: Option<&BufferView>,
+        sync: &BufferView,
+        slot: u32,
+        spin_cap: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hcs_fused", w_down.ty)?;
+        check_w("hcs_fused", &w_down.view, w_down.ty)?;
+        check_w("hcs_fused", &w_up.view, w_up.ty)?;
+        check_x("hcs_fused", res_hc, 4)?;
+        if w_up.ty != w_down.ty {
+            return Err(invalid("hcs_fused: down and up types differ".into()));
+        }
+        if n_tok == 0 || !matches!(rows_per_half, 1 | 2 | 4) || !matches!(ks, 1 | 2 | 4 | 8) || ks > shape.d / 256 {
+            return Err(invalid(format!("hcs_fused: n_tok={n_tok} rows_per_half={rows_per_half} ks={ks}")));
+        }
+        Self::check_up_cols("hcs_fused", up_cols, n_tok)?;
+        if lo.is_some_and(|l| l.len < (n_tok * shape.n_lr) as usize * 4) {
+            return Err(invalid("hcs_fused: short lo buffer".into()));
+        }
+        if part.len < (n_tok * 4 * shape.hc_li_stride) as usize * 4 || inv.len < n_tok as usize * 16 || sync.len < (slot as usize + 1) * 16 {
+            return Err(invalid("hcs_fused: short part/inv/sync buffers".into()));
+        }
+        if shape.d % (4 * HC_UP_COLS_PER_TG) != 0 || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
+            return Err(invalid(format!("hcs_fused: d={} n_out={n_out}", shape.d)));
+        }
+        let cols = shape.n_streams * shape.d;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, cols);
+        p.ks = ks;
+        p.r = rows_per_half;
+        let mut pu = Self::hc_params(shape, n_tok)?;
+        pu.n_out = n_out;
+        pu.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        pu.out_stride = cur_stride;
+        pu.ks = 1;
+        pu.r = up_cols;
+        let rows_per_tg = rows_per_half * (8 / ks);
+        let n_dn = 1 + shape.n_streams * n_out.div_ceil(rows_per_tg);
+        let n_up = shape.d / (HC_UP_COLS_PER_TG * up_cols);
+        let sy: [u32; 5] = [slot, n_dn, n_up, spin_cap, lo.is_some() as u32];
+        self.bind_fc27(cmd, "q4q_hcs_fused", w_down.ty, w_down.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, part);
+        cmd.set_bytes(4, &p);
+        cmd.set_view(5, inv);
+        cmd.set_view(6, &w_up.view);
+        cmd.set_view(7, cur);
+        cmd.set_view(8, hc_li);
+        cmd.set_view(9, sync);
+        cmd.set_bytes(10, &pu);
+        cmd.set_bytes(11, &sy);
+        cmd.set_view(12, lo.unwrap_or(part));
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([n_dn + n_up, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// `hcs_down` whose last threadgroup to finish also writes `hc_li` (all `n_out` rows) and
+    /// `lo = SiLU(hc_li[.., 0..n_lr])` (`[n_tok][n_lr]`) for `hcs_up_lo`. `sync` and `slot` as in
+    /// `hcs_fused` (the slot's counter is zero on entry and on exit). Same bits as hcs_down +
+    /// hcs_up.
+    pub fn hcs_down_fin(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        w_down: &Q4Weight,
+        part: &BufferView,
+        inv_out: &BufferView,
+        lo: &BufferView,
+        hc_li: &BufferView,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        rows_per_half: u32,
+        ks: u32,
+        sync: &BufferView,
+        slot: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hcs_down_fin", w_down.ty)?;
+        check_w("hcs_down_fin", &w_down.view, w_down.ty)?;
+        check_x("hcs_down_fin", res_hc, 4)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        if n_tok == 0 || !matches!(rows_per_half, 1 | 2 | 4) || !matches!(ks, 1 | 2 | 4 | 8) || ks > shape.d / 256 {
+            return Err(invalid(format!("hcs_down_fin: n_tok={n_tok} rows_per_half={rows_per_half} ks={ks}")));
+        }
+        if n_out < shape.n_lr || n_out > shape.hc_li_stride {
+            return Err(invalid(format!("hcs_down_fin: n_out={n_out}")));
+        }
+        if part.len < (n_tok * 4 * shape.hc_li_stride) as usize * 4
+            || inv_out.len < n_tok as usize * 16
+            || lo.len < (n_tok * shape.n_lr) as usize * 4
+            || hc_li.len < (n_tok * shape.hc_li_stride) as usize * 4
+            || sync.len < (slot as usize + 1) * 16
+        {
+            return Err(invalid("hcs_down_fin: short part/inv/lo/hc_li/sync buffers".into()));
+        }
+        let cols = shape.n_streams * shape.d;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_down.ty, cols);
+        p.ks = ks;
+        p.r = rows_per_half;
+        let rows_per_tg = rows_per_half * (8 / ks);
+        let n_dn = 1 + shape.n_streams * n_out.div_ceil(rows_per_tg);
+        let sy: [u32; 5] = [slot, n_dn, 0, 0, 0];
+        self.bind_fc27(cmd, "q4q_hcs_down_fin", w_down.ty, w_down.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
+        cmd.set_view(0, &w_down.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, part);
+        cmd.set_bytes(4, &p);
+        cmd.set_view(5, inv_out);
+        cmd.set_view(6, lo);
+        cmd.set_view(7, hc_li);
+        cmd.set_view(8, sync);
+        cmd.set_bytes(9, &sy);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_down.ty));
+        cmd.dispatch_threadgroups([n_dn, 1, 1], TPG);
+        Ok(())
+    }
+
+    /// The up half after `hcs_down_fin`: the GEMV on `lo` (`[n_tok][n_lr]`) and the collapse into
+    /// `cur`, as in `hcs_up`. `up_cols` as in `hcs_up`.
+    pub fn hcs_up_lo(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        lo: &BufferView,
+        inv_in: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        up_cols: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hcs_up_lo", w_up.ty)?;
+        check_w("hcs_up_lo", &w_up.view, w_up.ty)?;
+        check_x("hcs_up_lo", res_hc, 4)?;
+        if n_tok == 0 || shape.d % (4 * HC_UP_COLS_PER_TG) != 0 {
+            return Err(invalid(format!("hcs_up_lo: n_tok={n_tok} d={}", shape.d)));
+        }
+        Self::check_up_cols("hcs_up_lo", up_cols, n_tok)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.out_stride = cur_stride;
+        p.ks = 1;
+        p.r = up_cols;
+        self.bind_fc27(cmd, "q4q_hcs_upd", w_up.ty, w_up.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
+        cmd.set_view(0, &w_up.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, lo);
+        cmd.set_view(4, cur);
+        cmd.set_bytes(5, &p);
+        cmd.set_view(6, inv_in);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
+        cmd.dispatch_threadgroups([shape.d / (HC_UP_COLS_PER_TG * up_cols), 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Decode HC split by stream, step 2 of 2: `hc_li[t][r] = (1/hc) * sum_s inv[t][s] * part[t][s][r]`
+    /// (stream order) for `r < n_out`, then `cur` as in `hc_up_collapse_inv`. Each half owns
+    /// `up_cols` output columns (1, 2, or 4 for windows of at most 4 tokens): grid only, same bits.
+    pub fn hcs_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        res_hc: &BufferView,
+        norm_w: &BufferView,
+        part: &BufferView,
+        inv_in: &BufferView,
+        hc_li: &BufferView,
+        w_up: &Q4Weight,
+        cur: &BufferView,
+        cur_stride: u32,
+        n_out: u32,
+        shape: &Q4HcShape,
+        n_tok: u32,
+        up_cols: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("hcs_up", w_up.ty)?;
+        check_w("hcs_up", &w_up.view, w_up.ty)?;
+        check_x("hcs_up", res_hc, 4)?;
+        if n_tok == 0 || shape.d % (4 * HC_UP_COLS_PER_TG) != 0 || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
+            return Err(invalid(format!("hcs_up: n_tok={n_tok} d={} n_out={n_out}", shape.d)));
+        }
+        Self::check_up_cols("hcs_up", up_cols, n_tok)?;
+        let mut p = Self::hc_params(shape, n_tok)?;
+        p.n_out = n_out;
+        p.row_bytes = row_bytes(w_up.ty, shape.n_lr);
+        p.out_stride = cur_stride;
+        p.ks = 1;
+        p.r = up_cols;
+        self.bind_fc27(cmd, "q4q_hcs_up", w_up.ty, w_up.ty, n_tok_key(n_tok), false, self.par_epi(n_tok))?;
+        cmd.set_view(0, &w_up.view);
+        cmd.set_view(1, res_hc);
+        cmd.set_view(2, norm_w);
+        cmd.set_view(3, part);
+        cmd.set_view(4, cur);
+        cmd.set_bytes(5, &p);
+        cmd.set_view(6, inv_in);
+        cmd.set_view(7, hc_li);
+        cmd.set_threadgroup_memory(0, grid_bytes(w_up.ty));
+        cmd.dispatch_threadgroups([shape.d / (HC_UP_COLS_PER_TG * up_cols), 1, 1], TPG);
+        Ok(())
+    }
+
+    /// Output columns per half of hcs_up: 1, 2, or 4 when the kernel's token group is at most 4.
+    fn check_up_cols(name: &str, up_cols: u32, n_tok: u32) -> Result<(), MetalError> {
+        if matches!(up_cols, 1 | 2) || (up_cols == 4 && n_tok_key(n_tok) <= 4) {
+            Ok(())
+        } else {
+            Err(invalid(format!("{name}: up_cols={up_cols} n_tok={n_tok}")))
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Router and MoE
     // -----------------------------------------------------------------------

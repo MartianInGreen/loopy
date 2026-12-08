@@ -504,6 +504,127 @@ fn hc_down_and_up_collapse() {
     }
 }
 
+/// Decode HC split by stream (hcs_down + hcs_up): token t of a T-token call is bitwise equal to a
+/// 1-token call for every rows-per-half choice, the inverse RMS has the bits of hc_down_inv, and
+/// hc_li / cur agree with the f64 reference.
+#[test]
+fn hc_split_by_stream() {
+    let c = ctx();
+    let shape = Q4HcShape::qwen4(2048, 4, 256, 1e-6);
+    let (d, hc_dim) = (2048usize, 8192usize);
+    for (ty, n_out) in [(QuantType::Q5K, 260usize), (QuantType::Q6K, 256), (QuantType::Q4K, 256)] {
+        let wdn = rand_weights(ty, n_out, hc_dim, 510 + ty as u64);
+        let wup = rand_weights(ty, hc_dim, 256, 610 + ty as u64);
+        let wdn_d = dequant(ty, &wdn, n_out, hc_dim);
+        let wup_d = dequant(ty, &wup, hc_dim, 256);
+        let nw: Vec<f32> = Rng::new(19).vec(hc_dim, 1.0).iter().map(|v| 1.0 + 0.5 * v).collect();
+        let t_max = 16usize;
+        let res: Vec<f32> = Rng::new(20).vec(t_max * hc_dim, 3.0);
+        let (wdv, wuv, nwv) = (c.bytes(&wdn), c.bytes(&wup), c.f32s(&nw));
+        let wd = Q4Weight { view: wdv.clone(), ty };
+        let wu = Q4Weight { view: wuv.clone(), ty };
+        // Reference inverse RMS from hc_down_inv.
+        let inv_ref = {
+            let resv = c.f32s(&res);
+            let (hc_li, inv) = (c.zeros(t_max * 260 * 4), c.zeros(t_max * 16));
+            c.run(|cmd| c.k.hc_down_inv(cmd, &resv, &nwv, &wd, &hc_li, n_out as u32, &shape, t_max as u32, Some(&inv)).unwrap());
+            read_f32(&inv, t_max * 4)
+        };
+        let run = |k: &Qwen4QuantKernels, res_slice: &[f32], n_tok: usize, r: u32, ks: u32, uc: u32| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let resv = c.f32s(res_slice);
+            let (hc_li, cur, inv, part) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4), c.zeros(n_tok * 16), c.zeros(n_tok * 4 * 260 * 4));
+            c.run(|cmd| {
+                k.hcs_down(cmd, &resv, &nwv, &wd, &part, &inv, n_out as u32, &shape, n_tok as u32, r, ks).unwrap();
+                cmd.memory_barrier_buffers();
+                k.hcs_up(cmd, &resv, &nwv, &part, &inv, &hc_li, &wu, &cur, d as u32, n_out as u32, &shape, n_tok as u32, uc).unwrap();
+            });
+            (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d), read_f32(&inv, n_tok * 4))
+        };
+        let mut kp = c.k.clone();
+        kp.par_epi_min = 1;
+        let mut kj = c.k.clone();
+        kj.par_epi_min = 2;
+        for ks in [1u32, 2, 8] {
+            let (li16, cur16, inv16) = run(&c.k, &res, t_max, 4, ks, 1);
+            assert_bits_eq(&inv16, &inv_ref, &format!("hcs inv {ty:?} ks{ks}"));
+            // (name, kernels, up columns per half; 4 falls back to 2 above 4 tokens)
+            for (kn, k, uc_max) in [("seq", &c.k, 1u32), ("par", &kp, 1), ("upj2", &kj, 2), ("upj4", &kj, 4)] {
+                for n_tok in [1usize, 2, 3, 4, 8, 16] {
+                    let uc = if n_tok > 4 { uc_max.min(2) } else { uc_max };
+                    for r in [1u32, 2, 4] {
+                        let (li, cur, _) = run(k, &res[..n_tok * hc_dim], n_tok, r, ks, uc);
+                        for t in 0..n_tok {
+                            let tag = format!("hcs {kn} {ty:?} ks{ks} T{n_tok} r{r} t{t}");
+                            assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
+                            assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
+                        }
+                        // One-dispatch form, three calls on one sync slot (checks the reset); the
+                        // middle one computes lo in a finalizer threadgroup.
+                        let resv = c.f32s(&res[..n_tok * hc_dim]);
+                        let sync = c.zeros(64 * 16);
+                        let outs: Vec<_> = (0..3).map(|_| (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4))).collect();
+                        let (inv, part, lo) = (c.zeros(n_tok * 16), c.zeros(n_tok * 4 * 260 * 4), c.zeros(n_tok * 256 * 4));
+                        c.run(|cmd| {
+                            for (i, (hc_li, cur)) in outs.iter().enumerate() {
+                                if i > 0 {
+                                    cmd.memory_barrier_buffers();
+                                }
+                                k.hcs_fused(cmd, &resv, &nwv, &wd, &wu, &part, &inv, hc_li, cur, d as u32, n_out as u32, &shape, n_tok as u32, r, ks, uc, (i == 1).then_some(&lo), &sync, 5, 1 << 24)
+                                    .unwrap();
+                            }
+                        });
+                        assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs_fused sync slot not reset or a wait overran");
+                        for (i, (hc_li, cur)) in outs.iter().enumerate() {
+                            let (li, cur) = (read_f32(hc_li, n_tok * 260), read_f32(cur, n_tok * d));
+                            for t in 0..n_tok {
+                                let tag = format!("hcs_fused#{i} {kn} {ty:?} ks{ks} T{n_tok} r{r} t{t}");
+                                assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
+                                assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
+                            }
+                        }
+                        // Two dispatches without a wait: hcs_down_fin + hcs_up_lo.
+                        let (hc_li, cur) = (c.zeros(n_tok * 260 * 4), c.zeros(n_tok * d * 4));
+                        c.run(|cmd| {
+                            k.hcs_down_fin(cmd, &resv, &nwv, &wd, &part, &inv, &lo, &hc_li, n_out as u32, &shape, n_tok as u32, r, ks, &sync, 7).unwrap();
+                            cmd.memory_barrier_buffers();
+                            k.hcs_up_lo(cmd, &resv, &nwv, &lo, &inv, &wu, &cur, d as u32, &shape, n_tok as u32, uc).unwrap();
+                        });
+                        assert_eq!(read_u32(&sync, 64 * 4), vec![0u32; 64 * 4], "hcs_down_fin sync slot not reset");
+                        let (li, cur) = (read_f32(&hc_li, n_tok * 260), read_f32(&cur, n_tok * d));
+                        for t in 0..n_tok {
+                            let tag = format!("hcs_two {kn} {ty:?} ks{ks} T{n_tok} r{r} t{t}");
+                            assert_bits_eq(&li[t * 260..t * 260 + n_out], &li16[t * 260..t * 260 + n_out], &format!("{tag} hc_li"));
+                            assert_bits_eq(&cur[t * d..(t + 1) * d], &cur16[t * d..(t + 1) * d], &format!("{tag} cur"));
+                        }
+                    }
+                }
+            }
+            for t in [0usize, 7, 15] {
+                let xn = xn_ref(&res[t * hc_dim..(t + 1) * hc_dim], &nw, d, 1e-6);
+                for r in 0..n_out {
+                    let (v, a) = dot64(&wdn_d[r * hc_dim..(r + 1) * hc_dim], &xn);
+                    let g = li16[t * 260 + r] as f64;
+                    assert!((g - 0.25 * v).abs() <= 0.25 * gemv_tol(a) * 1.5, "hcs_down {ty:?} ks{ks} t{t} r{r}: {g} vs {}", 0.25 * v);
+                }
+                let lo: Vec<f32> = li16[t * 260..t * 260 + 256].iter().map(|v| v * (1.0 / (1.0 + (-v).exp()))).collect();
+                for j in (0..d).step_by(3) {
+                    let mut want = 0.0f64;
+                    let mut bound = 0.0f64;
+                    for s in 0..4 {
+                        let row = s * d + j;
+                        let (g, a) = dot64(&wup_d[row * 256..(row + 1) * 256], &lo);
+                        want += xn[row] as f64 * sigmoid64(g);
+                        bound += (xn[row] as f64).abs() * (0.25 * gemv_tol(a) + 1e-6);
+                    }
+                    want *= 0.25;
+                    let got = cur16[t * d + j] as f64;
+                    assert!((got - want).abs() <= 0.25 * bound + 1e-6 * want.abs() + 1e-7, "hcs_up {ty:?} ks{ks} t{t} j{j}: {got} vs {want}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn hc_prefill_matches_decode() {
     let c = ctx();
