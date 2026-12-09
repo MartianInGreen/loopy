@@ -1370,6 +1370,101 @@ fn ops_attn_prep_decode_prefill() {
     let _ = write::<f32>;
 }
 
+/// Long full-attention scans use `ink2_attn_decode_split_lpk` from `INK2_ATTN_LPK_MIN_KEYS` keys.
+/// Checks it against an f64 CPU softmax, and that a verify window that straddles the threshold
+/// matches the single-token decode of each position bit for bit.
+#[test]
+fn ops_attn_decode_lpk() {
+    use loopy_metal::inkling2_ops::INK2_ATTN_LPK_MIN_KEYS;
+    let c = ctx();
+    let mut rng = Rng::new(909);
+    let (nh, n_kv, hd, rel_dim, rel_extent) = (6usize, 2usize, 128usize, 16usize, 64usize);
+    let kv_dim = n_kv * hd;
+    let thr = INK2_ATTN_LPK_MIN_KEYS as usize;
+    let pos_hi = thr + 300;
+    let kv_cap = (pos_hi + 1).next_multiple_of(64);
+    let k_host: Vec<f16> = rng.vec(kv_cap * kv_dim, 1.0).into_iter().map(f16::from_f32).collect();
+    let v_host: Vec<f16> = rng.vec(kv_cap * kv_dim, 0.5).into_iter().map(f16::from_f32).collect();
+    let rb = rng.vec(rel_extent * rel_dim, 0.3);
+    let kv_k = c.upload(&k_host);
+    let kv_v = c.upload(&v_host);
+    let rb_b = c.upload(&rb);
+    let max_splits = kv_cap.div_ceil(128);
+
+    let run = |pos0: usize, n: usize, q: &[f32], r: &[f32], sk: &[f32], gt: &[f32]| -> Vec<f32> {
+        let (qb, rbuf, sb, gb) = (c.upload(q), c.upload(r), c.upload(sk), c.upload(gt));
+        let part = c.zeros(ink2_attn_partial_floats(n, max_splits, nh, hd) * 4);
+        let out = c.zeros(n * nh * hd * 4);
+        c.run(|b| {
+            c.ops.attn_decode(
+                b, &qb, &rbuf, &sb, &gb, &rb_b, &kv_k, &kv_v, &part, &out, None,
+                n as u32, nh as u32, n_kv as u32, hd as u32, rel_dim as u32,
+                rel_extent as u32, 1024, kv_cap as u32,
+                (nh * hd) as u32, (nh * rel_dim) as u32, nh as u32, (nh * hd) as u32, (nh * hd) as u32,
+                pos0 as u32, (pos0 + n - 1) as u32, false,
+            )
+        });
+        read(&out, n * nh * hd)
+    };
+
+    // One token well past the threshold against an f64 softmax.
+    let q = rng.vec(nh * hd, 1.0);
+    let r = rng.vec(nh * rel_dim, 0.3);
+    let sk = rng.vec(nh, 0.2);
+    let gt = rng.vec(nh * hd, 0.4);
+    let got = run(pos_hi, 1, &q, &r, &sk, &gt);
+    let kq_scale = 1.0f64 / (hd as f64).sqrt();
+    let group = nh / n_kv;
+    let mut want = vec![0.0f32; nh * hd];
+    for h in 0..nh {
+        let hk = h / group;
+        let mut lg = vec![0.0f64; pos_hi + 1];
+        for (j, l) in lg.iter_mut().enumerate() {
+            let kd: f64 = (0..hd).map(|ch| q[h * hd + ch] as f64 * k_host[j * kv_dim + hk * hd + ch].to_f32() as f64).sum();
+            let dist = pos_hi - j;
+            let bd: f64 = if dist < rel_extent {
+                (0..rel_dim).map(|i| rb[dist * rel_dim + i] as f64 * r[h * rel_dim + i] as f64).sum()
+            } else {
+                0.0
+            };
+            *l = kd * kq_scale + (bd - sk[h] as f64);
+        }
+        let mx = lg.iter().cloned().fold(0.0f64, f64::max);
+        let den: f64 = (-mx).exp() + lg.iter().map(|l| (l - mx).exp()).sum::<f64>();
+        for ch in 0..hd {
+            let acc: f64 = lg.iter().enumerate().map(|(j, l)| (l - mx).exp() * v_host[j * kv_dim + hk * hd + ch].to_f32() as f64).sum();
+            let g = gt[h * hd + ch] as f64;
+            want[h * hd + ch] = (acc / den / (1.0 + (-g).exp())) as f32;
+        }
+    }
+    assert_close("attn_lpk_vs_f64", &got, &want, 1e-4);
+
+    // A 4-token window over the threshold: two tokens on each kernel.
+    let (pos0, n) = (thr - 3, 4usize);
+    let q = rng.vec(n * nh * hd, 1.0);
+    let r = rng.vec(n * nh * rel_dim, 0.3);
+    let sk = rng.vec(n * nh, 0.2);
+    let gt = rng.vec(n * nh * hd, 0.4);
+    let win = run(pos0, n, &q, &r, &sk, &gt);
+    for t in 0..n {
+        let one = run(
+            pos0 + t,
+            1,
+            &q[t * nh * hd..(t + 1) * nh * hd],
+            &r[t * nh * rel_dim..(t + 1) * nh * rel_dim],
+            &sk[t * nh..(t + 1) * nh],
+            &gt[t * nh * hd..(t + 1) * nh * hd],
+        );
+        let w = &win[t * nh * hd..(t + 1) * nh * hd];
+        assert!(
+            w.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "attn_lpk window token {t} (pos {}) differs from its single-token decode",
+            pos0 + t
+        );
+        assert!(one.iter().all(|x| x.is_finite()) && one.iter().any(|x| *x != 0.0));
+    }
+}
+
 #[test]
 fn gemm_prefill_64x64_tile() {
     let c = ctx();
