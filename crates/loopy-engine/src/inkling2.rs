@@ -2945,7 +2945,7 @@ fn record_step(
     cmd.set_suppress(false);
     if profiling {
         cmd.end_stage(stage)?;
-    } else if !timing_knobs().no_barrier {
+    } else if !timing_knobs().no_barrier && !timing_knobs().nobar_after.iter().any(|t| t == stage) {
         cmd.memory_barrier_buffers();
     }
     Ok(())
@@ -2954,9 +2954,11 @@ fn record_step(
 /// Timing-only experiment knobs; both make results wrong.
 /// `LOOPY_INKLING2_TIMING_NOBAR=1` drops the barrier between stages.
 /// `LOOPY_INKLING2_TIMING_SKIP=moe_down,attention` drops the dispatches of the named stages.
+/// `LOOPY_INKLING2_TIMING_NOBAR_AFTER=moe_down,attn_wo` drops only the barriers after the named stages.
 struct TimingKnobs {
     no_barrier: bool,
     skip: Vec<String>,
+    nobar_after: Vec<String>,
 }
 
 fn timing_knobs() -> &'static TimingKnobs {
@@ -2964,6 +2966,12 @@ fn timing_knobs() -> &'static TimingKnobs {
     K.get_or_init(|| TimingKnobs {
         no_barrier: env_flag("LOOPY_INKLING2_TIMING_NOBAR"),
         skip: std::env::var("LOOPY_INKLING2_TIMING_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        nobar_after: std::env::var("LOOPY_INKLING2_TIMING_NOBAR_AFTER")
             .unwrap_or_default()
             .split(',')
             .map(|t| t.trim().to_string())
