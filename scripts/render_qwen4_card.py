@@ -90,7 +90,7 @@ def load_metrics(cmp_path: Path, oll_path: Path) -> tuple[list[dict], str, int]:
     return cards, date_str, rounds
 
 
-def render_card(card: dict) -> str:
+def render_card(card: dict, ratio_label: str = "vs next best") -> str:
     rows = card["rows"]
     vals = {eng: v for eng, v in rows if v is not None}
     top = max(vals.values()) if vals else 1.0
@@ -115,32 +115,50 @@ def render_card(card: dict) -> str:
         f'<div class="chead">'
         f'<div><div class="ctitle">{html.escape(card["title"])}</div>'
         f'<div class="csub">{html.escape(card["sub"])}</div></div>'
-        f'<div class="ratio">{speedup:.1f}x vs next best</div>'
+        f'<div class="ratio">{speedup:.1f}x {html.escape(ratio_label)}</div>'
         f'</div>'
         f'<div class="rows">{"".join(row_html)}</div>'
         f'</section>'
     )
 
 
-def build_html(cards: list[dict], date_str: str, rounds: int) -> str:
-    legend_items = [
-        ("loopy", "loopy"),
-        ("llama", "llama.cpp"),
-        ("ollama", "Ollama 0.40.21"),
-    ]
+def build_html(
+    cards: list[dict],
+    date_str: str,
+    rounds: int,
+    *,
+    title: str = "Qwen4-35B-A3B on one RTX 5090",
+    legend_items: list[tuple[str, str]] | None = None,
+    footnote: str | None = None,
+    height: int = 640,
+    card_height: int = 148,
+    ratio_label: str = "vs next best",
+) -> str:
+    if legend_items is None:
+        legend_items = [
+            ("loopy", "loopy"),
+            ("llama", "llama.cpp"),
+            ("ollama", "Ollama 0.40.21"),
+        ]
+    if footnote is None:
+        footnote = (
+            "Qwen4-35B-A3B Q4_K_M on one RTX 5090, same GGUF for every engine, MTP on for all three. "
+            f"Medians of {rounds} interleaved rounds per engine ({date_str}). "
+            "Ollama 0.40.21 prefill measured through its API."
+        )
     legend = "".join(
         f'<span><i style="background:{COLORS[k]}"></i>{html.escape(label)}</span>'
         for k, label in legend_items
     )
-    cards_html = "".join(render_card(c) for c in cards)
+    cards_html = "".join(render_card(c, ratio_label) for c in cards)
 
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Qwen4-35B-A3B on one RTX 5090</title>
+<html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
 <style>
 * {{ box-sizing:border-box; margin:0; padding:0; }}
 html, body {{
   width:760px;
-  height:640px;
+  height:{height}px;
   background:#0b0b0d;
   color:#efefef;
   font:13px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
@@ -184,7 +202,7 @@ h1 {{
   gap:13px;
 }}
 .card {{
-  height:148px;
+  height:{card_height}px;
   background:#0b0b0d;
   border:1px solid #2a2a2e;
   border-radius:11px;
@@ -259,10 +277,10 @@ h1 {{
   line-height:1.45;
 }}
 </style></head><body>
-<h1>Qwen4-35B-A3B on one RTX 5090</h1>
+<h1>{html.escape(title)}</h1>
 <div class="legend">{legend}</div>
 <div class="cards">{cards_html}</div>
-<div class="foot">Qwen4-35B-A3B Q4_K_M on one RTX 5090, same GGUF for every engine, MTP on for all three. Medians of {rounds} interleaved rounds per engine ({html.escape(date_str)}). Ollama 0.40.21 prefill measured through its API.</div>
+<div class="foot">{html.escape(footnote)}</div>
 </body></html>"""
 
 
@@ -274,8 +292,12 @@ def main() -> None:
     args = ap.parse_args()
 
     cards, date_str, rounds = load_metrics(args.comparison, args.ollama)
-    html_path = args.png.with_suffix(".html")
-    html_path.write_text(build_html(cards, date_str, rounds), encoding="utf-8")
+    screenshot(build_html(cards, date_str, rounds), args.png, 640)
+
+
+def screenshot(page: str, png: Path, height: int) -> None:
+    html_path = png.with_suffix(".html")
+    html_path.write_text(page, encoding="utf-8")
 
     chrome = next((c for c in CHROME_CANDIDATES if Path(c).exists() or shutil.which(c)), None)
     if chrome is None:
@@ -288,15 +310,15 @@ def main() -> None:
             "--disable-gpu",
             "--hide-scrollbars",
             "--force-device-scale-factor=2",
-            f"--screenshot={args.png}",
-            "--window-size=760,640",
+            f"--screenshot={png}",
+            f"--window-size=760,{height}",
             html_path.as_uri(),
         ],
         check=True,
         capture_output=True,
     )
     html_path.unlink()
-    print(f"wrote {args.png}")
+    print(f"wrote {png}")
 
 
 if __name__ == "__main__":

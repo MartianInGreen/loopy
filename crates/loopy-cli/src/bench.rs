@@ -5,15 +5,25 @@ use std::time::Instant;
 
 use clap::Args;
 use loopy_core::{ModelArch, SamplingParams};
+#[cfg(target_os = "macos")]
+use loopy_engine::{BatchInkling2Engine, Inkling2Weights};
 use loopy_engine::{BatchQwen4Engine, Device, Qwen4Weights};
 use loopy_engine::{
     generate_with_callback, BatchEngineConfig, BatchGemma4Engine, EngineConfig, GenerateConfig,
     SamplingMode, SpecMode, MAX_BATCH_SEQS,
 };
+#[cfg(target_os = "macos")]
+use loopy_gguf::GgufFile;
 use loopy_gguf::{ChatFormatOptions, ChatMessage, Tokenizer};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{resolve_spec_mode_for_arch, LoadedQwen4Runtime};
+#[cfg(target_os = "macos")]
+use crate::common::LoadedInkling2Runtime;
+#[cfg(not(target_os = "macos"))]
+use crate::common::INKLING2_METAL_WIP_MSG;
+use crate::common::{
+    resolve_spec_mode_for_arch, LoadedQwen4Runtime,
+};
 use crate::common::{
     detect_model_arch, format_chat_for_arch, open_weights, resolve_spec_mode, LoadedRuntime,
     RuntimeOpts,
@@ -418,6 +428,11 @@ fn resolve_prompts_path(explicit: Option<PathBuf>, arch: ModelArch) -> Option<Pa
         let qwen4_path = PathBuf::from("bench/prompts_qwen4.json");
         if qwen4_path.exists() {
             return Some(qwen4_path);
+        }
+    } else if arch == ModelArch::Inkling2 {
+        let inkling2_path = PathBuf::from("bench/prompts_inkling2.json");
+        if inkling2_path.exists() {
+            return Some(inkling2_path);
         }
     }
     let default_path = PathBuf::from("bench/prompts.json");
@@ -1212,6 +1227,467 @@ fn execute_qwen4_bench(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn execute_inkling2_bench(
+    args: BenchArgs,
+    prompt_entries: Option<&[PromptEntry]>,
+) -> anyhow::Result<()> {
+    let run_single = !args.skip_synthetic || !args.skip_prompts;
+    let run_batches = !args.batch.is_empty();
+    let mut synthetic = BTreeMap::new();
+    let mut prompt_results = Vec::new();
+    let mut batches = BTreeMap::new();
+    let mut model_load_ms = 0.0f64;
+    let mut is_packed = false;
+    let mut profile_text: Option<String> = None;
+    let mut loaded_assistant: Option<String> = None;
+    let mut resolved_spec_mode = SpecMode::Off;
+    let mut resolved_draft_len = 0usize;
+
+    if run_single {
+        let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
+            ModelArch::Inkling2,
+            args.spec,
+            args.draft_len,
+            args.assistant.is_some(),
+        )?;
+        let assistant_for_load = if spec_mode == SpecMode::Off {
+            None
+        } else {
+            args.assistant.as_deref()
+        };
+        loaded_assistant = assistant_for_load.map(|p| p.display().to_string());
+        resolved_spec_mode = spec_mode;
+        resolved_draft_len = draft_len;
+        let mut rt = LoadedInkling2Runtime::load(
+            &args.model,
+            assistant_for_load,
+            args.fp16_acc,
+            args.profile,
+            &args.runtime_opts,
+        )?;
+        model_load_ms = rt.model_load_ms;
+        is_packed = rt.engine.weights().is_packed();
+
+        rt.engine.warmup()?;
+        let vocab = rt.engine.weights().config().vocab_size_unpadded.max(1);
+        let seed_tok = 10u32.min((vocab - 1) as u32);
+        let warm_toks = synthetic_tokens(32, vocab, seed_tok);
+        let pf = rt.engine.prefill(&warm_toks, SamplingMode::Greedy)?;
+        let _ = rt.engine.forward_window(&[pf.next_token_id], SamplingMode::Greedy)?;
+        if rt.engine.has_dspark() && matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto) {
+            let mut wcfg = rt.generate_config(
+                4,
+                SamplingParams::greedy(),
+                spec_mode,
+                draft_len,
+                false,
+            );
+            wcfg.stop_token_ids.clear();
+            wcfg.eos_token_id = None;
+            let _ = rt.engine.generate_with_callback(&[seed_tok], &wcfg, |_| true)?;
+        }
+        rt.engine.reset()?;
+        rt.engine.reset_profile();
+
+        if !args.skip_synthetic {
+            let ctx_len = rt.engine.weights().config().context_length;
+            let mut pp_lens: Vec<usize> = std::env::var("LOOPY_BENCH_PP_EXTRA")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            pp_lens.extend([128usize, 512, 2048]);
+            for n in pp_lens {
+                if n <= ctx_len && synthetic_case_enabled(&format!("pp{n}")) {
+                    let tokens = synthetic_tokens(n, vocab, seed_tok);
+                    if bench_warm_pass() {
+                        rt.engine.reset()?;
+                        rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
+                    }
+                    rt.engine.reset()?;
+                    let t0 = Instant::now();
+                    let out = rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
+                    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let tok_per_sec = if wall_ms > 0.0 {
+                        (n as f64) / (wall_ms * 1e-3)
+                    } else {
+                        0.0
+                    };
+                    synthetic.insert(
+                        format!("pp{n}"),
+                        SyntheticBenchResult {
+                            n_prompt: n,
+                            n_gen: 0,
+                            wall_ms,
+                            tok_per_sec,
+                            eff_gb_s: out.eff_gb_s,
+                            accept_rate: 0.0,
+                            drafted: 0,
+                            accepted: 0,
+                        },
+                    );
+                }
+            }
+
+            let active_bytes = rt.engine.weights().active_bytes_per_token() as f64;
+            for n_gen in [128usize, 256] {
+                if !synthetic_case_enabled(&format!("tg{n_gen}")) {
+                    continue;
+                }
+                rt.engine.reset()?;
+                if bench_warm_pass() {
+                    let mut cfg = rt.generate_config(
+                        n_gen,
+                        SamplingParams::greedy(),
+                        spec_mode,
+                        draft_len,
+                        false,
+                    );
+                    cfg.stop_token_ids.clear();
+                    cfg.eos_token_id = None;
+                    let _ = rt
+                        .engine
+                        .generate_with_callback(&[seed_tok], &cfg, |_| true)?;
+                    rt.engine.reset()?;
+                }
+                let t0 = Instant::now();
+                let (wall_ms, total_gpu_ms, n_out, accept_rate, drafted, accepted, decode_eff_gb_s) =
+                    if std::env::var_os("LOOPY_BENCH_TG_STEPWISE").is_some() {
+                        let mut cur_tok = seed_tok;
+                        let mut gpu = 0.0f64;
+                        for _ in 0..n_gen {
+                            let out = rt.engine.forward_window(&[cur_tok], SamplingMode::Greedy)?;
+                            gpu += out.gpu_ms;
+                            cur_tok = out.token_ids[0];
+                        }
+                        (t0.elapsed().as_secs_f64() * 1000.0, gpu, n_gen, 0.0, 0, 0, None)
+                    } else {
+                        let cfg = GenerateConfig {
+                            max_tokens: n_gen,
+                            sampling: SamplingParams::greedy(),
+                            spec_mode,
+                            auto_mtp_draft_len: draft_len,
+                            draft_conf: rt.runtime_opts.draft_conf,
+                            draft_shortlist: rt.runtime_opts.draft_shortlist,
+                            chunk_size: rt.engine.config().default_chunk_size,
+                            stop_token_ids: Vec::new(),
+                            eos_token_id: None,
+                            prefix_cache: false,
+                        };
+                        let out = rt.engine.generate_with_callback(&[seed_tok], &cfg, |_| true)?;
+                        (
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                            out.decode_ms + out.prefill_ms,
+                            out.token_ids.len(),
+                            out.spec_stats.accept_rate(),
+                            out.spec_stats.drafted,
+                            out.spec_stats.accepted,
+                            Some(out.decode_eff_gb_s),
+                        )
+                    };
+                let tok_per_sec = if wall_ms > 0.0 {
+                    (n_out as f64) / (wall_ms * 1e-3)
+                } else {
+                    0.0
+                };
+                let eff_gb_s = if spec_mode != SpecMode::Off {
+                    decode_eff_gb_s.unwrap_or(0.0)
+                } else if total_gpu_ms > 0.0 {
+                    ((n_out as f64) * active_bytes) / (total_gpu_ms * 1e6)
+                } else {
+                    0.0
+                };
+                synthetic.insert(
+                    format!("tg{n_gen}"),
+                    SyntheticBenchResult {
+                        n_prompt: 0,
+                        n_gen: n_out,
+                        wall_ms,
+                        tok_per_sec,
+                        eff_gb_s,
+                        accept_rate,
+                        drafted,
+                        accepted,
+                    },
+                );
+            }
+        }
+
+        if !args.skip_prompts {
+            if let Some(entries) = prompt_entries {
+                let prepared = prepare_prompts(ModelArch::Inkling2, &rt.tokenizer, entries)?;
+                for p in prepared {
+                    let max_tokens = args.max_tokens.or(p.entry.max_tokens).unwrap_or(128);
+                    let temp = p.entry.temp.unwrap_or(0.0);
+                    let sampling = SamplingParams {
+                        temperature: temp,
+                        top_k: if temp <= 0.0 { 1 } else { 20 },
+                        top_p: 0.95,
+                        min_p: 0.0,
+                        seed: 0x5EED_1009,
+                    };
+                    let cfg = rt.generate_config(max_tokens, sampling, spec_mode, draft_len, false);
+                    let reps = std::env::var("LOOPY_BENCH_REPS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    if bench_warm_pass() {
+                        rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?;
+                    }
+                    let mut runs = Vec::with_capacity(reps);
+                    for _ in 0..reps {
+                        runs.push(rt.engine.generate_with_callback(&p.tokens, &cfg, |_| true)?);
+                    }
+                    runs.sort_by(|a, b| a.decode_tok_s.total_cmp(&b.decode_tok_s));
+                    let out = runs.swap_remove(reps / 2);
+                    let text = rt.tokenizer.decode(&out.token_ids, true)?;
+                    let total_ms = out.prefill_ms + out.decode_ms;
+                    let rss = peak_rss_bytes();
+                    prompt_results.push(PromptBenchResult {
+                        id: p.entry.id,
+                        prompt_tokens: out.prompt_tokens,
+                        prompt_token_ids: p.tokens,
+                        generated_tokens: out.token_ids.len(),
+                        ttft_ms: out.ttft_ms,
+                        prefill_ms: out.prefill_ms,
+                        prefill_tok_s: out.prefill_tok_s,
+                        decode_ms: out.decode_ms,
+                        decode_tok_s: out.decode_tok_s,
+                        total_ms,
+                        eff_gb_s: out.decode_eff_gb_s,
+                        verify_steps: out.spec_stats.verify_steps,
+                        spec_accept_rate: out.spec_stats.accept_rate(),
+                        spec_drafted: out.spec_stats.drafted,
+                        spec_accepted: out.spec_stats.accepted,
+                        mean_accept_len: out.spec_stats.mean_accept_len(),
+                        stop_reason: out.stop_reason.as_str().to_string(),
+                        token_ids: out.token_ids,
+                        text,
+                        peak_rss_bytes: rss,
+                    });
+                }
+            }
+        }
+        if args.profile {
+            profile_text = Some(rt.engine.profile_table());
+        }
+    }
+
+    if run_batches {
+        // Release single-stream runtime before mapping weights for the batch engine (16 GB host).
+        let t_load = Instant::now();
+        let device = Device::system_default()?;
+        let weights = if args.runtime_opts.no_pack {
+            let gguf = Arc::new(GgufFile::open(&args.model)?);
+            Arc::new(Inkling2Weights::load_from_gguf_with_pack(device, gguf, None)?)
+        } else {
+            Arc::new(Inkling2Weights::load_from_gguf(device, &args.model)?)
+        };
+        let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        let batch_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        is_packed = weights.is_packed();
+        if !run_single {
+            model_load_ms = batch_load_ms;
+            let (sm, dl) =
+                resolve_spec_mode_for_arch(ModelArch::Inkling2, args.spec, args.draft_len, false)?;
+            resolved_spec_mode = sm;
+            resolved_draft_len = dl;
+        }
+
+        let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, MAX_BATCH_SEQS);
+        let max_ctx_needed = if let Some(entries) = prompt_entries {
+            let max_p = entries
+                .iter()
+                .filter_map(|e| e.expected_prompt_tokens)
+                .max()
+                .unwrap_or(3200);
+            (max_p + args.max_tokens.unwrap_or(128) + 64).max(2048)
+        } else {
+            2048
+        };
+
+        let active_bytes = weights.active_bytes_per_token() as f64;
+        let vocab = weights.config().vocab_size_unpadded.max(1);
+        let seed_tok = 10u32.min((vocab - 1) as u32);
+
+        let mut batch_engine = BatchInkling2Engine::from_weights(
+            weights,
+            BatchEngineConfig {
+                max_batch: max_batch_req,
+                fp16_acc: args.fp16_acc,
+                initial_full_kv_capacity: max_ctx_needed,
+                profile: args.profile,
+                ..BatchEngineConfig::default()
+            },
+        )?;
+        let prefill_chunk = EngineConfig::default().default_chunk_size;
+        batch_engine.warmup()?;
+        let warm_toks = synthetic_tokens(32, vocab, seed_tok);
+        let pre = batch_engine.prefill_slot(0, &warm_toks, prefill_chunk, SamplingMode::Greedy)?;
+        let _ = batch_engine.step_batch(&[(0, pre.next_token_id)])?;
+        batch_engine.reset_slot(0)?;
+        batch_engine.reset_profile();
+
+        let prepared = match prompt_entries {
+            Some(entries) if !entries.is_empty() => {
+                prepare_prompts(ModelArch::Inkling2, &tokenizer, entries)?
+            }
+            _ => vec![PreparedPrompt {
+                entry: PromptEntry {
+                    id: "synthetic64".to_string(),
+                    prompt: String::new(),
+                    chat_template: false,
+                    enable_thinking: None,
+                    formatted_prompt: None,
+                    max_tokens: args.max_tokens,
+                    temp: Some(0.0),
+                    expected_prompt_tokens: None,
+                },
+                tokens: synthetic_tokens(64, vocab, seed_tok),
+            }],
+        };
+
+        let eos_id = Some(tokenizer.eos_token_id());
+        let eog_ids = tokenizer.eog_token_ids().to_vec();
+        let max_tokens = args.max_tokens.unwrap_or(128);
+
+        for &req_b in &args.batch {
+            let b = req_b.clamp(1, MAX_BATCH_SEQS);
+            let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
+            let mut slot_ids: Vec<String> = Vec::with_capacity(b);
+            for slot in 0..b {
+                let p = &prepared[slot % prepared.len()];
+                slot_prompts.push(&p.tokens);
+                slot_ids.push(p.entry.id.clone());
+            }
+
+            let t0 = Instant::now();
+            let stats = batch_engine.generate_batch_greedy(
+                &slot_prompts,
+                max_tokens,
+                eos_id,
+                &eog_ids,
+                prefill_chunk,
+            )?;
+            let total_wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if batch_engine.shared_prefills > 0 {
+                eprintln!(
+                    "[loopy] batch {b}: {} of {} slots copied an identical prompt's prefill",
+                    batch_engine.shared_prefills, b
+                );
+            }
+            let eff_gb_s = if stats.decode_gpu_ms > 0.0 {
+                let steps = (stats.decode_tokens as f64) / (b as f64);
+                (steps * active_bytes) / (stats.decode_gpu_ms * 1e6)
+            } else {
+                0.0
+            };
+            let rss = peak_rss_bytes();
+            let total_prompt_tokens: usize = stats.streams.iter().map(|s| s.prompt_tokens).sum();
+            let aggregate_e2e_gen_tok_s = if total_wall_ms > 0.0 {
+                (stats.total_generated as f64) / (total_wall_ms * 1e-3)
+            } else {
+                0.0
+            };
+            let aggregate_total_tok_s = if total_wall_ms > 0.0 {
+                ((total_prompt_tokens + stats.total_generated) as f64) / (total_wall_ms * 1e-3)
+            } else {
+                0.0
+            };
+            let mean_ttft_ms = if !stats.streams.is_empty() {
+                stats.streams.iter().map(|s| s.ttft_ms).sum::<f64>() / (stats.streams.len() as f64)
+            } else {
+                0.0
+            };
+
+            let mut streams_out = Vec::with_capacity(stats.streams.len());
+            let mut sum_stream_decode = 0.0f64;
+            for s in stats.streams {
+                let dec_toks = s.generated.len().saturating_sub(1).max(1) as f64;
+                let dec_tok_s = if stats.decode_wall_ms > 0.0 {
+                    dec_toks / (stats.decode_wall_ms * 1e-3)
+                } else {
+                    0.0
+                };
+                sum_stream_decode += dec_tok_s;
+                streams_out.push(BatchStreamResult {
+                    slot: s.slot,
+                    prompt_id: slot_ids[s.request_index].clone(),
+                    prompt_tokens: s.prompt_tokens,
+                    generated_tokens: s.generated.len(),
+                    ttft_ms: s.ttft_ms,
+                    decode_tok_s: dec_tok_s,
+                    token_ids: s.generated,
+                });
+            }
+            let per_stream_decode_tok_s = if !streams_out.is_empty() {
+                sum_stream_decode / (streams_out.len() as f64)
+            } else {
+                0.0
+            };
+
+            batches.insert(
+                format!("batch{b}"),
+                BatchBenchResult {
+                    batch_size: b,
+                    total_prompt_tokens,
+                    total_generated_tokens: stats.total_generated,
+                    prefill_ms: stats.prefill_wall_ms,
+                    decode_ms: stats.decode_wall_ms,
+                    total_wall_ms,
+                    aggregate_decode_tok_s: stats.agg_decode_tok_per_sec,
+                    aggregate_e2e_gen_tok_s,
+                    aggregate_total_tok_s,
+                    per_stream_decode_tok_s,
+                    mean_ttft_ms,
+                    eff_gb_s,
+                    peak_rss_bytes: rss,
+                    streams: streams_out,
+                },
+            );
+        }
+        if args.profile && profile_text.is_none() {
+            profile_text = Some(batch_engine.profile_table());
+        }
+    }
+
+    let profile_json = profile_text
+        .as_ref()
+        .map(|txt| serde_json::json!({ "table": txt }));
+    let mut bench_out = BenchOutput {
+        engine: "loopy",
+        model: args.model.display().to_string(),
+        assistant_model: loaded_assistant,
+        spec_mode: resolved_spec_mode.name().to_string(),
+        draft_len: resolved_draft_len,
+        fp16_acc: args.fp16_acc,
+        packed: is_packed,
+        model_load_ms,
+        peak_rss_bytes: peak_rss_bytes(),
+        synthetic,
+        prompts: prompt_results,
+        batches,
+        profile: profile_json,
+        reference_parity: None,
+    };
+    if let Some(path) = args.reference.as_deref() {
+        bench_out.reference_parity = Some(crate::reference::bench_reference_parity(
+            path,
+            args.near_tie,
+            &bench_out.prompts,
+        )?);
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&bench_out)?);
+    } else {
+        print_human_summary(&bench_out, profile_text.as_deref());
+    }
+    Ok(())
+}
+
 pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
     if !args.model.exists() {
         anyhow::bail!("Model file not found: {}", args.model.display());
@@ -1236,6 +1712,12 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
 
     if arch == ModelArch::Qwen4 {
         return execute_qwen4_bench(args, prompt_entries.as_deref());
+    }
+    if arch == ModelArch::Inkling2 {
+        #[cfg(target_os = "macos")]
+        return execute_inkling2_bench(args, prompt_entries.as_deref());
+        #[cfg(not(target_os = "macos"))]
+        anyhow::bail!(INKLING2_METAL_WIP_MSG);
     }
 
     let run_single = !args.skip_synthetic || !args.skip_prompts;

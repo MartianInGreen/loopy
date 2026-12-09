@@ -8,6 +8,8 @@ use loopy_core::{detect_architecture, ModelArch, SamplingParams, DEFAULT_SHORTLI
 use loopy_engine::CudaQwen4Engine as Qwen4EngineImpl;
 #[cfg(target_os = "macos")]
 use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
+#[cfg(target_os = "macos")]
+use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkling2Engine};
 use loopy_engine::Qwen4Weights;
 use loopy_engine::{
     AssistantWeights, Device, EngineConfig, Gemma4Assistant, Gemma4Engine, GenerateConfig,
@@ -15,8 +17,8 @@ use loopy_engine::{
     MAX_ASSISTANT_DRAFT_LEN,
 };
 use loopy_gguf::{
-    format_gemma4_chat, format_qwen4_chat_with_options, ChatFormatOptions, ChatMessage, GgufFile,
-    Tokenizer,
+    format_gemma4_chat, format_inkling2_chat, format_qwen4_chat_with_options, ChatFormatOptions,
+    ChatMessage, GgufFile, Tokenizer,
 };
 
 use crate::SpecArg;
@@ -166,6 +168,7 @@ pub fn format_chat_for_arch(
     match arch {
         ModelArch::Gemma4 => format_gemma4_chat(messages, opts),
         ModelArch::Qwen4 => format_qwen4_chat_with_options(messages, opts),
+        ModelArch::Inkling2 => format_inkling2_chat(messages, opts),
     }
 }
 
@@ -222,6 +225,84 @@ impl LoadedQwen4Runtime {
     }
 }
 
+/// Loaded Metal runtime for Inkling 2 (`inkling2`, `inkling2_loop`).
+#[cfg(target_os = "macos")]
+pub struct LoadedInkling2Runtime {
+    pub engine: MetalInkling2Engine,
+    pub tokenizer: Tokenizer,
+    pub model_load_ms: f64,
+    pub runtime_opts: RuntimeOpts,
+}
+
+#[cfg(target_os = "macos")]
+impl LoadedInkling2Runtime {
+    pub fn load(
+        model_path: &Path,
+        assistant_path: Option<&Path>,
+        fp16_acc: bool,
+        profile: bool,
+        opts: &RuntimeOpts,
+    ) -> anyhow::Result<Self> {
+        let t0 = Instant::now();
+        let device = Device::system_default()?;
+        let weights = if opts.no_pack {
+            let gguf = Arc::new(GgufFile::open(model_path)?);
+            Arc::new(Inkling2Weights::load_from_gguf_with_pack(device, gguf, None)?)
+        } else {
+            Arc::new(Inkling2Weights::load_from_gguf(device, model_path)?)
+        };
+        let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        let engine_cfg = EngineConfig {
+            fp16_acc,
+            profile,
+            ..EngineConfig::default()
+        };
+        let mut engine = MetalInkling2Engine::new(weights.clone(), engine_cfg)?;
+        if let Some(apath) = assistant_path {
+            let dspark_weights = Arc::new(DSparkWeights::load_from_gguf(
+                weights.device().clone(),
+                apath,
+                &weights,
+            )?);
+            let drafter = MetalDSparkDrafter::new(
+                dspark_weights,
+                engine.config().initial_full_kv_capacity,
+                engine.config().default_chunk_size.max(512),
+            )?;
+            engine.attach_dspark(drafter)?;
+        }
+        let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self {
+            engine,
+            tokenizer,
+            model_load_ms,
+            runtime_opts: opts.clone(),
+        })
+    }
+
+    pub fn generate_config(
+        &self,
+        max_tokens: usize,
+        sampling: SamplingParams,
+        spec_mode: SpecMode,
+        draft_len: usize,
+        prefix_cache: bool,
+    ) -> GenerateConfig {
+        GenerateConfig {
+            max_tokens,
+            sampling,
+            spec_mode,
+            auto_mtp_draft_len: draft_len,
+            draft_conf: self.runtime_opts.draft_conf,
+            draft_shortlist: self.runtime_opts.draft_shortlist,
+            chunk_size: self.engine.config().default_chunk_size,
+            stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
+            eos_token_id: Some(self.tokenizer.eos_token_id()),
+            prefix_cache,
+        }
+    }
+}
+
 /// Default built-in MTP draft length for Qwen4-35B-A3B. The `blk.40` head is trained one step
 /// ahead: its first draft is accepted ~90% of the time, a chained second one ~45%, so on an
 /// RTX 5090 one draft token per verify beats K=2..7 on every bench prompt.
@@ -229,14 +310,28 @@ pub const DEFAULT_QWEN4_MTP_DRAFT_LEN: usize = 1;
 
 /// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length,
 /// using architecture-appropriate default MTP draft depth (`1` for Qwen4, `6` for Gemma 4).
+/// Error message while Inkling 2 Metal inference engine is not yet wired up.
+pub const INKLING2_METAL_WIP_MSG: &str =
+    "Inkling 2 Metal engine not yet implemented; use loopy inspect or loopy reference on macOS";
+
+/// Maximum DSpark draft slots per block: the drafter's block of 8 holds 7 drafts.
+pub const MAX_INKLING2_DSPARK_DRAFT_LEN: usize = 7;
+
+/// Default DSpark draft cap for Inkling 2 on Metal, tuned for MoE verification cost.
+pub const DEFAULT_INKLING2_DSPARK_DRAFT_LEN: usize = 3;
+
 pub fn resolve_spec_mode_for_arch(
     arch: ModelArch,
     spec: SpecArg,
     draft_len: Option<usize>,
     has_assistant: bool,
 ) -> anyhow::Result<(SpecMode, usize)> {
+    if arch == ModelArch::Inkling2 {
+        return resolve_inkling2_spec_mode(spec, draft_len, has_assistant);
+    }
     let default_mtp_k = match arch {
         ModelArch::Qwen4 => DEFAULT_QWEN4_MTP_DRAFT_LEN,
+        ModelArch::Inkling2 => 0,
         ModelArch::Gemma4 => DEFAULT_MTP_K_MAX,
     };
     match spec {
@@ -269,6 +364,32 @@ pub fn resolve_spec_mode(
     has_assistant: bool,
 ) -> anyhow::Result<(SpecMode, usize)> {
     resolve_spec_mode_for_arch(ModelArch::Gemma4, spec, draft_len, has_assistant)
+}
+
+fn resolve_inkling2_spec_mode(
+    spec: SpecArg,
+    draft_len: Option<usize>,
+    has_drafter: bool,
+) -> anyhow::Result<(SpecMode, usize)> {
+    let dspark = || {
+        let k = draft_len
+            .unwrap_or(DEFAULT_INKLING2_DSPARK_DRAFT_LEN)
+            .clamp(1, MAX_INKLING2_DSPARK_DRAFT_LEN);
+        (SpecMode::Mtp { draft_len: k }, k)
+    };
+    match spec {
+        SpecArg::Off => Ok((SpecMode::Off, 0)),
+        SpecArg::Auto if has_drafter => Ok(dspark()),
+        SpecArg::Auto => {
+            eprintln!("[spec] Inkling 2 has no MTP head: --spec auto runs plain decode (pass --assistant <dspark.gguf> for DSpark drafts or --spec suffix for suffix drafts)");
+            Ok((SpecMode::Off, 0))
+        }
+        SpecArg::Suffix => Ok((SpecMode::Suffix, draft_len.unwrap_or(4))),
+        SpecArg::Mtp if has_drafter => Ok(dspark()),
+        SpecArg::Mtp => anyhow::bail!(
+            "Inkling 2 has no MTP head: pass --assistant <dspark.gguf> for DSpark drafts, or use --spec off or --spec suffix"
+        ),
+    }
 }
 
 /// Guards against SWA ring wrap-around when rolling back a prefix cache longer than `sliding_window + swa_slack`.
@@ -338,5 +459,46 @@ mod tests {
             resolve_spec_mode_for_arch(ModelArch::Qwen4, SpecArg::Auto, None, true).unwrap(),
             (SpecMode::Auto, DEFAULT_QWEN4_MTP_DRAFT_LEN)
         );
+    }
+
+    #[test]
+    fn resolve_spec_mode_inkling2() {
+        let r = |spec| resolve_spec_mode_for_arch(ModelArch::Inkling2, spec, None, false);
+        assert_eq!(r(SpecArg::Off).unwrap(), (SpecMode::Off, 0));
+        assert_eq!(r(SpecArg::Auto).unwrap(), (SpecMode::Off, 0));
+        assert_eq!(r(SpecArg::Suffix).unwrap(), (SpecMode::Suffix, 4));
+        let err = r(SpecArg::Mtp).unwrap_err().to_string();
+        assert!(err.contains("no MTP head"), "{err}");
+
+        let d = |spec, k| resolve_spec_mode_for_arch(ModelArch::Inkling2, spec, k, true).unwrap();
+        assert_eq!(
+            d(SpecArg::Mtp, None),
+            (
+                SpecMode::Mtp {
+                    draft_len: DEFAULT_INKLING2_DSPARK_DRAFT_LEN
+                },
+                DEFAULT_INKLING2_DSPARK_DRAFT_LEN
+            )
+        );
+        assert_eq!(
+            d(SpecArg::Auto, None),
+            (
+                SpecMode::Mtp {
+                    draft_len: DEFAULT_INKLING2_DSPARK_DRAFT_LEN
+                },
+                DEFAULT_INKLING2_DSPARK_DRAFT_LEN
+            )
+        );
+        assert_eq!(d(SpecArg::Mtp, Some(4)), (SpecMode::Mtp { draft_len: 4 }, 4));
+        assert_eq!(
+            d(SpecArg::Mtp, Some(30)),
+            (
+                SpecMode::Mtp {
+                    draft_len: MAX_INKLING2_DSPARK_DRAFT_LEN
+                },
+                MAX_INKLING2_DSPARK_DRAFT_LEN
+            )
+        );
+        assert_eq!(d(SpecArg::Off, None), (SpecMode::Off, 0));
     }
 }

@@ -10,6 +10,12 @@ pub mod pipeline;
 pub mod qwen4_ops;
 /// Qwen4 weight kernels (agent QUANT). See docs/qwen4_metal_port.md.
 pub mod qwen4_quant;
+/// Inkling 2 non-weight kernels.
+pub mod inkling2_ops;
+/// Inkling 2 weight kernels.
+pub mod inkling2_quant;
+/// Inkling 2 DSpark speculative drafter kernels.
+pub mod inkling2_dspark;
 
 pub use buffer::{align_down, align_up, mmap_advise, BufferView, MetalBuffer, MmapAdvice, MmapWeightBacking};
 pub use command::{CommandBatch, CommandTiming, PendingCommandBatch, PreparedCommandBatch, ProfileReport, StageStats};

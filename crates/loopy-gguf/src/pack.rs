@@ -162,6 +162,51 @@ pub enum PackedLayout {
         offset: usize,
         byte_size: usize,
     },
+    /// Inkling 2 lossless `F32` -> `BF16` matrix (`[n_rows, n_cols]`, or transposed `[n_cols, n_rows]`
+    /// when `transposed == true`).
+    Inkling2Bf16Mat {
+        n_rows: usize,
+        n_cols: usize,
+        transposed: bool,
+        offset: usize,
+        byte_size: usize,
+    },
+    /// Fused Inkling 2 routed gate+up expert pairs (`blk.{layer_idx}.moe_gu_packed`), supporting
+    /// `{IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS}`.
+    Inkling2MoeGateUpPair {
+        layer_idx: usize,
+        ggml_type: GgmlType,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        n_blocks: usize,
+        d_plane_stride: usize,
+        body_block_bytes: usize,
+        expert_stride: usize,
+        base_offset: usize,
+    },
+    /// Packed Inkling 2 routed NVFP4 down expert slabs (`blk.{layer_idx}.moe_down_packed`).
+    Inkling2MoeDownNvfp4 {
+        layer_idx: usize,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        n_blocks: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+        base_offset: usize,
+    },
+    /// Packed Inkling 2 routed IQ4_NL down expert slabs (`blk.{layer_idx}.moe_down_packed`).
+    Inkling2MoeDownIq4Nl {
+        layer_idx: usize,
+        n_experts: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        n_blocks: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+        base_offset: usize,
+    },
 }
 
 impl PackedLayout {
@@ -193,10 +238,26 @@ impl PackedLayout {
                 n_experts,
                 expert_stride,
                 ..
+            }
+            | Self::Inkling2MoeGateUpPair {
+                n_experts,
+                expert_stride,
+                ..
+            }
+            | Self::Inkling2MoeDownNvfp4 {
+                n_experts,
+                expert_stride,
+                ..
+            }
+            | Self::Inkling2MoeDownIq4Nl {
+                n_experts,
+                expert_stride,
+                ..
             } => n_experts * expert_stride,
             Self::Qwen4HcDownStream { byte_size, .. }
             | Self::Qwen4HcUpColMajor { byte_size, .. }
             | Self::RouterF16 { byte_size, .. }
+            | Self::Inkling2Bf16Mat { byte_size, .. }
             | Self::Raw { byte_size, .. } => byte_size,
         }
     }
@@ -206,11 +267,15 @@ impl PackedLayout {
             Self::LoopyQ4_0 { qs_offset, .. } => qs_offset,
             Self::LoopyMoeQ4_0 { base_offset, .. }
             | Self::Qwen4MoeGateUpPair { base_offset, .. }
-            | Self::Qwen4MoeDownPacked { base_offset, .. } => base_offset,
+            | Self::Qwen4MoeDownPacked { base_offset, .. }
+            | Self::Inkling2MoeGateUpPair { base_offset, .. }
+            | Self::Inkling2MoeDownNvfp4 { base_offset, .. }
+            | Self::Inkling2MoeDownIq4Nl { base_offset, .. } => base_offset,
             Self::LoopyQ6_K { ql_offset, .. } => ql_offset,
             Self::Qwen4HcDownStream { offset, .. }
             | Self::Qwen4HcUpColMajor { offset, .. }
             | Self::RouterF16 { offset, .. }
+            | Self::Inkling2Bf16Mat { offset, .. }
             | Self::Raw { offset, .. } => offset,
         }
     }
@@ -623,6 +688,23 @@ impl LoopyPack {
                     "use dequantize_qwen4_moe_* for packed Qwen4 MoE entries".into(),
                 ))
             }
+            PackedLayout::Inkling2Bf16Mat {
+                n_rows,
+                n_cols,
+                transposed,
+                offset,
+                byte_size,
+            } => Ok(dequantize_inkling2_bf16_mat(
+                n_rows,
+                n_cols,
+                transposed,
+                &data[offset..offset + byte_size],
+            )),
+            PackedLayout::Inkling2MoeGateUpPair { .. }
+            | PackedLayout::Inkling2MoeDownNvfp4 { .. }
+            | PackedLayout::Inkling2MoeDownIq4Nl { .. } => Err(GgufError::BufferSizeMismatch(
+                "use dequantize_inkling2_moe_* for packed Inkling 2 MoE entries".into(),
+            )),
         }
     }
 
@@ -784,6 +866,132 @@ impl LoopyPack {
             n_blocks,
             d_plane_stride,
             body_block_bytes,
+            slab,
+        )
+    }
+
+    /// Reconstructs `(gate, up)` FP32 `[moe_ff, hidden_size]` weights for one routed expert from
+    /// Inkling 2 `blk.{layer_idx}.moe_gu_packed`.
+    pub fn dequantize_inkling2_moe_gate_up_expert(
+        &self,
+        layer_idx: usize,
+        expert: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let name = format!("blk.{layer_idx}.moe_gu_packed");
+        let entry = self
+            .entry(&name)
+            .ok_or_else(|| GgufError::MissingTensor(name.clone()))?;
+        let PackedLayout::Inkling2MoeGateUpPair {
+            ggml_type,
+            n_experts,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            expert_stride,
+            base_offset,
+            ..
+        } = entry.layout
+        else {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "{name} is not Inkling2MoeGateUpPair"
+            )));
+        };
+        if expert >= n_experts {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "expert {expert} >= n_experts {n_experts}"
+            )));
+        }
+        let slab = &self.data_slice()
+            [base_offset + expert * expert_stride..base_offset + (expert + 1) * expert_stride];
+        dequantize_qwen4_moe_gate_up_slab(
+            ggml_type,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_plane_stride,
+            body_block_bytes,
+            slab,
+        )
+    }
+
+    /// Reconstructs `down` FP32 `[hidden_size, moe_ff]` weights for one routed expert from
+    /// Inkling 2 `blk.{layer_idx}.moe_down_packed`.
+    pub fn dequantize_inkling2_moe_down_expert(
+        &self,
+        layer_idx: usize,
+        expert: usize,
+    ) -> Result<Vec<f32>> {
+        let name = format!("blk.{layer_idx}.moe_down_packed");
+        let entry = self
+            .entry(&name)
+            .ok_or_else(|| GgufError::MissingTensor(name.clone()))?;
+        let (ggml_type, n_experts, hidden_size, moe_ff, n_blocks, d_plane_stride, expert_stride, base_offset, d_bb, qs_bb) =
+            match entry.layout {
+                PackedLayout::Inkling2MoeDownNvfp4 {
+                    n_experts,
+                    hidden_size,
+                    moe_ff,
+                    n_blocks,
+                    d_plane_stride,
+                    expert_stride,
+                    base_offset,
+                    ..
+                } => (
+                    GgmlType::NVFP4,
+                    n_experts,
+                    hidden_size,
+                    moe_ff,
+                    n_blocks,
+                    d_plane_stride,
+                    expert_stride,
+                    base_offset,
+                    4usize,
+                    32usize,
+                ),
+                PackedLayout::Inkling2MoeDownIq4Nl {
+                    n_experts,
+                    hidden_size,
+                    moe_ff,
+                    n_blocks,
+                    d_plane_stride,
+                    expert_stride,
+                    base_offset,
+                    ..
+                } => (
+                    GgmlType::IQ4_NL,
+                    n_experts,
+                    hidden_size,
+                    moe_ff,
+                    n_blocks,
+                    d_plane_stride,
+                    expert_stride,
+                    base_offset,
+                    2usize,
+                    16usize,
+                ),
+                _ => {
+                    return Err(GgufError::BufferSizeMismatch(format!(
+                        "{name} is not Inkling2MoeDownNvfp4/Iq4Nl"
+                    )));
+                }
+            };
+        if expert >= n_experts {
+            return Err(GgufError::BufferSizeMismatch(format!(
+                "expert {expert} >= n_experts {n_experts}"
+            )));
+        }
+        let slab = &self.data_slice()
+            [base_offset + expert * expert_stride..base_offset + (expert + 1) * expert_stride];
+        dequantize_inkling2_split_d_plane_down(
+            ggml_type,
+            hidden_size,
+            moe_ff,
+            n_blocks,
+            d_bb,
+            qs_bb,
+            d_plane_stride,
             slab,
         )
     }
@@ -961,6 +1169,40 @@ enum JobKind {
         d_plane_stride: usize,
         expert_stride: usize,
     },
+    Inkling2Bf16Mat {
+        src_offset: usize,
+        n_rows: usize,
+        n_cols: usize,
+        transposed: bool,
+    },
+    Inkling2MoeGuChunk {
+        gate_up_fused_offset: usize,
+        ggml_type: GgmlType,
+        expert_start: usize,
+        expert_count: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+    },
+    Inkling2MoeDownNvfp4Chunk {
+        down_offset: usize,
+        expert_start: usize,
+        expert_count: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+    },
+    Inkling2MoeDownIq4NlChunk {
+        down_offset: usize,
+        expert_start: usize,
+        expert_count: usize,
+        hidden_size: usize,
+        moe_ff: usize,
+        d_plane_stride: usize,
+        expert_stride: usize,
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -987,11 +1229,13 @@ fn parse_blk_layer_suffix(name: &str) -> Option<(usize, &str)> {
 }
 
 fn build_plan(gguf: &GgufFile) -> Result<PackPlan> {
-    if gguf
-        .get_str("general.architecture")
-        .is_some_and(|arch| arch.starts_with("qwen4"))
-    {
-        return build_qwen4_plan(gguf);
+    if let Some(arch) = gguf.get_str("general.architecture") {
+        if arch.starts_with("qwen4") {
+            return build_qwen4_plan(gguf);
+        }
+        if matches!(arch, "inkling2" | "inkling2_loop") {
+            return build_inkling2_plan(gguf);
+        }
     }
     let mut moe_map: HashMap<usize, MoeLayerSources> = HashMap::new();
     for t in gguf.tensors() {
@@ -1675,6 +1919,91 @@ fn run_job(gguf_data: &[u8], kind: &JobKind, dst: &mut [u8]) {
                 );
             }
         }
+        JobKind::Inkling2Bf16Mat {
+            src_offset,
+            n_rows,
+            n_cols,
+            transposed,
+        } => {
+            let src = &gguf_data[src_offset..src_offset + n_rows * n_cols * 4];
+            pack_inkling2_bf16_mat(src, n_rows, n_cols, transposed, dst);
+        }
+        JobKind::Inkling2MoeGuChunk {
+            gate_up_fused_offset,
+            ggml_type,
+            expert_start,
+            expert_count,
+            hidden_size,
+            moe_ff,
+            d_plane_stride,
+            expert_stride,
+        } => {
+            let n_blocks = hidden_size / 256;
+            let row_bytes = n_blocks * ggml_type.type_size();
+            let mat_bytes = moe_ff * row_bytes;
+            for rel in 0..expert_count {
+                let expert = expert_start + rel;
+                let base = gate_up_fused_offset + expert * (2 * mat_bytes);
+                let gate_src = &gguf_data[base..base + mat_bytes];
+                let up_src = &gguf_data[base + mat_bytes..base + 2 * mat_bytes];
+                let slab = &mut dst[rel * expert_stride..(rel + 1) * expert_stride];
+                pack_inkling2_moe_gate_up_expert(
+                    ggml_type,
+                    gate_src,
+                    up_src,
+                    moe_ff,
+                    hidden_size,
+                    d_plane_stride,
+                    slab,
+                );
+            }
+        }
+        JobKind::Inkling2MoeDownNvfp4Chunk {
+            down_offset,
+            expert_start,
+            expert_count,
+            hidden_size,
+            moe_ff,
+            d_plane_stride,
+            expert_stride,
+        } => {
+            let mat_bytes = hidden_size * (moe_ff / 64) * 36;
+            for rel in 0..expert_count {
+                let expert = expert_start + rel;
+                let base = down_offset + expert * mat_bytes;
+                let slab = &mut dst[rel * expert_stride..(rel + 1) * expert_stride];
+                pack_inkling2_moe_down_nvfp4_expert(
+                    &gguf_data[base..base + mat_bytes],
+                    hidden_size,
+                    moe_ff,
+                    d_plane_stride,
+                    slab,
+                );
+            }
+        }
+        JobKind::Inkling2MoeDownIq4NlChunk {
+            down_offset,
+            expert_start,
+            expert_count,
+            hidden_size,
+            moe_ff,
+            d_plane_stride,
+            expert_stride,
+        } => {
+            let mat_bytes = hidden_size * (moe_ff / 32) * 18;
+            for rel in 0..expert_count {
+                let expert = expert_start + rel;
+                let base = down_offset + expert * mat_bytes;
+                let slab = &mut dst[rel * expert_stride..(rel + 1) * expert_stride];
+                pack_inkling2_moe_down_iq4nl_expert(
+                    &gguf_data[base..base + mat_bytes],
+                    hidden_size,
+                    moe_ff,
+                    d_plane_stride,
+                    slab,
+                );
+            }
+        }
     }
 }
 
@@ -1874,6 +2203,9 @@ pub const fn qwen4_moe_down_packed_layout_params(
 fn pack_qwen4_iq_block(ggml_type: GgmlType, src_blk: &[u8], dst_body: &mut [u8]) -> [u8; 2] {
     let d = [src_blk[0], src_blk[1]];
     match ggml_type {
+        GgmlType::IQ2_XXS => {
+            dst_body[0..64].copy_from_slice(&src_blk[2..66]);
+        }
         GgmlType::IQ2_XS => {
             dst_body[0..64].copy_from_slice(&src_blk[2..66]);
             dst_body[64..72].copy_from_slice(&src_blk[66..74]);
@@ -1892,7 +2224,7 @@ fn pack_qwen4_iq_block(ggml_type: GgmlType, src_blk: &[u8], dst_body: &mut [u8])
             dst_body[0..64].copy_from_slice(&src_blk[2..66]);
             dst_body[64..96].copy_from_slice(&src_blk[66..98]);
         }
-        _ => panic!("unsupported packed Qwen4 IQ type: {ggml_type:?}"),
+        _ => panic!("unsupported packed IQ type: {ggml_type:?}"),
     }
     d
 }
@@ -1902,6 +2234,9 @@ fn unpack_qwen4_iq_block(ggml_type: GgmlType, d: [u8; 2], src_body: &[u8], dst_b
     dst_blk[0] = d[0];
     dst_blk[1] = d[1];
     match ggml_type {
+        GgmlType::IQ2_XXS => {
+            dst_blk[2..66].copy_from_slice(&src_body[0..64]);
+        }
         GgmlType::IQ2_XS => {
             dst_blk[2..66].copy_from_slice(&src_body[0..64]);
             dst_blk[66..74].copy_from_slice(&src_body[64..72]);
@@ -1920,7 +2255,7 @@ fn unpack_qwen4_iq_block(ggml_type: GgmlType, d: [u8; 2], src_body: &[u8], dst_b
             dst_blk[2..66].copy_from_slice(&src_body[0..64]);
             dst_blk[66..98].copy_from_slice(&src_body[64..96]);
         }
-        _ => panic!("unsupported packed Qwen4 IQ type: {ggml_type:?}"),
+        _ => panic!("unsupported packed IQ type: {ggml_type:?}"),
     }
 }
 
@@ -1968,9 +2303,9 @@ pub fn pack_qwen4_hc_up_col_major(
     }
 }
 
-/// Packs one expert's `(gate, up)` matrices (`[moe_ff, hidden_size]`) into `Qwen4MoeGateUpPair`.
-pub fn pack_qwen4_moe_gate_up_expert(
+fn pack_moe_gate_up_pair_slab(
     ggml_type: GgmlType,
+    body_bb: usize,
     gate_src: &[u8],
     up_src: &[u8],
     moe_ff: usize,
@@ -1979,7 +2314,6 @@ pub fn pack_qwen4_moe_gate_up_expert(
     dst_slab: &mut [u8],
 ) {
     let bb = ggml_type.type_size();
-    let body_bb = qwen4_moe_body_block_bytes(ggml_type).expect("supported Qwen4 MoE IQ type");
     let n_pairs = moe_ff / 2;
     let n_blocks = hidden_size / 256;
     let row_bytes = n_blocks * bb;
@@ -2010,6 +2344,29 @@ pub fn pack_qwen4_moe_gate_up_expert(
             }
         }
     }
+}
+
+/// Packs one expert's `(gate, up)` matrices (`[moe_ff, hidden_size]`) into `Qwen4MoeGateUpPair`.
+pub fn pack_qwen4_moe_gate_up_expert(
+    ggml_type: GgmlType,
+    gate_src: &[u8],
+    up_src: &[u8],
+    moe_ff: usize,
+    hidden_size: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    let body_bb = qwen4_moe_body_block_bytes(ggml_type).expect("supported Qwen4 MoE IQ type");
+    pack_moe_gate_up_pair_slab(
+        ggml_type,
+        body_bb,
+        gate_src,
+        up_src,
+        moe_ff,
+        hidden_size,
+        d_plane_stride,
+        dst_slab,
+    );
 }
 
 /// Packs one expert's `down` matrix (`[hidden_size, moe_ff]`) into `Qwen4MoeDownPacked`.
@@ -2505,6 +2862,498 @@ fn build_qwen4_plan(gguf: &GgufFile) -> Result<PackPlan> {
         }
 
         // Dense projections, norms, F32 router, shared experts stay raw 64-byte aligned.
+        let offset = cur_off;
+        jobs.push(PlannedJob {
+            range_start: offset,
+            range_end: offset + t.byte_size,
+            kind: JobKind::CopyRaw {
+                src_offset: t.byte_offset as usize,
+                byte_size: t.byte_size,
+            },
+        });
+        entries.push(PackedEntry {
+            name: t.name.clone(),
+            layout: PackedLayout::Raw {
+                ggml_type: t.ggml_type,
+                dims: t.dims,
+                ndims: t.ndims,
+                offset,
+                byte_size: t.byte_size,
+            },
+        });
+        cur_off = offset + t.byte_size;
+    }
+
+    let data_len = align_up(cur_off, LOOPY_PACK_PAGE_ALIGN);
+    let source_fingerprint = LoopyPack::fingerprint_gguf(gguf);
+    let n_entries = entries.len();
+    let manifest = PackManifest {
+        version: LOOPY_PACK_VERSION,
+        source_file_len: gguf.file_len(),
+        source_fingerprint: LoopyPack::fingerprint_hex(&source_fingerprint),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
+        GgufError::BufferSizeMismatch(format!("failed to serialize lpack manifest: {e}"))
+    })?;
+    let data_offset = align_up(HEADER_FIXED_BYTES + manifest_bytes.len(), LOOPY_PACK_PAGE_ALIGN);
+
+    jobs.sort_by_key(|j| j.range_start);
+
+    Ok(PackPlan {
+        source_file_len: gguf.file_len(),
+        source_fingerprint,
+        n_entries,
+        manifest_bytes,
+        data_offset,
+        data_len,
+        jobs,
+    })
+}
+
+// ============================================================================
+// Inkling 2 packing helpers and plan
+// ============================================================================
+
+/// Payload body bytes per 256-element block (original block minus `f16 d`) for packed Inkling 2 MoE.
+pub const fn inkling2_moe_body_block_bytes(ty: GgmlType) -> Option<usize> {
+    match ty {
+        GgmlType::IQ2_XXS => Some(64),
+        GgmlType::IQ2_XS => Some(72),
+        GgmlType::IQ2_S => Some(80),
+        GgmlType::IQ3_XXS => Some(96),
+        _ => None,
+    }
+}
+
+/// Computes `(d_plane_stride, body_bytes, expert_stride)` for one `Inkling2MoeGateUpPair` expert.
+pub const fn inkling2_moe_gate_up_layout(
+    ty: GgmlType,
+    hidden_size: usize,
+    moe_ff: usize,
+) -> Option<(usize, usize, usize)> {
+    let Some(body_bb) = inkling2_moe_body_block_bytes(ty) else {
+        return None;
+    };
+    if !moe_ff.is_multiple_of(2) || moe_ff == 0 || !hidden_size.is_multiple_of(256) || hidden_size == 0
+    {
+        return None;
+    }
+    let n_pairs = moe_ff / 2;
+    let n_blocks = hidden_size / 256;
+    let d_plane_stride = align_up(n_pairs * n_blocks * 8, LOOPY_PACK_TENSOR_ALIGN);
+    let body_bytes = n_pairs * n_blocks * 4 * body_bb;
+    let expert_stride = align_up(d_plane_stride + body_bytes, LOOPY_PACK_TENSOR_ALIGN);
+    Some((d_plane_stride, body_bytes, expert_stride))
+}
+
+/// Packs one Inkling 2 expert's `(gate, up)` matrices into `Inkling2MoeGateUpPair`.
+pub fn pack_inkling2_moe_gate_up_expert(
+    ty: GgmlType,
+    gate_src: &[u8],
+    up_src: &[u8],
+    moe_ff: usize,
+    hidden_size: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    let body_bb = inkling2_moe_body_block_bytes(ty).expect("supported Inkling 2 MoE IQ type");
+    pack_moe_gate_up_pair_slab(
+        ty,
+        body_bb,
+        gate_src,
+        up_src,
+        moe_ff,
+        hidden_size,
+        d_plane_stride,
+        dst_slab,
+    );
+}
+
+const fn inkling2_split_d_plane_down_layout(
+    hidden_size: usize,
+    moe_ff: usize,
+    block_elems: usize,
+    d_bb: usize,
+    qs_bb: usize,
+) -> Option<(usize, usize)> {
+    if hidden_size == 0 || moe_ff == 0 || !moe_ff.is_multiple_of(block_elems) {
+        return None;
+    }
+    let n_blocks = moe_ff / block_elems;
+    let qs_bytes = hidden_size * n_blocks * qs_bb;
+    let d_plane_stride = align_up(qs_bytes, LOOPY_PACK_TENSOR_ALIGN);
+    let d_bytes = hidden_size * n_blocks * d_bb;
+    let expert_stride = align_up(d_plane_stride + d_bytes, LOOPY_PACK_TENSOR_ALIGN);
+    Some((d_plane_stride, expert_stride))
+}
+
+fn pack_split_d_plane_down_expert(
+    down_src: &[u8],
+    hidden_size: usize,
+    n_blocks: usize,
+    d_bb: usize,
+    qs_bb: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    let bb = d_bb + qs_bb;
+    let src_rb = n_blocks * bb;
+    let qs_rb = n_blocks * qs_bb;
+    let d_rb = n_blocks * d_bb;
+    let qs_used = hidden_size * qs_rb;
+    let d_used = hidden_size * d_rb;
+    dst_slab[qs_used..d_plane_stride].fill(0);
+    if d_plane_stride + d_used < dst_slab.len() {
+        dst_slab[d_plane_stride + d_used..].fill(0);
+    }
+    for r in 0..hidden_size {
+        for b in 0..n_blocks {
+            let sb = &down_src[r * src_rb + b * bb..r * src_rb + (b + 1) * bb];
+            let qs_off = r * qs_rb + b * qs_bb;
+            let d_off = d_plane_stride + r * d_rb + b * d_bb;
+            dst_slab[d_off..d_off + d_bb].copy_from_slice(&sb[0..d_bb]);
+            dst_slab[qs_off..qs_off + qs_bb].copy_from_slice(&sb[d_bb..bb]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_inkling2_split_d_plane_down(
+    ggml_type: GgmlType,
+    hidden_size: usize,
+    moe_ff: usize,
+    n_blocks: usize,
+    d_bb: usize,
+    qs_bb: usize,
+    d_plane_stride: usize,
+    slab: &[u8],
+) -> Result<Vec<f32>> {
+    let block_elems = ggml_type.block_size();
+    let qs_rb = n_blocks * qs_bb;
+    let d_rb = n_blocks * d_bb;
+    let mut down = vec![0.0f32; hidden_size * moe_ff];
+    let mut raw_blk = vec![0u8; d_bb + qs_bb];
+    for r in 0..hidden_size {
+        for b in 0..n_blocks {
+            let qs_off = r * qs_rb + b * qs_bb;
+            let d_off = d_plane_stride + r * d_rb + b * d_bb;
+            raw_blk[0..d_bb].copy_from_slice(&slab[d_off..d_off + d_bb]);
+            raw_blk[d_bb..].copy_from_slice(&slab[qs_off..qs_off + qs_bb]);
+            let dst = &mut down[r * moe_ff + b * block_elems..r * moe_ff + (b + 1) * block_elems];
+            dequantize_row(ggml_type, &raw_blk, dst)?;
+        }
+    }
+    Ok(down)
+}
+
+/// Computes `(d_plane_stride, expert_stride)` for one `Inkling2MoeDownNvfp4` expert.
+pub const fn inkling2_moe_down_nvfp4_layout(
+    hidden_size: usize,
+    moe_ff: usize,
+) -> Option<(usize, usize)> {
+    inkling2_split_d_plane_down_layout(hidden_size, moe_ff, 64, 4, 32)
+}
+
+/// Packs one expert's `NVFP4` down matrix (`[hidden_size, moe_ff]`) into `Inkling2MoeDownNvfp4`.
+pub fn pack_inkling2_moe_down_nvfp4_expert(
+    down_src: &[u8],
+    hidden_size: usize,
+    moe_ff: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    assert!(moe_ff.is_multiple_of(64), "NVFP4 moe_ff={moe_ff} must be divisible by 64");
+    pack_split_d_plane_down_expert(down_src, hidden_size, moe_ff / 64, 4, 32, d_plane_stride, dst_slab);
+}
+
+/// Computes `(d_plane_stride, expert_stride)` for one `Inkling2MoeDownIq4Nl` expert.
+pub const fn inkling2_moe_down_iq4nl_layout(
+    hidden_size: usize,
+    moe_ff: usize,
+) -> Option<(usize, usize)> {
+    inkling2_split_d_plane_down_layout(hidden_size, moe_ff, 32, 2, 16)
+}
+
+/// Packs one expert's `IQ4_NL` down matrix (`[hidden_size, moe_ff]`) into `Inkling2MoeDownIq4Nl`.
+pub fn pack_inkling2_moe_down_iq4nl_expert(
+    down_src: &[u8],
+    hidden_size: usize,
+    moe_ff: usize,
+    d_plane_stride: usize,
+    dst_slab: &mut [u8],
+) {
+    assert!(moe_ff.is_multiple_of(32), "IQ4_NL moe_ff={moe_ff} must be divisible by 32");
+    pack_split_d_plane_down_expert(down_src, hidden_size, moe_ff / 32, 2, 16, d_plane_stride, dst_slab);
+}
+
+/// Returns true iff `bytes` consists of 4-byte LE `f32` values with all low-16 bits zero.
+pub fn f32_slice_is_lossless_bf16(bytes: &[u8]) -> bool {
+    bytes.len().is_multiple_of(4)
+        && bytes
+            .chunks_exact(4)
+            .all(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFFFF) == 0)
+}
+
+/// Packs an `F32` `[n_rows, n_cols]` matrix into `BF16`, optionally transposing to `[n_cols, n_rows]`.
+pub fn pack_inkling2_bf16_mat(
+    src_f32_bytes: &[u8],
+    n_rows: usize,
+    n_cols: usize,
+    transposed: bool,
+    dst: &mut [u8],
+) {
+    if !transposed {
+        for (i, c) in src_f32_bytes.chunks_exact(4).enumerate() {
+            dst[i * 2] = c[2];
+            dst[i * 2 + 1] = c[3];
+        }
+    } else {
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                let si = (r * n_cols + c) * 4;
+                let di = (c * n_rows + r) * 2;
+                dst[di] = src_f32_bytes[si + 2];
+                dst[di + 1] = src_f32_bytes[si + 3];
+            }
+        }
+    }
+}
+
+fn dequantize_inkling2_bf16_mat(
+    n_rows: usize,
+    n_cols: usize,
+    transposed: bool,
+    packed: &[u8],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_rows * n_cols];
+    if !transposed {
+        for (o, c) in out.iter_mut().zip(packed.chunks_exact(2)) {
+            let bits = (u32::from(u16::from_le_bytes([c[0], c[1]]))) << 16;
+            *o = f32::from_bits(bits);
+        }
+    } else {
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                let si = (c * n_rows + r) * 2;
+                let bits = (u32::from(u16::from_le_bytes([packed[si], packed[si + 1]]))) << 16;
+                out[r * n_cols + c] = f32::from_bits(bits);
+            }
+        }
+    }
+    out
+}
+
+fn inkling2_bf16_policy(name: &str) -> Option<bool> {
+    let (_, sfx) = parse_blk_layer_suffix(name)?;
+    match sfx {
+        "ffn_gate_inp.weight"
+        | "loop_q_ctrl_down.weight"
+        | "loop_k_ctrl_down.weight"
+        | "loop_v_ctrl_down.weight"
+        | "loop_ffn_ctrl_down.weight" => Some(false),
+        "loop_q_ctrl_gain.weight"
+        | "loop_k_ctrl_gain.weight"
+        | "loop_v_ctrl_gain.weight"
+        | "loop_ffn_ctrl_gain.weight"
+        | "loop_q_ctrl_forget.weight"
+        | "loop_k_ctrl_forget.weight"
+        | "loop_v_ctrl_forget.weight"
+        | "loop_ffn_ctrl_forget.weight" => Some(true),
+        _ => None,
+    }
+}
+
+fn build_inkling2_plan(gguf: &GgufFile) -> Result<PackPlan> {
+    let gguf_data = gguf.gguf_data_slice();
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cur_off = 0usize;
+
+    for t in gguf.tensors() {
+        cur_off = align_up(cur_off, LOOPY_PACK_TENSOR_ALIGN);
+
+        if let Some((layer_idx, sfx)) = parse_blk_layer_suffix(&t.name) {
+            if sfx == "ffn_gate_up_exps.weight" && t.ndims == 3 && (t.dims[1] as usize).is_multiple_of(2) {
+                let hidden_size = t.dims[0] as usize;
+                let moe_ff = (t.dims[1] as usize) / 2;
+                let n_experts = t.dims[2] as usize;
+                if let Some((d_plane_stride, _, expert_stride)) =
+                    inkling2_moe_gate_up_layout(t.ggml_type, hidden_size, moe_ff)
+                {
+                    let body_block_bytes = inkling2_moe_body_block_bytes(t.ggml_type).unwrap();
+                    let base_offset = cur_off;
+                    let gu_off = t.byte_offset as usize;
+                    let chunk = 16usize;
+                    let mut e0 = 0usize;
+                    while e0 < n_experts {
+                        let ec = (n_experts - e0).min(chunk);
+                        let rs = base_offset + e0 * expert_stride;
+                        let re = rs + ec * expert_stride;
+                        jobs.push(PlannedJob {
+                            range_start: rs,
+                            range_end: re,
+                            kind: JobKind::Inkling2MoeGuChunk {
+                                gate_up_fused_offset: gu_off,
+                                ggml_type: t.ggml_type,
+                                expert_start: e0,
+                                expert_count: ec,
+                                hidden_size,
+                                moe_ff,
+                                d_plane_stride,
+                                expert_stride,
+                            },
+                        });
+                        e0 += ec;
+                    }
+                    entries.push(PackedEntry {
+                        name: format!("blk.{layer_idx}.moe_gu_packed"),
+                        layout: PackedLayout::Inkling2MoeGateUpPair {
+                            layer_idx,
+                            ggml_type: t.ggml_type,
+                            n_experts,
+                            hidden_size,
+                            moe_ff,
+                            n_blocks: hidden_size / 256,
+                            d_plane_stride,
+                            body_block_bytes,
+                            expert_stride,
+                            base_offset,
+                        },
+                    });
+                    cur_off = base_offset + n_experts * expert_stride;
+                    continue;
+                }
+            }
+
+            if sfx == "ffn_down_exps.weight" && t.ndims == 3 {
+                let moe_ff = t.dims[0] as usize;
+                let hidden_size = t.dims[1] as usize;
+                let n_experts = t.dims[2] as usize;
+                if t.ggml_type == GgmlType::NVFP4 {
+                    if let Some((d_plane_stride, expert_stride)) =
+                        inkling2_moe_down_nvfp4_layout(hidden_size, moe_ff)
+                    {
+                        let base_offset = cur_off;
+                        let down_off = t.byte_offset as usize;
+                        let chunk = 16usize;
+                        let mut e0 = 0usize;
+                        while e0 < n_experts {
+                            let ec = (n_experts - e0).min(chunk);
+                            let rs = base_offset + e0 * expert_stride;
+                            let re = rs + ec * expert_stride;
+                            jobs.push(PlannedJob {
+                                range_start: rs,
+                                range_end: re,
+                                kind: JobKind::Inkling2MoeDownNvfp4Chunk {
+                                    down_offset: down_off,
+                                    expert_start: e0,
+                                    expert_count: ec,
+                                    hidden_size,
+                                    moe_ff,
+                                    d_plane_stride,
+                                    expert_stride,
+                                },
+                            });
+                            e0 += ec;
+                        }
+                        entries.push(PackedEntry {
+                            name: format!("blk.{layer_idx}.moe_down_packed"),
+                            layout: PackedLayout::Inkling2MoeDownNvfp4 {
+                                layer_idx,
+                                n_experts,
+                                hidden_size,
+                                moe_ff,
+                                n_blocks: moe_ff / 64,
+                                d_plane_stride,
+                                expert_stride,
+                                base_offset,
+                            },
+                        });
+                        cur_off = base_offset + n_experts * expert_stride;
+                        continue;
+                    }
+                } else if t.ggml_type == GgmlType::IQ4_NL {
+                    if let Some((d_plane_stride, expert_stride)) =
+                        inkling2_moe_down_iq4nl_layout(hidden_size, moe_ff)
+                    {
+                        let base_offset = cur_off;
+                        let down_off = t.byte_offset as usize;
+                        let chunk = 16usize;
+                        let mut e0 = 0usize;
+                        while e0 < n_experts {
+                            let ec = (n_experts - e0).min(chunk);
+                            let rs = base_offset + e0 * expert_stride;
+                            let re = rs + ec * expert_stride;
+                            jobs.push(PlannedJob {
+                                range_start: rs,
+                                range_end: re,
+                                kind: JobKind::Inkling2MoeDownIq4NlChunk {
+                                    down_offset: down_off,
+                                    expert_start: e0,
+                                    expert_count: ec,
+                                    hidden_size,
+                                    moe_ff,
+                                    d_plane_stride,
+                                    expert_stride,
+                                },
+                            });
+                            e0 += ec;
+                        }
+                        entries.push(PackedEntry {
+                            name: format!("blk.{layer_idx}.moe_down_packed"),
+                            layout: PackedLayout::Inkling2MoeDownIq4Nl {
+                                layer_idx,
+                                n_experts,
+                                hidden_size,
+                                moe_ff,
+                                n_blocks: moe_ff / 32,
+                                d_plane_stride,
+                                expert_stride,
+                                base_offset,
+                            },
+                        });
+                        cur_off = base_offset + n_experts * expert_stride;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(transposed) = inkling2_bf16_policy(&t.name) {
+            if t.ndims == 2 && t.ggml_type == GgmlType::F32 {
+                let raw = &gguf_data[t.byte_offset as usize..t.byte_offset as usize + t.byte_size];
+                if f32_slice_is_lossless_bf16(raw) {
+                    let n_cols = t.dims[0] as usize;
+                    let n_rows = t.dims[1] as usize;
+                    let byte_size = n_rows * n_cols * 2;
+                    let offset = cur_off;
+                    jobs.push(PlannedJob {
+                        range_start: offset,
+                        range_end: offset + byte_size,
+                        kind: JobKind::Inkling2Bf16Mat {
+                            src_offset: t.byte_offset as usize,
+                            n_rows,
+                            n_cols,
+                            transposed,
+                        },
+                    });
+                    entries.push(PackedEntry {
+                        name: t.name.clone(),
+                        layout: PackedLayout::Inkling2Bf16Mat {
+                            n_rows,
+                            n_cols,
+                            transposed,
+                            offset,
+                            byte_size,
+                        },
+                    });
+                    cur_off = offset + byte_size;
+                    continue;
+                }
+            }
+        }
+
         let offset = cur_off;
         jobs.push(PlannedJob {
             range_start: offset,

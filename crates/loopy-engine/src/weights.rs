@@ -2010,7 +2010,11 @@ fn load_pack_quant_weight(
             | PackedLayout::Qwen4HcDownStream { .. }
             | PackedLayout::Qwen4HcUpColMajor { .. }
             | PackedLayout::Qwen4MoeGateUpPair { .. }
-            | PackedLayout::Qwen4MoeDownPacked { .. } => {}
+            | PackedLayout::Qwen4MoeDownPacked { .. }
+            | PackedLayout::Inkling2Bf16Mat { .. }
+            | PackedLayout::Inkling2MoeGateUpPair { .. }
+            | PackedLayout::Inkling2MoeDownNvfp4 { .. }
+            | PackedLayout::Inkling2MoeDownIq4Nl { .. } => {}
         }
     }
     load_gguf_raw_slice_weight(device, gguf, extra_backings, data_offset, name)

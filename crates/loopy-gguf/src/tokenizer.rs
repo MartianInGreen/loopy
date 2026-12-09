@@ -2,13 +2,25 @@ use std::collections::HashMap;
 
 use crate::error::{GgufError, Result};
 use crate::gguf::GgufFile;
-use crate::unicode_tables::{is_decimal_digit, is_letter_or_mark};
+use crate::unicode_tables::{
+    is_decimal_digit, is_letter_or_mark, is_llama_letter, is_llama_mark, is_llama_number,
+    is_llama_whitespace,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TokenizerKind {
     Gemma4Bpe,
     SentencePiece,
     Gpt2Bpe,
+}
+
+/// Which pre-tokenizer splits text into words before byte-level BPE runs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BpePreTokenizer {
+    /// `LLAMA_VOCAB_PRE_TYPE_QWEN35` splitter (also the fallback for unknown pre-types).
+    Qwen4,
+    /// `LLAMA_VOCAB_PRE_TYPE_GPT4O` splitter (`inkling2`, `gpt-4o`, `llama4`, `kanana2`, `talkie`).
+    Gpt4o,
 }
 
 const GPT2_BYTE_TO_CHAR: [char; 256] = {
@@ -111,6 +123,7 @@ pub struct Tokenizer {
     add_space_prefix: bool,
     ignore_merges: bool,
     pre_type: Option<String>,
+    bpe_pre: BpePreTokenizer,
 }
 
 impl Tokenizer {
@@ -171,7 +184,15 @@ impl Tokenizer {
         };
 
         let ignore_merges = matches!(kind, TokenizerKind::Gpt2Bpe)
-            && matches!(pre_type.as_deref(), Some("qwen4" | "qwen35"));
+            && matches!(pre_type.as_deref(), Some("qwen4" | "qwen35" | "inkling2"));
+        let bpe_pre = match pre_type.as_deref() {
+            Some("inkling2" | "gpt-4o" | "llama4" | "kanana2" | "talkie") => BpePreTokenizer::Gpt4o,
+            _ => BpePreTokenizer::Qwen4,
+        };
+        // llama.cpp clears the BOS id for `inkling2`. A BOS is only added when the GGUF names
+        // one and also sets `add_bos_token`.
+        let is_inkling2 = matches!(kind, TokenizerKind::Gpt2Bpe)
+            && pre_type.as_deref() == Some("inkling2");
 
         let pad_token_id_opt = gguf.get_u32("tokenizer.ggml.padding_token_id");
         let pad_token_id = pad_token_id_opt.unwrap_or(0);
@@ -193,7 +214,8 @@ impl Tokenizer {
         let default_add_bos = !matches!(kind, TokenizerKind::Gpt2Bpe);
         let add_bos_token = gguf
             .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(default_add_bos);
+            .unwrap_or(default_add_bos)
+            && !(is_inkling2 && gguf.get_u32("tokenizer.ggml.bos_token_id").is_none());
         let add_space_prefix = gguf
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(false);
@@ -296,6 +318,7 @@ impl Tokenizer {
             add_space_prefix,
             ignore_merges,
             pre_type,
+            bpe_pre,
         })
     }
 
@@ -474,7 +497,7 @@ impl Tokenizer {
     fn encode_gpt2_bpe(&self, seg: &str, out: &mut Vec<u32>) {
         let mut syms: Vec<Symbol> = Vec::with_capacity(32);
         let mut word = String::with_capacity(64);
-        for_each_qwen4_chunk(seg, |chunk| {
+        let mut encode_chunk = |chunk: &str| {
             word.clear();
             for &b in chunk.as_bytes() {
                 word.push(gpt2_byte_to_char(b));
@@ -526,7 +549,11 @@ impl Tokenizer {
                     Symbol::FallbackChar(_) => out.push(self.unk_token_id),
                 }
             }
-        });
+        };
+        match self.bpe_pre {
+            BpePreTokenizer::Qwen4 => for_each_qwen4_chunk(seg, &mut encode_chunk),
+            BpePreTokenizer::Gpt4o => for_each_gpt4o_chunk(seg, &mut encode_chunk),
+        }
     }
 
     fn encode_gemma4_bpe(&self, normalized: &str, out: &mut Vec<u32>) {
@@ -1075,5 +1102,233 @@ pub(crate) fn for_each_qwen4_chunk<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
         // Safety fallback (unreachable for well-formed Unicode since branches 2-7 partition all chars).
         f(&s[i..c_end]);
         i = c_end;
+    }
+}
+
+/// Character classes the GPT-4o splitter tells apart. Non-ASCII codepoints use llama.cpp's
+/// category table so the split matches what llama.cpp produces for the same text.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Gpt4oClass {
+    /// `\r` or `\n`.
+    Newline,
+    /// Any other whitespace.
+    Space,
+    /// ASCII `A-Z`.
+    AsciiUpper,
+    /// ASCII `a-z`.
+    AsciiLower,
+    /// Non-ASCII letter of any case.
+    WideLetter,
+    /// Combining mark.
+    Mark,
+    Number,
+    /// Punctuation, symbols, controls and everything else.
+    Other,
+}
+
+impl Gpt4oClass {
+    fn of(c: char) -> Self {
+        if c.is_ascii() {
+            return match c {
+                '\r' | '\n' => Self::Newline,
+                ' ' | '\t' | '\x0B' | '\x0C' => Self::Space,
+                'A'..='Z' => Self::AsciiUpper,
+                'a'..='z' => Self::AsciiLower,
+                '0'..='9' => Self::Number,
+                _ => Self::Other,
+            };
+        }
+        if is_llama_whitespace(c) {
+            Self::Space
+        } else if is_llama_letter(c) {
+            Self::WideLetter
+        } else if is_llama_mark(c) {
+            Self::Mark
+        } else if is_llama_number(c) {
+            Self::Number
+        } else {
+            Self::Other
+        }
+    }
+
+    /// `(?=[\p{L}\p{M}])[^a-z]`: a letter or mark that is not ASCII lower case.
+    #[inline]
+    fn is_upperish(self) -> bool {
+        matches!(self, Self::AsciiUpper | Self::WideLetter | Self::Mark)
+    }
+
+    /// `(?=[\p{L}\p{M}])[^A-Z]`: a letter or mark that is not ASCII upper case.
+    #[inline]
+    fn is_lowerish(self) -> bool {
+        matches!(self, Self::AsciiLower | Self::WideLetter | Self::Mark)
+    }
+
+    /// `[^\r\n\p{L}\p{N}]`, the optional single character in front of a word.
+    #[inline]
+    fn is_word_prefix(self) -> bool {
+        matches!(self, Self::Space | Self::Mark | Self::Other)
+    }
+
+    /// `[^\s\p{L}\p{N}]`.
+    #[inline]
+    fn is_symbolic(self) -> bool {
+        matches!(self, Self::Mark | Self::Other)
+    }
+
+    #[inline]
+    fn is_whitespace(self) -> bool {
+        matches!(self, Self::Newline | Self::Space)
+    }
+}
+
+/// `((?=[\p{L}\p{M}])[^a-z])*((?=[\p{L}\p{M}])[^A-Z])+` starting at index `p`, with the
+/// backtracking of an ECMAScript regex engine: the first group gives characters back until the
+/// second group can take at least one. Returns the end index of the match.
+fn gpt4o_word_lower_tail(cls: &[Gpt4oClass], p: usize) -> Option<usize> {
+    let n = cls.len();
+    let mut u = p;
+    while u < n && cls[u].is_upperish() {
+        u += 1;
+    }
+    let mut start = u;
+    loop {
+        if start < n && cls[start].is_lowerish() {
+            let mut w = start + 1;
+            while w < n && cls[w].is_lowerish() {
+                w += 1;
+            }
+            return Some(w);
+        }
+        if start == p {
+            return None;
+        }
+        start -= 1;
+    }
+}
+
+/// `((?=[\p{L}\p{M}])[^a-z])+((?=[\p{L}\p{M}])[^A-Z])*` starting at index `p`.
+fn gpt4o_word_upper_head(cls: &[Gpt4oClass], p: usize) -> Option<usize> {
+    let n = cls.len();
+    let mut u = p;
+    while u < n && cls[u].is_upperish() {
+        u += 1;
+    }
+    if u == p {
+        return None;
+    }
+    while u < n && cls[u].is_lowerish() {
+        u += 1;
+    }
+    Some(u)
+}
+
+/// GPT-4o pre-tokenizer splitter (`LLAMA_VOCAB_PRE_TYPE_GPT4O`), used by `inkling2`. It
+/// implements the regex llama.cpp runs for this pre-type:
+///
+/// `[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+///
+/// llama.cpp evaluates it on a "collapsed" copy of the text where `[^a-z]` and `[^A-Z]` only
+/// exclude ASCII letters, so a non-ASCII letter of either case fits both word groups. This
+/// splitter follows that behavior, not the original tokenizer.json regex, because llama.cpp is
+/// what the GGUF is checked against. The two differ only on words that mix non-ASCII letters
+/// with ASCII capitals (for example `ÉCOLE` splits into `É` and `COLE` here).
+pub(crate) fn for_each_gpt4o_chunk<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = s.as_bytes();
+    let mut offs: Vec<usize> = Vec::with_capacity(s.len() + 1);
+    let mut cls: Vec<Gpt4oClass> = Vec::with_capacity(s.len());
+    for (off, ch) in s.char_indices() {
+        offs.push(off);
+        cls.push(Gpt4oClass::of(ch));
+    }
+    offs.push(s.len());
+    let n = cls.len();
+
+    let mut i = 0usize;
+    'outer: while i < n {
+        let c = cls[i];
+
+        // Alternatives 1 and 2: optional prefix character, a cased word, optional contraction.
+        // The prefix is greedy, so each alternative tries with it first and then without.
+        let word_matchers: [fn(&[Gpt4oClass], usize) -> Option<usize>; 2] =
+            [gpt4o_word_lower_tail, gpt4o_word_upper_head];
+        for matcher in word_matchers {
+            let mut end = None;
+            if c.is_word_prefix() {
+                end = matcher(&cls, i + 1);
+            }
+            if end.is_none() {
+                end = matcher(&cls, i);
+            }
+            if let Some(e) = end {
+                let mut byte_end = offs[e];
+                if let Some(len) = match_qwen4_contraction(&bytes[byte_end..]) {
+                    byte_end += len;
+                }
+                f(&s[offs[i]..byte_end]);
+                // The contraction is ASCII, so bytes and characters advance together.
+                i = e + (byte_end - offs[e]);
+                continue 'outer;
+            }
+        }
+
+        // Alternative 3: \p{N}{1,3}
+        if c == Gpt4oClass::Number {
+            let mut j = i + 1;
+            while j < n && j < i + 3 && cls[j] == Gpt4oClass::Number {
+                j += 1;
+            }
+            f(&s[offs[i]..offs[j]]);
+            i = j;
+            continue;
+        }
+
+        // Alternative 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let sym_start = if bytes[offs[i]] == b' ' && i + 1 < n && cls[i + 1].is_symbolic() {
+            Some(i + 1)
+        } else if c.is_symbolic() {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(start) = sym_start {
+            let mut j = start + 1;
+            while j < n && cls[j].is_symbolic() {
+                j += 1;
+            }
+            while j < n && matches!(bytes[offs[j]], b'\r' | b'\n' | b'/') {
+                j += 1;
+            }
+            f(&s[offs[i]..offs[j]]);
+            i = j;
+            continue;
+        }
+
+        // Alternatives 5, 6, 7: `\s*[\r\n]+`, `\s+(?!\S)`, `\s+`
+        if c.is_whitespace() {
+            let mut run_end = i;
+            let mut last_newline = None;
+            while run_end < n && cls[run_end].is_whitespace() {
+                if cls[run_end] == Gpt4oClass::Newline {
+                    last_newline = Some(run_end);
+                }
+                run_end += 1;
+            }
+            let end = match last_newline {
+                // Through the last line break of the run.
+                Some(nl) => nl + 1,
+                // A run at the end of the segment is taken whole.
+                None if run_end == n => run_end,
+                // Before a visible character the run keeps its last whitespace for the next word.
+                None if run_end - i >= 2 => run_end - 1,
+                None => run_end,
+            };
+            f(&s[offs[i]..offs[end]]);
+            i = end;
+            continue;
+        }
+
+        // Not reachable: the alternatives above cover every class.
+        f(&s[offs[i]..offs[i + 1]]);
+        i += 1;
     }
 }

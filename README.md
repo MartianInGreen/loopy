@@ -284,6 +284,34 @@ scripts/instabox_mac.sh pull bench/results/mac/comparison_qwen4_mac.md bench/res
 
 `llama_baseline_mac.sh` also runs batch 8 and 16 at 8192 tokens per slot, which swap; the comparison reads the 4096-per-slot files that `llama_batch_mac.sh` writes. The f64 reference takes about 30 to 45 minutes on the CPU, most of it the 3029-token `long_context` prefill. The comparison takes about 20 minutes, and the teacher-forced run about 30.
 
+## Inkling 2 Mini UD-IQ3_XXS on the same Mac mini
+
+The Metal backend also runs `Inkling-2-Mini-UD-IQ3_XXS.gguf` (11,663,310,784 bytes, from `unsloth/Inkling-2-Mini-GGUF`) on the same VM, with the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf` drafter for speculative decoding (`--assistant`). Inkling 2 Mini has 26B parameters with 4.9B active per token. The model is described in [docs/inkling2_mini_spec.md](docs/inkling2_mini_spec.md). llama.cpp is the same patched `56354d96` build as above.
+
+loopy numbers come from `bench/mac/jobs/inkling2_compare.sh`: 5 interleaved rounds, medians, greedy, 128 tokens per prompt. Tables are in [comparison_inkling2_mac_dspark.md](bench/results/mac/comparison_inkling2_mac_dspark.md) and [comparison_inkling2_mac_dspark_batch16.md](bench/results/mac/comparison_inkling2_mac_dspark_batch16.md). llama.cpp prefill and batch-8 are stored runs from `bench/mac/llama_inkling2_baseline_mac.sh`. llama.cpp decode, plain and with `--spec-type draft-dspark`, comes from 3 runs of `bench/run_llama_baseline.py --dspark` on the same prompts ([llama_inkling2_mac_dspark_r1.json](bench/results/mac/llama_inkling2_mac_dspark_r1.json) to `_r3`), medians per prompt. Both engines draft at most 3 tokens per step.
+
+| Metric | llama.cpp | loopy | vs llama.cpp |
+| --- | ---: | ---: | ---: |
+| decode tok/s with DSpark, mean of 4 prompts | 14.1 | 36.8 | 2.6x |
+| decode tok/s, no speculation, mean of 4 prompts | 7.6 | 30.0 | 3.9x |
+| `tg128` decode tok/s | 9.1 | 31.6 | 3.5x |
+| `pp512` prefill tok/s | 259.8 | 350.6 | 1.35x |
+| `pp2048` prefill tok/s | 229.2 | 335.7 | 1.46x |
+| batch-8 aggregate decode tok/s | 2.4 | 70.3 | 29.7x |
+| batch-16 aggregate decode tok/s | not run | 80.6 | |
+
+With DSpark loopy decodes `36.6`, `34.9`, `40.5` and `35.3 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, against `31.4`, `29.4`, `28.1` and `31.3` without it. llama.cpp decodes `15.5`, `12.6`, `13.6` and `14.7` with DSpark. DSpark gains loopy 23% and llama.cpp 85%. llama.cpp's plain decode is slow on this VM, so a verify window costs it little more than one token. loopy's plain decode already reads about 100 GB/s, so each extra verified token costs it more.
+
+- `tg128` runs at about 100 GB/s of the 200 GB/s this GPU streams.
+- llama.cpp holds 12.4 to 14.0 GB resident in single-stream runs and 13.9 GB at batch 8, where it swaps. The batch-8 ratio measures memory pressure, not kernels. loopy batch 16 peaks at 3.0 GB RSS with no swap growth.
+
+Accuracy:
+
+- DSpark tokens equal plain loopy tokens on every prompt in all 5 rounds, 2560 of 2560. A draft only decides how many tokens one verify window checks.
+- Batch-8 and batch-16 slots match single-stream, 40 of 40 and 80 of 80.
+- The f64 CPU reference covers only the first 16 tokens of `short_qa`. loopy, llama.cpp and the reference agree on all 16.
+- loopy and llama.cpp part ways at token 80 of `short_qa`, 63 of `code_refactor`, 110 of `long_context` and 25 of `story_gen`. Without a longer reference, which engine is closer at those steps is not known.
+
 ## Architecture and model support
 
 `GemmaConfig` and `GemmaVariant` in `crates/loopy-core` parse model geometry from GGUF metadata across five variants:

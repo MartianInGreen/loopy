@@ -2,17 +2,24 @@ use std::path::Path;
 
 use half::f16;
 use crate::{
-    build_mini_gemma4_assistant_gguf, build_mini_gemma4_moe_gguf, build_mini_qwen4_gguf,
-    dequantize_row, dequantize_row_mxfp4, dequantize_row_q2_k, dequantize_row_q3_k,
+    build_mini_gemma4_assistant_gguf, build_mini_gemma4_moe_gguf, build_mini_inkling2_gguf,
+    build_mini_qwen4_gguf,
+    dequantize_row, dequantize_row_f8_e4m3, dequantize_row_iq2_xxs, dequantize_row_iq4_nl,
+    dequantize_row_mxfp4, dequantize_row_nvfp4, dequantize_row_q2_k, dequantize_row_q3_k,
     dequantize_row_q4_0, dequantize_row_q4_1, dequantize_row_q4_k, dequantize_row_q5_0,
-    dequantize_row_q6_k, dequantize_row_q8_0, dot_row_f32, format_gemma4_chat, format_qwen4_chat,
-    format_qwen4_chat_with_options, gpt2_byte_to_char, gpt2_bytes_to_unicode, gpt2_char_to_byte,
-    gpt2_unicode_to_bytes, quantize_row, strip_qwen4_thinking, ChatFormatOptions, ChatMessage,
-    GgmlType, GgufArray, GgufBuilder, GgufFile, GgufValue, LoopyPack, MiniGemma4AssistantSpec,
-    MiniGemma4MoeSpec, MiniQwen4Spec, PackedLayout, Tokenizer, TokenizerKind,
-    LOOPY_PACK_PAGE_ALIGN,
+    dequantize_row_q6_k, dequantize_row_q8_0, dot_row_f32, f8_e4m3_to_fp32, format_gemma4_chat,
+    format_inkling2_chat, format_inkling2_chat_with_effort, format_qwen4_chat,
+    format_qwen4_chat_with_options, fp32_to_ue4m3, gpt2_byte_to_char, gpt2_bytes_to_unicode,
+    gpt2_char_to_byte, gpt2_unicode_to_bytes, inkling2_effort_from_name, quantize_row,
+    quantize_row_f8_e4m3, quantize_row_iq4_nl, quantize_row_nvfp4, split_inkling2_response,
+    strip_inkling2_thinking, strip_qwen4_thinking, ue4m3_to_fp32_half, ChatFormatOptions,
+    ChatMessage, ChatRole, GgmlType, GgufArray, GgufBuilder, GgufFile, GgufValue, LoopyPack,
+    MiniGemma4AssistantSpec, MiniGemma4MoeSpec, MiniInkling2Spec, MiniQwen4Spec, PackedLayout,
+    Tokenizer,
+    TokenizerKind, INKLING2_DEFAULT_REASONING_EFFORT, KVALUES_IQ4NL, LOOPY_PACK_PAGE_ALIGN,
 };
-use crate::tokenizer::for_each_qwen4_chunk;
+use crate::iq_grids::{IQ2XXS_GRID, KSIGNS_IQ2XS};
+use crate::tokenizer::{for_each_gpt4o_chunk, for_each_qwen4_chunk};
 
 #[test]
 fn test_q4_0_exact_nibble_order() {
@@ -187,6 +194,200 @@ fn test_mxfp4_exact_against_ggml_reference() {
     assert_eq!(out[0], 1.0);
     assert_eq!(out[1], 0.0);
     assert_eq!(out[16], 2.0);
+}
+
+#[test]
+fn test_ue4m3_and_f8_e4m3_codes() {
+    // UE4M3 scale: 4 exponent bits (bias 7), 3 mantissa bits, result halved.
+    assert_eq!(ue4m3_to_fp32_half(0x00), 0.0);
+    assert_eq!(ue4m3_to_fp32_half(0x7F), 0.0);
+    assert_eq!(ue4m3_to_fp32_half(0x38), 0.5); // 1.0
+    assert_eq!(ue4m3_to_fp32_half(0x3C), 0.75); // 1.5
+    assert_eq!(ue4m3_to_fp32_half(0x40), 1.0); // 2.0
+    assert_eq!(ue4m3_to_fp32_half(0x7E), 224.0); // 448, the largest scale
+    assert_eq!(ue4m3_to_fp32_half(0x08), 1.0 / 128.0); // smallest normal, 2^-6
+    assert_eq!(ue4m3_to_fp32_half(0x01), 1.0 / 1024.0); // subnormal 1 * 2^-9
+    assert_eq!(ue4m3_to_fp32_half(0x07), 7.0 / 1024.0); // subnormal 7 * 2^-9
+    assert_eq!(ue4m3_to_fp32_half(0xB8), 0.5); // bit 7 is ignored
+
+    // Encoder: exact codes, round half up into the next exponent, clamps and subnormals.
+    assert_eq!(fp32_to_ue4m3(0.0), 0);
+    assert_eq!(fp32_to_ue4m3(-1.0), 0);
+    assert_eq!(fp32_to_ue4m3(f32::NAN), 0);
+    assert_eq!(fp32_to_ue4m3(1.0), 0x38);
+    assert_eq!(fp32_to_ue4m3(1.5), 0x3C);
+    assert_eq!(fp32_to_ue4m3(1.0625), 0x39);
+    assert_eq!(fp32_to_ue4m3(1.9375), 0x40);
+    assert_eq!(fp32_to_ue4m3(448.0), 0x7E);
+    assert_eq!(fp32_to_ue4m3(1.0e6), 0x7E);
+    assert_eq!(fp32_to_ue4m3(3.0 / 512.0), 0x03);
+    assert_eq!(fp32_to_ue4m3(1.0 / 128.0), 0x04);
+    assert_eq!(fp32_to_ue4m3(1.0e-6), 0);
+    for code in 1u8..0x78 {
+        let v = 2.0 * ue4m3_to_fp32_half(code);
+        assert_eq!(fp32_to_ue4m3(v), code, "code {code:#x}");
+    }
+    for code in 0x78u8..0x7F {
+        assert_eq!(fp32_to_ue4m3(2.0 * ue4m3_to_fp32_half(code)), 0x7E, "code {code:#x}");
+    }
+
+    // F8_E4M3 element: sign bit, same exponent and mantissa layout, no halving.
+    assert_eq!(f8_e4m3_to_fp32(0x00), 0.0);
+    assert!(f8_e4m3_to_fp32(0x80) == 0.0 && f8_e4m3_to_fp32(0x80).is_sign_negative());
+    assert_eq!(f8_e4m3_to_fp32(0x38), 1.0);
+    assert_eq!(f8_e4m3_to_fp32(0xB8), -1.0);
+    assert_eq!(f8_e4m3_to_fp32(0x3C), 1.5);
+    assert_eq!(f8_e4m3_to_fp32(0x40), 2.0);
+    assert_eq!(f8_e4m3_to_fp32(0x01), 1.0 / 512.0);
+    assert_eq!(f8_e4m3_to_fp32(0x87), -7.0 / 512.0);
+    assert_eq!(f8_e4m3_to_fp32(0x08), 1.0 / 64.0);
+    assert_eq!(f8_e4m3_to_fp32(0x7E), 448.0);
+    assert_eq!(f8_e4m3_to_fp32(0xFE), -448.0);
+    assert!(f8_e4m3_to_fp32(0x7F).is_nan());
+    assert!(f8_e4m3_to_fp32(0xFF).is_nan());
+
+    let vals = [1.0f32, -1.5, 448.0, 0.0, -1.0 / 512.0, 2.0, -448.0, 7.0 / 512.0];
+    let q = quantize_row_f8_e4m3(&vals);
+    assert_eq!(q, vec![0x38, 0xBC, 0x7E, 0x00, 0x81, 0x40, 0xFE, 0x07]);
+    let mut dq = vec![0.0f32; vals.len()];
+    dequantize_row_f8_e4m3(&q, &mut dq).unwrap();
+    assert_eq!(dq.as_slice(), &vals);
+    let x: Vec<f32> = (0..vals.len()).map(|i| 0.25 * i as f32 - 1.0).collect();
+    let want: f32 = vals.iter().zip(&x).map(|(a, b)| a * b).sum();
+    assert_eq!(dot_row_f32(GgmlType::F8_E4M3, &q, &x).unwrap(), want);
+}
+
+#[test]
+fn test_nvfp4_exact_against_ggml_reference() {
+    assert_eq!(GgmlType::NVFP4.block_size(), 64);
+    assert_eq!(GgmlType::NVFP4.type_size(), 36);
+    let mut blk = vec![0u8; 36];
+    blk[0] = 0x38;
+    blk[1] = 0x40;
+    blk[2] = 0x3C;
+    blk[3] = 0x00;
+    for j in 0..8u8 {
+        blk[4 + j as usize] = j | ((15 - j) << 4);
+        blk[12 + j as usize] = (8 + j) | ((7 - j) << 4);
+        blk[20 + j as usize] = 0x7F;
+        blk[28 + j as usize] = 0x77;
+    }
+    let mut out = vec![1.0f32; 64];
+    dequantize_row_nvfp4(&blk, &mut out).unwrap();
+    #[rustfmt::skip]
+    let expected: [f32; 64] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0,
+        0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+        12.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.0, 0.0,
+        -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0,
+        9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    assert_eq!(out.as_slice(), &expected);
+
+    let mut out2 = vec![0.0f32; 64];
+    dequantize_row(GgmlType::NVFP4, &blk, &mut out2).unwrap();
+    assert_eq!(out2, out);
+
+    let q = quantize_row_nvfp4(&expected).unwrap();
+    assert_eq!(q.len(), 36);
+    assert_eq!(&q[..4], &[0x38, 0x40, 0x3C, 0x00]);
+    let mut back = vec![0.0f32; 64];
+    dequantize_row_nvfp4(&q, &mut back).unwrap();
+    assert_eq!(back.as_slice(), &expected);
+
+    assert!(dequantize_row_nvfp4(&blk[..35], &mut out).is_err());
+    assert!(dequantize_row_nvfp4(&blk, &mut out[..32]).is_err());
+    assert!(quantize_row_nvfp4(&expected[..48]).is_err());
+}
+
+#[test]
+fn test_nvfp4_roundtrip_and_dot_row_f32() {
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.013).collect();
+    let w: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.17).sin() * 1.5).collect();
+
+    let q = quantize_row(GgmlType::NVFP4, &w).unwrap();
+    assert_eq!(q.len(), 4 * 36);
+    let mut dq = vec![0.0f32; 256];
+    dequantize_row(GgmlType::NVFP4, &q, &mut dq).unwrap();
+
+    for (s, (wb, db)) in w.chunks(16).zip(dq.chunks(16)).enumerate() {
+        let amax = wb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (a, b) in wb.iter().zip(db) {
+            assert!((a - b).abs() <= amax * 0.2, "sub-block {s}: {a} vs {b}, amax {amax}");
+        }
+    }
+
+    let ref_dot: f32 = dq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+    let fast_dot = dot_row_f32(GgmlType::NVFP4, &q, &x).unwrap();
+    assert!(
+        (ref_dot - fast_dot).abs() < 1e-4,
+        "NVFP4 dot mismatch: ref={ref_dot} fast={fast_dot}"
+    );
+
+    let q2 = quantize_row(GgmlType::NVFP4, &dq).unwrap();
+    let mut dq2 = vec![0.0f32; 256];
+    dequantize_row(GgmlType::NVFP4, &q2, &mut dq2).unwrap();
+    assert_eq!(dq2, dq);
+}
+
+#[test]
+fn test_iq2_xxs_and_iq4_nl_exact_and_dot_row_f32() {
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32) - 120.0) * 0.017).collect();
+
+    // IQ4_NL exact layout: d = 0.5, nibbles j and 15 - j
+    assert_eq!(GgmlType::IQ4_NL.block_size(), 32);
+    assert_eq!(GgmlType::IQ4_NL.type_size(), 18);
+    let mut iq4_blk = Vec::with_capacity(18);
+    iq4_blk.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+    for j in 0..16u8 {
+        iq4_blk.push(j | ((15 - j) << 4));
+    }
+    let mut iq4_out = vec![0.0f32; 32];
+    dequantize_row_iq4_nl(&iq4_blk, &mut iq4_out).unwrap();
+    for j in 0..16 {
+        assert_eq!(iq4_out[j], 0.5 * KVALUES_IQ4NL[j] as f32);
+        assert_eq!(iq4_out[j + 16], 0.5 * KVALUES_IQ4NL[15 - j] as f32);
+    }
+    let iq4_w: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.23).sin() * 2.0).collect();
+    let iq4_q = quantize_row_iq4_nl(&iq4_w).unwrap();
+    let mut iq4_dq = vec![0.0f32; 256];
+    dequantize_row(GgmlType::IQ4_NL, &iq4_q, &mut iq4_dq).unwrap();
+    let want_iq4: f32 = iq4_dq.iter().zip(&x).map(|(a, b)| a * b).sum();
+    let got_iq4 = dot_row_f32(GgmlType::IQ4_NL, &iq4_q, &x).unwrap();
+    assert!((want_iq4 - got_iq4).abs() < 1e-4, "IQ4_NL dot {want_iq4} vs {got_iq4}");
+
+    // IQ2_XXS exact layout: 66 bytes / 256 elements
+    assert_eq!(GgmlType::IQ2_XXS.block_size(), 256);
+    assert_eq!(GgmlType::IQ2_XXS.type_size(), 66);
+    let mut xx_blk = vec![0u8; 66];
+    xx_blk[0..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+    for ib32 in 0..8usize {
+        for l in 0..4usize {
+            xx_blk[2 + ib32 * 8 + l] = ((ib32 * 29 + l * 13) & 0xFF) as u8;
+        }
+        let aux1 = ((ib32 as u32 & 15) << 28)
+            | ((ib32 as u32 * 17) & 127)
+            | (((ib32 as u32 * 31 + 5) & 127) << 7)
+            | (((ib32 as u32 * 43 + 11) & 127) << 14)
+            | (((ib32 as u32 * 59 + 19) & 127) << 21);
+        xx_blk[2 + ib32 * 8 + 4..2 + ib32 * 8 + 8].copy_from_slice(&aux1.to_le_bytes());
+    }
+    let mut xx_out = vec![0.0f32; 256];
+    dequantize_row_iq2_xxs(&xx_blk, &mut xx_out).unwrap();
+    // Verify group 0, sub-group 0 against IQ2XXS_GRID and KSIGNS_IQ2XS
+    let db0 = 0.25f32 * (0.5 + 0.0) * 0.25f32;
+    let grid0 = IQ2XXS_GRID[0].to_le_bytes();
+    let signs0 = KSIGNS_IQ2XS[0];
+    for j in 0..8 {
+        let expect = db0 * grid0[j] as f32 * if signs0 & (1 << j) != 0 { -1.0 } else { 1.0 };
+        assert_eq!(xx_out[j], expect);
+    }
+    let want_xx: f32 = xx_out.iter().zip(&x).map(|(a, b)| a * b).sum();
+    let got_xx = dot_row_f32(GgmlType::IQ2_XXS, &xx_blk, &x).unwrap();
+    assert!((want_xx - got_xx).abs() < 1e-5, "IQ2_XXS dot {want_xx} vs {got_xx}");
 }
 
 #[test]
@@ -977,4 +1178,571 @@ fn test_qwen4_pack_layouts_roundtrip_bit_exact() {
     let mini_pack = LoopyPack::from_bytes(LoopyPack::build_to_bytes(&mini_gguf).unwrap()).unwrap();
     assert!(mini_pack.entry("per_layer_token_embd.weight").is_none());
     assert!(mini_pack.entry("token_embd.weight").is_some());
+}
+
+#[test]
+fn test_inkling2_pack_layouts_roundtrip_bit_exact() {
+    fn tile_fixture_blocks(stem: &str, total_bytes: usize) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ggml_dequant")
+            .join(format!("{stem}_model.blocks"));
+        let src = std::fs::read(path).expect("model fixture blocks");
+        let mut out = Vec::with_capacity(total_bytes);
+        while out.len() < total_bytes {
+            let take = (total_bytes - out.len()).min(src.len());
+            out.extend_from_slice(&src[..take]);
+        }
+        out
+    }
+
+    fn bf16_exact_f32_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sign = ((s >> 63) as u32) << 31;
+            let exp = (120u32 + (((s >> 56) as u32) & 0x0F)) << 23;
+            let mant = (((s >> 48) as u32) & 0x7F) << 16;
+            out.extend_from_slice(&(sign | exp | mant).to_le_bytes());
+        }
+        out
+    }
+
+    fn assert_bits_eq(got: &[f32], want: &[f32], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "{ctx}[{i}]: {g} != {w}");
+        }
+    }
+
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "inkling2_loop")
+        .kv_u32("inkling2_loop.embedding_length", 256);
+
+    let router_bytes = bf16_exact_f32_bytes(256 * 8, 1);
+    let cd_bf16 = bf16_exact_f32_bytes(512 * 4, 2);
+    let cg_bf16 = bf16_exact_f32_bytes(4 * 256, 3);
+    let cf_bf16 = bf16_exact_f32_bytes(4 * 256, 4);
+    let msg_q_f32: Vec<u8> = (0..(4 * 256))
+        .flat_map(|i| ((i as f32) * 0.1234567 + 0.0001).to_le_bytes())
+        .collect();
+    let cd_f32: Vec<u8> = (0..(512 * 4))
+        .flat_map(|i| ((i as f32) * 0.013579 + 0.0001).to_le_bytes())
+        .collect();
+
+    b.add_raw_tensor("blk.0.ffn_gate_inp.weight", &[256, 8], GgmlType::F32, router_bytes);
+    b.add_raw_tensor("blk.0.loop_q_ctrl_down.weight", &[512, 4], GgmlType::F32, cd_bf16);
+    b.add_raw_tensor("blk.0.loop_q_ctrl_gain.weight", &[4, 256], GgmlType::F32, cg_bf16);
+    b.add_raw_tensor("blk.0.loop_q_ctrl_forget.weight", &[4, 256], GgmlType::F32, cf_bf16);
+    b.add_raw_tensor("blk.0.loop_msg_query.weight", &[4, 256], GgmlType::F32, msg_q_f32);
+    b.add_raw_tensor("blk.0.loop_k_ctrl_down.weight", &[512, 4], GgmlType::F32, cd_f32);
+
+    let gu_types = [
+        (0usize, GgmlType::IQ2_XXS, "iq2_xxs"),
+        (1usize, GgmlType::IQ2_XS, "iq2_xs"),
+        (2usize, GgmlType::IQ2_S, "iq2_s"),
+        (3usize, GgmlType::IQ3_XXS, "iq3_xxs"),
+    ];
+    let d_gu = 256usize;
+    let ff_gu = 4usize;
+    let ne_gu = 3usize;
+    for (layer, ty, stem) in gu_types {
+        let n_bytes = (d_gu / ty.block_size()) * ty.type_size() * (2 * ff_gu) * ne_gu;
+        b.add_raw_tensor(
+            &format!("blk.{layer}.ffn_gate_up_exps.weight"),
+            &[d_gu as u64, (2 * ff_gu) as u64, ne_gu as u64],
+            ty,
+            tile_fixture_blocks(stem, n_bytes),
+        );
+    }
+
+    // MoE down: ff = 1152 (not divisible by 256) with NVFP4 and IQ4_NL real fixtures.
+    let d_dn = 64usize;
+    let ff_dn = 1152usize;
+    let ne_dn = 2usize;
+    let nvfp4_bytes = (ff_dn / 64) * 36 * d_dn * ne_dn;
+    let iq4nl_bytes = (ff_dn / 32) * 18 * d_dn * ne_dn;
+    b.add_raw_tensor(
+        "blk.0.ffn_down_exps.weight",
+        &[ff_dn as u64, d_dn as u64, ne_dn as u64],
+        GgmlType::NVFP4,
+        tile_fixture_blocks("nvfp4", nvfp4_bytes),
+    );
+    b.add_raw_tensor(
+        "blk.1.ffn_down_exps.weight",
+        &[ff_dn as u64, d_dn as u64, ne_dn as u64],
+        GgmlType::IQ4_NL,
+        tile_fixture_blocks("iq4_nl", iq4nl_bytes),
+    );
+    let scale0: Vec<u8> = [0.25f32, 0.5f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    b.add_raw_tensor("blk.0.ffn_down_exps.scale", &[2], GgmlType::F32, scale0);
+
+    let gguf = GgufFile::from_bytes(b.build()).unwrap();
+    let pack = LoopyPack::from_bytes(LoopyPack::build_to_bytes(&gguf).unwrap()).unwrap();
+
+    for (name, exp_trans) in [
+        ("blk.0.ffn_gate_inp.weight", false),
+        ("blk.0.loop_q_ctrl_down.weight", false),
+        ("blk.0.loop_q_ctrl_gain.weight", true),
+        ("blk.0.loop_q_ctrl_forget.weight", true),
+    ] {
+        assert!(
+            matches!(
+                pack.entry(name).unwrap().layout,
+                PackedLayout::Inkling2Bf16Mat { transposed, .. } if transposed == exp_trans
+            ),
+            "{name} expected Inkling2Bf16Mat(transposed={exp_trans})"
+        );
+        assert_bits_eq(
+            &pack.dequantize_entry_to_f32(name).unwrap(),
+            &gguf.dequantize_tensor(name).unwrap(),
+            name,
+        );
+    }
+
+    for name in [
+        "blk.0.loop_msg_query.weight",
+        "blk.0.loop_k_ctrl_down.weight",
+        "blk.0.ffn_down_exps.scale",
+    ] {
+        assert!(matches!(
+            pack.entry(name).unwrap().layout,
+            PackedLayout::Raw { ggml_type: GgmlType::F32, .. }
+        ));
+        assert_bits_eq(
+            &pack.dequantize_entry_to_f32(name).unwrap(),
+            &gguf.dequantize_tensor(name).unwrap(),
+            name,
+        );
+    }
+
+    for (layer, ty, _) in gu_types {
+        let entry = pack.entry(&format!("blk.{layer}.moe_gu_packed")).unwrap();
+        assert!(matches!(
+            entry.layout,
+            PackedLayout::Inkling2MoeGateUpPair { ggml_type, .. } if ggml_type == ty
+        ));
+        let raw_gu = gguf
+            .dequantize_tensor(&format!("blk.{layer}.ffn_gate_up_exps.weight"))
+            .unwrap();
+        let half_elems = ff_gu * d_gu;
+        for e in 0..ne_gu {
+            let (pg, pu) = pack.dequantize_inkling2_moe_gate_up_expert(layer, e).unwrap();
+            let base = e * 2 * half_elems;
+            assert_bits_eq(&pg, &raw_gu[base..base + half_elems], &format!("gu_g_l{layer}_e{e}"));
+            assert_bits_eq(
+                &pu,
+                &raw_gu[base + half_elems..base + 2 * half_elems],
+                &format!("gu_u_l{layer}_e{e}"),
+            );
+        }
+    }
+
+    assert!(matches!(
+        pack.entry("blk.0.moe_down_packed").unwrap().layout,
+        PackedLayout::Inkling2MoeDownNvfp4 { moe_ff: 1152, .. }
+    ));
+    assert!(matches!(
+        pack.entry("blk.1.moe_down_packed").unwrap().layout,
+        PackedLayout::Inkling2MoeDownIq4Nl { moe_ff: 1152, .. }
+    ));
+    for (layer, n_exp) in [(0usize, ne_dn), (1usize, ne_dn)] {
+        let raw_dn = gguf
+            .dequantize_tensor(&format!("blk.{layer}.ffn_down_exps.weight"))
+            .unwrap();
+        let mat_elems = d_dn * ff_dn;
+        for e in 0..n_exp {
+            let pdn = pack.dequantize_inkling2_moe_down_expert(layer, e).unwrap();
+            assert_bits_eq(
+                &pdn,
+                &raw_dn[e * mat_elems..(e + 1) * mat_elems],
+                &format!("dn_l{layer}_e{e}"),
+            );
+        }
+    }
+
+    // MiniInkling2Spec packs NVFP4 down layers cleanly and keeps Q8_0 layers Raw.
+    let mini_spec = MiniInkling2Spec::default();
+    let mini_gguf = GgufFile::from_bytes(build_mini_inkling2_gguf(&mini_spec)).unwrap();
+    let mini_pack = LoopyPack::from_bytes(LoopyPack::build_to_bytes(&mini_gguf).unwrap()).unwrap();
+    for layer in 0..mini_spec.nvfp4_expert_layers {
+        assert!(matches!(
+            mini_pack.entry(&format!("blk.{layer}.moe_down_packed")).unwrap().layout,
+            PackedLayout::Inkling2MoeDownNvfp4 { .. }
+        ));
+        let raw_dn = mini_gguf
+            .dequantize_tensor(&format!("blk.{layer}.ffn_down_exps.weight"))
+            .unwrap();
+        let mat_elems = mini_spec.hidden_size * mini_spec.expert_ff;
+        for e in 0..mini_spec.n_experts {
+            let pdn = mini_pack.dequantize_inkling2_moe_down_expert(layer, e).unwrap();
+            assert_bits_eq(
+                &pdn,
+                &raw_dn[e * mat_elems..(e + 1) * mat_elems],
+                &format!("mini_dn_l{layer}_e{e}"),
+            );
+        }
+    }
+    assert!(matches!(
+        mini_pack
+            .entry(&format!("blk.{}.ffn_down_exps.weight", mini_spec.nvfp4_expert_layers))
+            .unwrap()
+            .layout,
+        PackedLayout::Raw { ggml_type: GgmlType::Q8_0, .. }
+    ));
+}
+
+/// Maps the single-byte "collapsed" alphabet llama.cpp feeds to `std::regex` back to real text:
+/// 0xD0 other, 0xD1 number, 0xD2 uncased letter, 0xD3 punctuation, 0xD4 mark, 0xD5 symbol,
+/// 0xD6 upper case letter, 0xD7 lower case letter, 0x0B non-ASCII whitespace.
+fn gpt4o_collapsed_to_text(hex: &str) -> String {
+    let mut out = String::new();
+    for k in (0..hex.len()).step_by(2) {
+        let b = u8::from_str_radix(&hex[k..k + 2], 16).unwrap();
+        out.push(match b {
+            0xD0 => '\u{200B}',
+            0xD1 => '\u{0663}',
+            0xD2 => '中',
+            0xD3 => '。',
+            0xD4 => '\u{0301}',
+            0xD5 => '€',
+            0xD6 => 'É',
+            0xD7 => 'é',
+            0x0B => '\u{00A0}',
+            b => b as char,
+        });
+    }
+    out
+}
+
+const GPT4O_STD_REGEX_VECTORS: &[&str] = &[
+    "0a4c425a2f4d6c74d2:1,3,5",
+    "d1205f7ad362:1,2,1,2",
+    "d239415a7a546d74d0:1,1,3,3,1",
+    "2d76d14d736c2f2745:2,1,3,2,1",
+    "737345:2,1",
+    "453120d4:1,1,2",
+    "2e545f314c2061d1212c:2,1,1,1,2,1,2",
+    "2e5f207454392d52d2422e:2,2,1,1,3,1,1",
+    "0dd06c4453:1,2,2",
+    "74526456416561d0:1,2,4,1",
+    "27d15f44d5656dd05676:1,1,2,3,3",
+    "d62d5f0ad620452e422f:1,3,1,2,2,1",
+    "42d131625f:1,2,1,1",
+    "d27a6cd720644453657674:4,2,5",
+    "0d5ad3522dd0393973d57a:1,1,2,2,2,1,2",
+    "727673274c42d420:3,4,1",
+    "2fd35f52d121:3,1,1,1",
+    "52d25f2d:2,2",
+    "650b4d0b54452d452d:1,2,3,2,1",
+    "2072730d530b74454d090b62:3,1,1,2,2,1,2",
+    "2f:1",
+    "5fd3d3720a440a4d:3,1,1,1,1,1",
+    "656554:2,1",
+    "44642e:2,1",
+    "6121d45f540b76760a20:1,2,2,3,1,1",
+    "4d61:2",
+    "743909:1,1,1",
+    "5221d20a5f744454:1,2,1,2,2",
+    "0d44d62e2c21d32f610b6c:1,2,5,1,2",
+    "7353620d64610b766462d2d0:1,2,1,2,5,1",
+    "d25220200b:1,1,3",
+    "d276:2",
+    "745f:1,1",
+    "d12e2f414d:1,2,2",
+    "425627:2,1",
+    "76:1",
+    "56d66d416d:3,2",
+    "560a092f200b205a:1,1,1,1,2,2",
+    "d6:1",
+    "6562727a2cd20b5a65:4,2,3",
+    "0b3109722e615a0921:1,1,2,2,1,1,1",
+    "74:1",
+    "546164d66145742ed45265:5,2,4",
+    "d6d4612cd5:3,2",
+    "d265:2",
+    "654476d22c0b204231:1,3,1,1,2,1",
+    "d4270944d06dd3d76c0a:1,1,2,2,3,1",
+    "31625a72d0:1,1,2,1",
+];
+
+#[test]
+fn test_gpt4o_pretokenizer_chunks() {
+    let split = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for_each_gpt4o_chunk(s, |c| out.push(c.to_string()));
+        out
+    };
+
+    assert_eq!(
+        split("don't I've we'LL he'D IT'S they'RE I'm"),
+        vec!["don't", " I've", " we'LL", " he'D", " IT'S", " they'RE", " I'm"]
+    );
+    assert_eq!(split("DON'T Stop"), vec!["DON'T", " Stop"]);
+    assert_eq!(split("hello, world!\n"), vec!["hello", ",", " world", "!\n"]);
+    assert_eq!(split("1234567"), vec!["123", "456", "7"]);
+    assert_eq!(split("   123"), vec!["  ", " ", "123"]);
+    assert_eq!(split("٣٤٥٦ ½"), vec!["٣٤٥", "٦", " ", "½"]);
+    assert_eq!(split("   \n\n  foo"), vec!["   \n\n", " ", " foo"]);
+    assert_eq!(split("foo  "), vec!["foo", "  "]);
+    assert_eq!(split("a + b"), vec!["a", " +", " b"]);
+    assert_eq!(split("a++b"), vec!["a", "++", "b"]);
+    assert_eq!(split("  .foo"), vec![" ", " .", "foo"]);
+    assert_eq!(split("\t.foo"), vec!["\t", ".foo"]);
+    assert_eq!(split("a\u{00A0}b \r\n\tc"), vec!["a", "\u{00A0}b", " \r\n", "\tc"]);
+    assert_eq!(
+        split("x = y/2;\n//done\n"),
+        vec!["x", " =", " y", "/", "2", ";\n//", "done", "\n"]
+    );
+    assert_eq!(
+        split("HTMLParser helloWorld XMLHttp"),
+        vec!["HTMLParser", " hello", "World", " XMLHttp"]
+    );
+    assert_eq!(
+        split("café e\u{0301} 你好42"),
+        vec!["café", " e\u{0301}", " 你好", "42"]
+    );
+    assert_eq!(split("ÉCOLE École COLÉ"), vec!["É", "COLE", " École", " COLÉ"]);
+    assert_eq!(split(""), Vec::<String>::new());
+
+    for line in GPT4O_STD_REGEX_VECTORS {
+        let (hex, lens) = line.split_once(':').unwrap();
+        let text = gpt4o_collapsed_to_text(hex);
+        let want: Vec<usize> = lens.split(',').map(|v| v.parse().unwrap()).collect();
+        let mut got = Vec::new();
+        for_each_gpt4o_chunk(&text, |c| got.push(c.chars().count()));
+        assert_eq!(got, want, "vector {hex} text {text:?}");
+        assert_eq!(split(&text).concat(), text);
+    }
+}
+
+#[test]
+fn test_inkling2_tokenizer_pretype() {
+    let mut tokens = Vec::new();
+    let mut ttypes = Vec::new();
+    for b in 0u8..=255u8 {
+        tokens.push(gpt2_byte_to_char(b).to_string());
+        ttypes.push(1i32);
+    }
+    let mut add = |tok: &str, ty: i32| -> u32 {
+        tokens.push(tok.to_string());
+        ttypes.push(ty);
+        (tokens.len() - 1) as u32
+    };
+    let pad_id = add("<|endoftext|>", 3);
+    let user_id = add("<|message_user|>", 3);
+    let text_id = add("<|content_text|>", 3);
+    let end_msg_id = add("<|end_message|>", 3);
+    let eos_id = add("<|content_model_end_sampling|>", 3);
+    let bos_id = add("<|begin_of_text|>", 3);
+    let dont_id = add("Ġdon't", 1);
+    let n123_id = add("123", 1);
+    let hi_id = add("hi", 1);
+
+    let build_tok = |pre: &str, add_bos: Option<bool>, bos: Option<u32>| {
+        let mut b = GgufBuilder::new()
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_str("tokenizer.ggml.pre", pre)
+            .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens.clone()))
+            .kv_array("tokenizer.ggml.token_type", GgufArray::I32(ttypes.clone()))
+            .kv_array(
+                "tokenizer.ggml.merges",
+                GgufArray::String(vec!["h i".to_string()]),
+            )
+            .kv_u32("tokenizer.ggml.eos_token_id", eos_id)
+            .kv_u32("tokenizer.ggml.padding_token_id", pad_id);
+        if let Some(v) = add_bos {
+            b = b.kv_bool("tokenizer.ggml.add_bos_token", v);
+        }
+        if let Some(v) = bos {
+            b = b.kv_u32("tokenizer.ggml.bos_token_id", v);
+        }
+        Tokenizer::from_gguf(&GgufFile::from_bytes(b.build()).unwrap()).unwrap()
+    };
+
+    let tok = build_tok("inkling2", None, None);
+    assert_eq!(tok.kind(), TokenizerKind::Gpt2Bpe);
+    assert_eq!(tok.pre_type(), Some("inkling2"));
+    assert!(tok.ignore_merges());
+    assert!(!tok.add_bos_token());
+    assert!(tok.is_stop_token(eos_id));
+    assert!(tok.is_eog_token(eos_id));
+    assert!(!tok.is_stop_token(end_msg_id));
+
+    assert!(!build_tok("inkling2", Some(true), None).add_bos_token());
+    assert!(build_tok("inkling2", Some(true), Some(bos_id)).add_bos_token());
+    assert!(!build_tok("inkling2", Some(false), Some(bos_id)).add_bos_token());
+    assert!(build_tok("qwen4", Some(true), None).add_bos_token());
+
+    let ids = tok.encode("hi don't", false).unwrap();
+    assert_eq!(ids, vec![hi_id, dont_id]);
+    assert_eq!(tok.decode(&ids, true).unwrap(), "hi don't");
+    let qwen = build_tok("qwen4", None, None);
+    assert!(!qwen.encode("hi don't", false).unwrap().contains(&dont_id));
+
+    assert_eq!(tok.encode("1234", false).unwrap(), vec![n123_id, b'4' as u32]);
+    assert_eq!(qwen.encode("1234", false).unwrap().len(), 4);
+
+    let prompt = "<|message_user|><|content_text|>hi 1234<|end_message|>";
+    let ids = tok.encode(prompt, tok.add_bos_token()).unwrap();
+    assert_eq!(tok.token_to_id("Ġ"), Some(b' ' as u32));
+    assert_eq!(
+        ids,
+        vec![user_id, text_id, hi_id, b' ' as u32, n123_id, b'4' as u32, end_msg_id]
+    );
+    assert_eq!(tok.decode(&ids, false).unwrap(), prompt);
+    assert_eq!(tok.decode(&ids, true).unwrap(), "hi 1234");
+    let raw = tok.encode_with_options("<|end_message|>", false, false).unwrap();
+    assert!(!raw.contains(&end_msg_id));
+    assert_eq!(tok.decode(&raw, true).unwrap(), "<|end_message|>");
+
+    let sample = "Hello 🚀 你好 café!\nÉCOLE x=1234567/2\r\n";
+    let ids = tok.encode(sample, false).unwrap();
+    assert_eq!(tok.decode(&ids, true).unwrap(), sample);
+    let mut stream = tok.stream_decoder(true);
+    let mut streamed = String::new();
+    for id in ids {
+        streamed.push_str(&stream.push(id));
+    }
+    streamed.push_str(&stream.finish());
+    assert_eq!(streamed, sample);
+}
+
+#[test]
+fn test_inkling2_chat_template_and_strip_thinking() {
+    let thinking = ChatFormatOptions {
+        add_generation_prompt: true,
+        enable_thinking: true,
+        include_bos_token: false,
+    };
+    let sys_user = vec![
+        ChatMessage::system("Be concise."),
+        ChatMessage::user("What is 2+2?"),
+    ];
+    assert_eq!(
+        format_inkling2_chat(&sys_user, thinking),
+        "<|message_system|><|content_text|>Be concise.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>What is 2+2?<|end_message|>"
+    );
+    assert_eq!(
+        format_inkling2_chat(&sys_user, ChatFormatOptions::default()),
+        "<|message_system|><|content_text|>Be concise.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+         <|message_user|><|content_text|>What is 2+2?<|end_message|>"
+    );
+    assert_eq!(
+        format_inkling2_chat(
+            &sys_user,
+            ChatFormatOptions { add_generation_prompt: false, ..thinking }
+        ),
+        format_inkling2_chat(&sys_user, thinking)
+    );
+
+    let multi = vec![
+        ChatMessage::system("Be concise."),
+        ChatMessage::user("What is 2+2?"),
+        ChatMessage::assistant(
+            "<|message_model|><|content_thinking|>2+2=4<|end_message|>\
+             <|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>",
+        ),
+        ChatMessage::user("And 3+3?"),
+    ];
+    assert_eq!(
+        format_inkling2_chat(&multi, thinking),
+        "<|message_system|><|content_text|>Be concise.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>What is 2+2?<|end_message|>\
+         <|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>\
+         <|message_user|><|content_text|>And 3+3?<|end_message|>"
+    );
+
+    let tool = vec![
+        ChatMessage::user("Weather?"),
+        ChatMessage::assistant("Checking."),
+        ChatMessage::new(ChatRole::Tool, "{\"temp\":21}"),
+        ChatMessage::user("Thanks"),
+    ];
+    assert_eq!(
+        format_inkling2_chat(&tool, thinking),
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>Weather?<|end_message|>\
+         <|message_model|><|content_text|>Checking.<|end_message|><|content_model_end_sampling|>\
+         <|message_tool|><|content_text|>{\"temp\":21}<|end_message|>\
+         <|message_user|><|content_text|>Thanks<|end_message|>"
+    );
+
+    let systems = vec![
+        ChatMessage::system("A"),
+        ChatMessage::new(ChatRole::Developer, "B"),
+        ChatMessage::user("Hi"),
+        ChatMessage::system("C"),
+    ];
+    assert_eq!(
+        format_inkling2_chat(&systems, thinking),
+        "<|message_system|><|content_text|>A<|end_message|>\
+         <|message_system|><|content_text|>B<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>Hi<|end_message|>\
+         <|message_system|><|content_text|>C<|end_message|>"
+    );
+    assert_eq!(
+        format_inkling2_chat(&[ChatMessage::system("Rules.")], thinking),
+        "<|message_system|><|content_text|>Rules.<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+    );
+    assert_eq!(
+        format_inkling2_chat(&[], thinking),
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+    );
+    assert_eq!(
+        format_inkling2_chat(&[ChatMessage::user("Hi"), ChatMessage::assistant("")], thinking),
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+         <|message_user|><|content_text|>Hi<|end_message|>\
+         <|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>"
+    );
+
+    let hi = [ChatMessage::user("Hi")];
+    let effort_line = |effort: f32| -> String {
+        let s = format_inkling2_chat_with_effort(&hi, effort);
+        let start = s.find("level: ").unwrap() + "level: ".len();
+        s[start..s.find("<|end_message|>").unwrap()].to_string()
+    };
+    assert_eq!(INKLING2_DEFAULT_REASONING_EFFORT, 0.9);
+    assert_eq!(effort_line(inkling2_effort_from_name("none").unwrap()), "0");
+    assert_eq!(effort_line(inkling2_effort_from_name("minimal").unwrap()), "0.1");
+    assert_eq!(effort_line(inkling2_effort_from_name("low").unwrap()), "0.2");
+    assert_eq!(effort_line(inkling2_effort_from_name(" medium ").unwrap()), "0.7");
+    assert_eq!(effort_line(inkling2_effort_from_name("high").unwrap()), "0.9");
+    assert_eq!(effort_line(inkling2_effort_from_name("xhigh").unwrap()), "0.99");
+    assert_eq!(effort_line(inkling2_effort_from_name("max").unwrap()), "0.99");
+    assert_eq!(inkling2_effort_from_name("extreme"), None);
+    assert_eq!(effort_line(0.5), "0.5");
+    assert_eq!(effort_line(0.25), "0.25");
+    assert_eq!(effort_line(5.0), "0.99");
+    assert_eq!(effort_line(-1.0), "0");
+    assert_eq!(effort_line(f32::NAN), "0.9");
+
+    let raw = "<|message_model|><|content_thinking|>step 1<|end_message|>\
+               <|message_model|><|content_thinking|> step 2<|end_message|>\
+               <|message_model|><|content_text|>Final <|end_message|>\
+               <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{}}<|end_message|>\
+               <|message_model|><|content_text|>answer<|end_message|><|content_model_end_sampling|>";
+    assert_eq!(
+        split_inkling2_response(raw),
+        ("step 1 step 2".to_string(), "Final answer".to_string())
+    );
+    assert_eq!(strip_inkling2_thinking(raw), "Final answer");
+    assert_eq!(
+        split_inkling2_response("<|message_model|><|content_thinking|>half a thou"),
+        ("half a thou".to_string(), String::new())
+    );
+    assert_eq!(
+        split_inkling2_response(
+            "<|message_model|><|content_thinking|>ok<|end_message|><|message_model|><|content_text|>par"
+        ),
+        ("ok".to_string(), "par".to_string())
+    );
+    assert_eq!(strip_inkling2_thinking("  plain answer\n"), "  plain answer\n");
+    assert_eq!(strip_inkling2_thinking(""), "");
 }

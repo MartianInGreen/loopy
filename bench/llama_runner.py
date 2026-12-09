@@ -64,6 +64,15 @@ def default_qwen4_path() -> Path:
     )
 
 
+def default_inkling2_path() -> Path:
+    return Path(
+        os.environ.get(
+            "LOOPY_INKLING2_MODEL",
+            Path.home() / ".cache/loopy/models/Inkling-2-Mini-NVFP4.gguf",
+        )
+    )
+
+
 def load_prompts(prompts_path: str | Path) -> list[dict[str, Any]]:
     with open(prompts_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -328,6 +337,21 @@ class LlamaServerSession:
                         str(self.draft_len),
                     ]
                 )
+        elif self.spec_mode == "draft-dspark":
+            if self.assistant_path is None or not self.assistant_path.exists():
+                raise FileNotFoundError(f"DSpark drafter GGUF not found: {self.assistant_path}")
+            cmd.extend(
+                [
+                    "--spec-type",
+                    "draft-dspark",
+                    "--model-draft",
+                    str(self.assistant_path),
+                    "--spec-draft-n-max",
+                    str(self.draft_len),
+                    "-ngld",
+                    str(self.ngl),
+                ]
+            )
         else:
             raise ValueError(f"Unsupported llama-server spec_mode: {self.spec_mode}")
         cmd.extend(self.extra_args)

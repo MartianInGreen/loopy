@@ -43,6 +43,7 @@ impl ProfileReport {
 pub struct CommandBatch<'a> {
     device: &'a MetalDevice,
     residency_set: Option<&'a ResidencySet>,
+    extra_residency: Option<&'a ResidencySet>,
     cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     start_instant: Instant,
@@ -79,6 +80,14 @@ impl<'a> CommandBatch<'a> {
     }
 
     #[inline]
+    pub fn add_residency_set(&mut self, set: &'a ResidencySet) {
+        self.extra_residency = Some(set);
+        if let Some(ref cb) = self.cb {
+            cb.useResidencySet(set.raw());
+        }
+    }
+
+    #[inline]
     pub fn is_concurrent(&self) -> bool {
         self.concurrent
     }
@@ -94,6 +103,7 @@ impl<'a> CommandBatch<'a> {
         Ok(Self {
             device,
             residency_set,
+            extra_residency: None,
             cb: Some(cb),
             enc: Some(enc),
             start_instant: Instant::now(),
@@ -278,6 +288,9 @@ impl<'a> CommandBatch<'a> {
             Some(stage_name),
             self.concurrent,
         )?;
+        if let Some(extra) = self.extra_residency {
+            cb.useResidencySet(extra.raw());
+        }
         self.cb = Some(cb);
         self.enc = Some(enc);
         self.start_instant = Instant::now();

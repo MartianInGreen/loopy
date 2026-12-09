@@ -1399,6 +1399,9 @@ pub fn execute(args: ServeArgs) -> anyhow::Result<()> {
         .map(str::to_string);
 
     let arch = detect_model_arch(&args.model)?;
+    if arch == ModelArch::Inkling2 {
+        anyhow::bail!(crate::common::INKLING2_METAL_WIP_MSG);
+    }
     let effective_parallel = if arch == ModelArch::Qwen4 {
         1
     } else {

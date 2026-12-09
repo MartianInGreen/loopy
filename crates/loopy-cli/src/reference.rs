@@ -20,6 +20,13 @@
 //!   run takes about 4.5 minutes on the 5090 (0.06 s per token, prompt tokens included).
 //!   `--accum f32` and `LOOPY_REF_KV_F16` are CPU-only.
 //! Both devices write the same JSON (plus a `device` field).
+//!
+//! Inkling 2 (`inkling2`, `inkling2_loop`) runs through `CpuInkling2Model` with the same prompt
+//! handling and the same JSON schema (`kind` is `inkling2_high_precision_reference`). It is CPU
+//! only and slow: one Inkling 2 Mini token is 48 layer visits and about 4.4 billion weight
+//! multiplies plus a 200K-row LM head, all read from the mapped file. `--device gpu` is rejected.
+//! When `--out` is left at its default the result goes to
+//! `bench/results/inkling2_f32_reference.json`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,7 +34,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Args, ValueEnum};
-use loopy_core::{set_ref_compute, CpuQwen4Model, CpuQwen4Snapshot, CpuQwen4State, ModelArch};
+use loopy_core::{
+    detect_architecture, set_ref_compute, CpuInkling2Model, CpuInkling2Snapshot, CpuInkling2State,
+    CpuQwen4Model, CpuQwen4Snapshot, CpuQwen4State, ModelArch,
+};
 use loopy_gguf::{GgufFile, Tokenizer};
 use serde_json::{json, Value};
 
@@ -50,12 +60,14 @@ impl RefDevice {
 
 #[derive(Debug, Args)]
 pub struct ReferenceArgs {
-    /// Path to the Qwen4 GGUF model.
+    /// Path to the Qwen4 or Inkling 2 GGUF model. Inkling 2 runs on the CPU only and is slow
+    /// (48 layer visits per token).
     #[arg(short = 'm', long)]
     pub model: PathBuf,
 
-    /// Prompt suite (same file and chat formatting as `loopy bench`).
-    #[arg(long, default_value = "bench/prompts_qwen4.json")]
+    /// Prompt suite (same file and chat formatting as `loopy bench`). Inkling 2 models default
+    /// to bench/prompts_inkling2.json when that file exists.
+    #[arg(long, default_value = DEFAULT_QWEN4_PROMPTS)]
     pub prompts_json: PathBuf,
 
     /// Generated tokens per prompt (defaults to each prompt's max_tokens, else 128).
@@ -67,7 +79,7 @@ pub struct ReferenceArgs {
     pub only: Vec<String>,
 
     /// Where to run: cpu (default) or gpu (CUDA f64 reference kernels, same arithmetic and the
-    /// same output format; see the module docs).
+    /// same output format; see the module docs). Inkling 2 supports cpu only.
     #[arg(long, value_enum, default_value = "cpu")]
     pub device: RefDevice,
 
@@ -97,10 +109,15 @@ pub struct ReferenceArgs {
     #[arg(long)]
     pub stop_at_eog: bool,
 
-    /// Output JSON path.
-    #[arg(long, default_value = "bench/results/qwen4_f32_reference.json")]
+    /// Output JSON path. Inkling 2 models default to bench/results/inkling2_f32_reference.json.
+    #[arg(long, default_value = DEFAULT_QWEN4_OUT)]
     pub out: PathBuf,
 }
+
+const DEFAULT_QWEN4_PROMPTS: &str = "bench/prompts_qwen4.json";
+const DEFAULT_INKLING2_PROMPTS: &str = "bench/prompts_inkling2.json";
+const DEFAULT_QWEN4_OUT: &str = "bench/results/qwen4_f32_reference.json";
+const DEFAULT_INKLING2_OUT: &str = "bench/results/inkling2_f32_reference.json";
 
 fn load_json_lenient(path: &str) -> anyhow::Result<Value> {
     let raw = std::fs::read_to_string(path)?;
@@ -207,6 +224,42 @@ impl RefBackend for CpuBackend {
     }
 }
 
+struct CpuInkling2Backend {
+    model: CpuInkling2Model,
+    state: CpuInkling2State,
+    snap: Option<CpuInkling2Snapshot>,
+}
+
+impl RefBackend for CpuInkling2Backend {
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.state.reset();
+        Ok(())
+    }
+
+    fn forward(&mut self, tok: u32, pos: usize, want_logits: bool) -> anyhow::Result<Vec<f32>> {
+        Ok(if want_logits {
+            self.model.forward_token(tok, pos, &mut self.state)?.logits
+        } else {
+            self.model.forward_token_no_logits(tok, pos, &mut self.state)?;
+            Vec::new()
+        })
+    }
+
+    fn snapshot(&mut self) -> anyhow::Result<()> {
+        self.snap = Some(self.state.snapshot());
+        Ok(())
+    }
+
+    fn restore(&mut self) -> anyhow::Result<()> {
+        let snap = self
+            .snap
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("restore without snapshot"))?;
+        self.state.restore(snap);
+        Ok(())
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 struct GpuBackend(loopy_cuda::GpuQwen4Ref);
 
@@ -252,7 +305,7 @@ fn gpu_backend(_gguf: Arc<GgufFile>, _max_ctx: usize) -> anyhow::Result<Box<dyn 
     anyhow::bail!("--device gpu needs the CUDA build (not available on macOS)")
 }
 
-pub fn execute(args: ReferenceArgs) -> anyhow::Result<()> {
+pub fn execute(mut args: ReferenceArgs) -> anyhow::Result<()> {
     let t_start = Instant::now();
     let threads = args.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -271,14 +324,35 @@ pub fn execute(args: ReferenceArgs) -> anyhow::Result<()> {
             "LOOPY_REF_KV_F16 is a CPU-only diagnostic"
         );
     }
-    set_ref_compute(threads, f64_accum);
-
     let gguf = Arc::new(GgufFile::open(&args.model)?);
+    let arch = detect_architecture(&gguf)?;
+    match arch {
+        ModelArch::Qwen4 => {}
+        ModelArch::Inkling2 => {
+            anyhow::ensure!(
+                args.device == RefDevice::Cpu,
+                "the Inkling 2 reference runs on the CPU only (no --device gpu yet)"
+            );
+            if args.out == PathBuf::from(DEFAULT_QWEN4_OUT) {
+                args.out = PathBuf::from(DEFAULT_INKLING2_OUT);
+            }
+            if args.prompts_json == PathBuf::from(DEFAULT_QWEN4_PROMPTS)
+                && PathBuf::from(DEFAULT_INKLING2_PROMPTS).exists()
+            {
+                args.prompts_json = PathBuf::from(DEFAULT_INKLING2_PROMPTS);
+            }
+        }
+        ModelArch::Gemma4 => {
+            anyhow::bail!("loopy reference supports Qwen4 and Inkling 2 models, not Gemma")
+        }
+    }
+    // Process-wide switch, set only after the arguments have been accepted.
+    set_ref_compute(threads, f64_accum);
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let eog: Vec<u32> = tokenizer.eog_token_ids().to_vec();
 
     let entries = load_prompts_file(&args.prompts_json)?;
-    let prepared = prepare_prompts(ModelArch::Qwen4, &tokenizer, &entries)?;
+    let prepared = prepare_prompts(arch, &tokenizer, &entries)?;
     let prepared: Vec<_> = prepared
         .into_iter()
         .filter(|p| args.only.is_empty() || args.only.contains(&p.entry.id))
@@ -289,6 +363,19 @@ pub fn execute(args: ReferenceArgs) -> anyhow::Result<()> {
     }
 
     let mut backend: Box<dyn RefBackend> = match args.device {
+        RefDevice::Cpu if arch == ModelArch::Inkling2 => {
+            let model = CpuInkling2Model::from_gguf(Arc::clone(&gguf))?;
+            let state = model.new_state();
+            eprintln!(
+                "[ref] Inkling 2 CPU reference: {} layer visits per token, expect seconds per token",
+                model.config().n_visits()
+            );
+            Box::new(CpuInkling2Backend {
+                model,
+                state,
+                snap: None,
+            })
+        }
         RefDevice::Cpu => {
             let model = CpuQwen4Model::from_gguf(Arc::clone(&gguf))?;
             let state = CpuQwen4State::new(model.config());
@@ -455,21 +542,26 @@ pub fn execute(args: ReferenceArgs) -> anyhow::Result<()> {
             }),
         );
         // Write after every prompt so a long run keeps partial results.
-        write_out(&args, threads, t_start.elapsed().as_secs_f64(), &prompts_out)?;
+        write_out(&args, arch, threads, t_start.elapsed().as_secs_f64(), &prompts_out)?;
     }
     let wall_s = t_start.elapsed().as_secs_f64();
-    write_out(&args, threads, wall_s, &prompts_out)?;
+    write_out(&args, arch, threads, wall_s, &prompts_out)?;
     eprintln!("[ref] wrote {} (wall time {wall_s:.1}s)", args.out.display());
     Ok(())
 }
 
 fn write_out(
     args: &ReferenceArgs,
+    arch: ModelArch,
     threads: usize,
     wall_s: f64,
     prompts: &serde_json::Map<String, Value>,
 ) -> anyhow::Result<()> {
     let method = match args.device {
+        RefDevice::Cpu if arch == ModelArch::Inkling2 => format!(
+            "CpuInkling2Model token by token; weights dequantized exactly to f32; matvec dot products accumulated in {}; f32 activations, f32 KV cache, f32 short-conv state, f32 attention softmax with relative bias and zero sink; .scale tensors applied, .input_scale ignored; greedy argmax with ties to the lower id",
+            args.accum
+        ),
         RefDevice::Cpu => format!(
             "CpuQwen4Model token by token; weights dequantized exactly to f32; matvec dot products accumulated in {}; f32 activations, f32 KV cache, f32 attention softmax, f32 Gated DeltaNet state; greedy argmax with ties to the lower id",
             args.accum
@@ -478,7 +570,11 @@ fn write_out(
     };
     let out = json!({
         "schema_version": 1,
-        "kind": "qwen4_high_precision_reference",
+        "kind": if arch == ModelArch::Inkling2 {
+            "inkling2_high_precision_reference"
+        } else {
+            "qwen4_high_precision_reference"
+        },
         "model": args.model.display().to_string(),
         "prompts_json": args.prompts_json.display().to_string(),
         "method": method,
@@ -622,5 +718,88 @@ pub(crate) fn print_reference_parity(v: &Value) {
             other => other.to_uppercase(),
         };
         println!("  {id:<15} {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopy_gguf::{build_mini_inkling2_gguf, MiniInkling2Spec};
+
+    /// Runs the Inkling 2 CPU reference end to end on a synthetic model and checks the JSON
+    /// against a direct greedy decode, then teacher-forces the reference's own tokens.
+    #[test]
+    fn inkling2_cpu_reference_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("loopy_ref_inkling2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("mini_inkling2.gguf");
+        std::fs::write(&model_path, build_mini_inkling2_gguf(&MiniInkling2Spec::default())).unwrap();
+        let prompts_path = dir.join("prompts.json");
+        std::fs::write(
+            &prompts_path,
+            r#"{"prompts":[{"id":"p1","prompt":"hello world, the world","chat_template":false,"max_tokens":5}]}"#,
+        )
+        .unwrap();
+        let out_path = dir.join("ref.json");
+
+        let args = |compare: Vec<String>, out: &std::path::Path| ReferenceArgs {
+            model: model_path.clone(),
+            prompts_json: prompts_path.clone(),
+            max_tokens: None,
+            only: Vec::new(),
+            device: RefDevice::Cpu,
+            threads: Some(1),
+            accum: "f32".to_string(),
+            topk: 3,
+            compare,
+            teacher_force: true,
+            stop_at_eog: false,
+            out: out.to_path_buf(),
+        };
+        execute(args(Vec::new(), &out_path)).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(v["kind"], "inkling2_high_precision_reference");
+        assert_eq!(v["device"], "cpu");
+        let p = &v["prompts"]["p1"];
+        let ids = |x: &Value| -> Vec<u32> {
+            x.as_array().unwrap().iter().map(|t| t.as_u64().unwrap() as u32).collect()
+        };
+        let prompt_ids = ids(&p["prompt_token_ids"]);
+        let tokens = ids(&p["token_ids"]);
+        assert!(prompt_ids.len() >= 2);
+        assert_eq!(tokens.len(), 5);
+        assert_eq!(p["steps"].as_array().unwrap().len(), 5);
+        assert_eq!(p["steps"][0]["top"].as_array().unwrap().len(), 3);
+
+        let gguf = Arc::new(GgufFile::open(&model_path).unwrap());
+        let model = CpuInkling2Model::from_gguf(gguf).unwrap();
+        let mut state = model.new_state();
+        let direct = model.generate_greedy(&prompt_ids, 5, &[], &mut state).unwrap();
+        assert_eq!(tokens, direct);
+
+        // Score the reference's own tokens: no divergence and full teacher-forced agreement.
+        let cmp_path = dir.join("self.json");
+        std::fs::write(
+            &cmp_path,
+            serde_json::to_string(&json!({"prompts": [{"id": "p1", "token_ids": tokens}]})).unwrap(),
+        )
+        .unwrap();
+        let out2 = dir.join("ref2.json");
+        execute(args(vec![format!("self={}", cmp_path.display())], &out2)).unwrap();
+        let v2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+        let c = &v2["prompts"]["p1"]["compare"]["self"];
+        assert!(c["first_divergence"].is_null());
+        assert_eq!(c["teacher_forced"]["agree"], 5);
+        assert_eq!(c["teacher_forced"]["steps"], 5);
+
+        // The GPU device is rejected for Inkling 2.
+        let mut gpu = args(Vec::new(), &out_path);
+        gpu.device = RefDevice::Gpu;
+        gpu.accum = "f64".to_string();
+        gpu.threads = Some(1);
+        let err = execute(gpu).unwrap_err().to_string();
+        assert!(err.contains("CPU only"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

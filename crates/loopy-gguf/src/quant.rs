@@ -2,7 +2,7 @@ use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgufError, Result};
-use crate::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
+use crate::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 
 /// Exact GGML tensor data type discriminants matching `enum ggml_type` in `ggml.h`.
 #[allow(non_camel_case_types)]
@@ -202,11 +202,15 @@ impl GgmlType {
                 | Self::Q4_K
                 | Self::Q5_K
                 | Self::Q6_K
+                | Self::IQ2_XXS
                 | Self::IQ2_XS
                 | Self::IQ2_S
                 | Self::IQ3_XXS
+                | Self::IQ4_NL
                 | Self::BF16
                 | Self::MXFP4
+                | Self::NVFP4
+                | Self::F8_E4M3
         )
     }
 
@@ -722,11 +726,135 @@ fn dequantize_block_iq3_xxs(blk: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Dequantizes one 256-element block of a type in `{Q5_K, IQ2_XS, IQ2_S, IQ3_XXS}`.
+/// IQ2_XXS: 66 bytes / 256 elements = `f16 d`, `u8 qs[64]`.
+/// Port of ggml `dequantize_row_iq2_xxs`.
+pub fn dequantize_row_iq2_xxs(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::IQ2_XXS, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 66..(b + 1) * 66];
+        dequantize_block_iq2_xxs(blk, &mut dst[b * 256..(b + 1) * 256]);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dequantize_block_iq2_xxs(blk: &[u8], out: &mut [f32]) {
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let qs = &blk[2..66];
+    for ib32 in 0..8 {
+        let aux0 = &qs[8 * ib32..8 * ib32 + 4];
+        let aux1 = u32::from_le_bytes([
+            qs[8 * ib32 + 4],
+            qs[8 * ib32 + 5],
+            qs[8 * ib32 + 6],
+            qs[8 * ib32 + 7],
+        ]);
+        let db = d * (0.5f32 + (aux1 >> 28) as f32) * 0.25f32;
+        for l in 0..4 {
+            let grid = IQ2XXS_GRID[aux0[l] as usize].to_le_bytes();
+            let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+            for j in 0..8 {
+                let v = db * grid[j] as f32;
+                out[ib32 * 32 + l * 8 + j] = if signs & kmask(j) != 0 { -v } else { v };
+            }
+        }
+    }
+}
+
+/// IQ4_NL: 18 bytes / 32 elements = `f16 d`, `u8 qs[16]` indexed into `KVALUES_IQ4NL`.
+/// Port of ggml `dequantize_row_iq4_nl`.
+pub fn dequantize_row_iq4_nl(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::IQ4_NL, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..18];
+        let out = &mut dst[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let byte = qs[j];
+            out[j] = d * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+            out[j + 16] = d * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Converts an unsigned E4M3 scale byte (4 exponent bits with bias 7, 3 mantissa bits) into
+/// half its value, matching `ggml_ue4m3_to_fp32`. The 0.5 factor pairs with the doubled E2M1
+/// table `KVALUES_MXFP4`. Bytes `0x00` and `0x7F` decode to zero and bit 7 is ignored.
+#[inline]
+pub fn ue4m3_to_fp32_half(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xF) as i32;
+    let man = (x & 0x7) as f32;
+    let raw = if exp == 0 {
+        man * (1.0 / 512.0)
+    } else {
+        (1.0 + man / 8.0) * 2.0f32.powi(exp - 7)
+    };
+    raw * 0.5
+}
+
+/// Decodes one OCP FP8 E4M3 byte (sign, 4 exponent bits with bias 7, 3 mantissa bits),
+/// matching `ggml_f8_e4m3_to_fp32`. `0x7F` and `0xFF` are NaN.
+#[inline]
+pub fn f8_e4m3_to_fp32(x: u8) -> f32 {
+    let ax = x & 0x7F;
+    if ax == 0x7F {
+        return f32::NAN;
+    }
+    let exp = ((ax >> 3) & 0xF) as u32;
+    let man = (ax & 0x7) as u32;
+    let value = if exp == 0 {
+        man as f32 * (1.0 / 512.0)
+    } else {
+        f32::from_bits(((exp + 120) << 23) | (man << 20))
+    };
+    f32::from_bits(value.to_bits() | (((x & 0x80) as u32) << 24))
+}
+
+/// Elements per NVFP4 block and per scaled sub-block.
+pub const NVFP4_BLOCK: usize = 64;
+pub const NVFP4_SUB_BLOCK: usize = 16;
+pub const NVFP4_BLOCK_BYTES: usize = 36;
+
+/// NVFP4: 36 bytes / 64 elements = `u8 d[4]` (UE4M3, one per 16-element sub-block), `u8 qs[32]`.
+/// In sub-block `s`, byte `j` holds element `j` in its low nibble and element `j + 8` in its
+/// high nibble. Values come from the doubled E2M1 table shared with MXFP4.
+pub fn dequantize_row_nvfp4(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let nb = validate_row_buffers(GgmlType::NVFP4, src.len(), dst.len())?;
+    for b in 0..nb {
+        let blk = &src[b * NVFP4_BLOCK_BYTES..(b + 1) * NVFP4_BLOCK_BYTES];
+        for s in 0..4 {
+            let d = ue4m3_to_fp32_half(blk[s]);
+            let out = &mut dst[b * 64 + s * 16..b * 64 + (s + 1) * 16];
+            for j in 0..8 {
+                let byte = blk[4 + s * 8 + j];
+                out[j] = (KVALUES_MXFP4[(byte & 0x0F) as usize] as f32) * d;
+                out[j + 8] = (KVALUES_MXFP4[(byte >> 4) as usize] as f32) * d;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// F8_E4M3: one byte per element.
+pub fn dequantize_row_f8_e4m3(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    validate_row_buffers(GgmlType::F8_E4M3, src.len(), dst.len())?;
+    for (o, &b) in dst.iter_mut().zip(src.iter()) {
+        *o = f8_e4m3_to_fp32(b);
+    }
+    Ok(())
+}
+
+/// Dequantizes one 256-element block of a type in `{Q5_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS}`.
 #[inline]
 fn dequantize_block_256(ty: GgmlType, blk: &[u8], out: &mut [f32]) {
     match ty {
         GgmlType::Q5_K => dequantize_block_q5_k(blk, out),
+        GgmlType::IQ2_XXS => dequantize_block_iq2_xxs(blk, out),
         GgmlType::IQ2_XS => dequantize_block_iq2_xs(blk, out),
         GgmlType::IQ2_S => dequantize_block_iq2_s(blk, out),
         GgmlType::IQ3_XXS => dequantize_block_iq3_xxs(blk, out),
@@ -748,10 +876,14 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q4_K => dequantize_row_q4_k(src, dst),
         GgmlType::Q5_K => dequantize_row_q5_k(src, dst),
         GgmlType::Q6_K => dequantize_row_q6_k(src, dst),
+        GgmlType::IQ2_XXS => dequantize_row_iq2_xxs(src, dst),
         GgmlType::IQ2_XS => dequantize_row_iq2_xs(src, dst),
         GgmlType::IQ2_S => dequantize_row_iq2_s(src, dst),
         GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(src, dst),
+        GgmlType::IQ4_NL => dequantize_row_iq4_nl(src, dst),
         GgmlType::MXFP4 => dequantize_row_mxfp4(src, dst),
+        GgmlType::NVFP4 => dequantize_row_nvfp4(src, dst),
+        GgmlType::F8_E4M3 => dequantize_row_f8_e4m3(src, dst),
         _ => Err(GgufError::UnsupportedQuantType(ty)),
     }
 }
@@ -1010,6 +1142,21 @@ pub fn dot_row_f32(ty: GgmlType, weight_row: &[u8], x: &[f32]) -> Result<f32> {
                 acc += d * sum_b;
             }
         }
+        GgmlType::IQ4_NL => {
+            for b in 0..nb {
+                let blk = &weight_row[b * 18..(b + 1) * 18];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let xv = &x[b * 32..(b + 1) * 32];
+                let mut sum_q = 0.0f32;
+                for j in 0..16 {
+                    let byte = blk[2 + j];
+                    let q0 = KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+                    let q1 = KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+                    sum_q += q0 * xv[j] + q1 * xv[j + 16];
+                }
+                acc += d * sum_q;
+            }
+        }
         GgmlType::MXFP4 => {
             for b in 0..nb {
                 let blk = &weight_row[b * 17..(b + 1) * 17];
@@ -1025,7 +1172,33 @@ pub fn dot_row_f32(ty: GgmlType, weight_row: &[u8], x: &[f32]) -> Result<f32> {
                 acc += d * sum_q;
             }
         }
-        GgmlType::Q5_K | GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS => {
+        GgmlType::NVFP4 => {
+            for b in 0..nb {
+                let blk = &weight_row[b * NVFP4_BLOCK_BYTES..(b + 1) * NVFP4_BLOCK_BYTES];
+                for s in 0..4 {
+                    let d = ue4m3_to_fp32_half(blk[s]);
+                    let xv = &x[b * 64 + s * 16..b * 64 + (s + 1) * 16];
+                    let mut sum_q = 0.0f32;
+                    for j in 0..8 {
+                        let byte = blk[4 + s * 8 + j];
+                        let q0 = KVALUES_MXFP4[(byte & 0x0F) as usize] as f32;
+                        let q1 = KVALUES_MXFP4[(byte >> 4) as usize] as f32;
+                        sum_q += q0 * xv[j] + q1 * xv[j + 8];
+                    }
+                    acc += d * sum_q;
+                }
+            }
+        }
+        GgmlType::F8_E4M3 => {
+            for (&w, &xv) in weight_row.iter().zip(x.iter()) {
+                acc += f8_e4m3_to_fp32(w) * xv;
+            }
+        }
+        GgmlType::Q5_K
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS => {
             // Dequantize one block exactly to f32, then dot it with x.
             let ts = ty.type_size();
             let mut w = [0.0f32; 256];
@@ -1387,6 +1560,142 @@ pub fn quantize_row_mxfp4(src: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Encodes a positive scale as UE4M3, matching `ggml_fp32_to_ue4m3`.
+pub fn fp32_to_ue4m3(x: f32) -> u8 {
+    if !(x > 0.0) {
+        return 0;
+    }
+    let x = x.min(448.0);
+    let bits = x.to_bits();
+    let fp32_exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let fp32_man = ((bits >> 20) & 0x7) as i32;
+    let mut exp = fp32_exp + 7;
+    if exp <= 0 {
+        let man = ((x * 512.0 + 0.5) as i32).min(7);
+        return if man < 1 { 0 } else { man as u8 };
+    }
+    if exp >= 15 {
+        return 0x7E;
+    }
+    let mut man = fp32_man + ((bits >> 19) & 1) as i32;
+    if man > 7 {
+        man = 0;
+        exp += 1;
+        if exp >= 15 {
+            return 0x7E;
+        }
+    }
+    ((exp << 3) | man) as u8
+}
+
+/// Reference NVFP4 quantizer for tests and synthetic GGUFs. Each 16-element sub-block gets
+/// the UE4M3 scale that maps its largest magnitude onto 12, then nearest-value nibbles.
+pub fn quantize_row_nvfp4(src: &[f32]) -> Result<Vec<u8>> {
+    if src.len() % NVFP4_BLOCK != 0 {
+        return Err(GgufError::BufferSizeMismatch(
+            "NVFP4 quantize length must be a multiple of 64".into(),
+        ));
+    }
+    let nb = src.len() / NVFP4_BLOCK;
+    let mut out = Vec::with_capacity(nb * NVFP4_BLOCK_BYTES);
+    for b in 0..nb {
+        let blk = &src[b * 64..(b + 1) * 64];
+        let mut scales = [0u8; 4];
+        let mut qs = [0u8; 32];
+        for s in 0..4 {
+            let sub = &blk[s * 16..(s + 1) * 16];
+            let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            // value = kvalue * 0.5 * ue4m3, so the full-range scale is amax / 6.
+            let code = fp32_to_ue4m3(amax / 6.0);
+            let d = ue4m3_to_fp32_half(code);
+            scales[s] = code;
+            let best_nibble = |val: f32| -> u8 {
+                let mut best_i = 0u8;
+                let mut best_err = f32::INFINITY;
+                for (idx, &kv) in KVALUES_MXFP4.iter().enumerate() {
+                    let err = ((kv as f32) * d - val).abs();
+                    if err < best_err {
+                        best_err = err;
+                        best_i = idx as u8;
+                    }
+                }
+                best_i
+            };
+            for j in 0..8 {
+                qs[s * 8 + j] = best_nibble(sub[j]) | (best_nibble(sub[j + 8]) << 4);
+            }
+        }
+        out.extend_from_slice(&scales);
+        out.extend_from_slice(&qs);
+    }
+    Ok(out)
+}
+
+/// Reference IQ4_NL quantizer for tests and synthetic GGUFs.
+pub fn quantize_row_iq4_nl(src: &[f32]) -> Result<Vec<u8>> {
+    if src.len() % 32 != 0 {
+        return Err(GgufError::BufferSizeMismatch(
+            "IQ4_NL quantize length must be a multiple of 32".into(),
+        ));
+    }
+    let nb = src.len() / 32;
+    let mut out = Vec::with_capacity(nb * 18);
+    for b in 0..nb {
+        let blk = &src[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut max_signed = 0.0f32;
+        for &v in blk {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+                max_signed = v;
+            }
+        }
+        let d = max_signed / -127.0;
+        let df = f16::from_f32(d);
+        let d_use = df.to_f32();
+        out.extend_from_slice(&df.to_le_bytes());
+        let best_nibble = |val: f32| -> u8 {
+            let mut best_i = 0u8;
+            let mut best_err = f32::INFINITY;
+            for (idx, &kv) in KVALUES_IQ4NL.iter().enumerate() {
+                let err = ((kv as f32) * d_use - val).abs();
+                if err < best_err {
+                    best_err = err;
+                    best_i = idx as u8;
+                }
+            }
+            best_i
+        };
+        for j in 0..16 {
+            out.push(best_nibble(blk[j]) | (best_nibble(blk[j + 16]) << 4));
+        }
+    }
+    Ok(out)
+}
+
+/// Reference F8_E4M3 quantizer (nearest representable value, ties to the smaller code).
+pub fn quantize_row_f8_e4m3(src: &[f32]) -> Vec<u8> {
+    src.iter()
+        .map(|&v| {
+            let mut best = 0u8;
+            let mut best_err = f32::INFINITY;
+            for code in 0u8..0x7F {
+                let err = (f8_e4m3_to_fp32(code) - v.abs()).abs();
+                if err < best_err {
+                    best_err = err;
+                    best = code;
+                }
+            }
+            if v.is_sign_negative() && best != 0 {
+                best | 0x80
+            } else {
+                best
+            }
+        })
+        .collect()
+}
+
 pub fn quantize_row(ty: GgmlType, src: &[f32]) -> Result<Vec<u8>> {
     match ty {
         GgmlType::F32 => {
@@ -1404,7 +1713,10 @@ pub fn quantize_row(ty: GgmlType, src: &[f32]) -> Result<Vec<u8>> {
         GgmlType::Q8_0 => quantize_row_q8_0(src),
         GgmlType::Q4_K => quantize_row_q4_k(src),
         GgmlType::Q6_K => quantize_row_q6_k(src),
+        GgmlType::IQ4_NL => quantize_row_iq4_nl(src),
         GgmlType::MXFP4 => quantize_row_mxfp4(src),
+        GgmlType::NVFP4 => quantize_row_nvfp4(src),
+        GgmlType::F8_E4M3 => Ok(quantize_row_f8_e4m3(src)),
         _ => Err(GgufError::UnsupportedQuantType(ty)),
     }
 }

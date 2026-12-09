@@ -175,6 +175,7 @@ def format_parity_label(p: dict[str, Any]) -> str:
 
 
 DEFAULT_PRECISION_REFERENCE = REPO_ROOT / "bench/results/qwen4_f32_reference.json"
+INKLING2_PRECISION_REFERENCE = REPO_ROOT / "bench/results/inkling2_f32_reference.json"
 # A reference step whose top-1 minus top-2 logit gap is below this counts as a near-tie:
 # an engine that picks the runner-up there is within ordinary fp16/int8 rounding noise.
 DEFAULT_NEAR_TIE = 0.25
@@ -1032,7 +1033,10 @@ def attach_precision_reference(
 def rescore(args: argparse.Namespace) -> int:
     with open(args.rescore, "r", encoding="utf-8") as f:
         summary = json.load(f)
-    ref = load_precision_reference(args.precision_reference, Path(summary.get("model", "")))
+    ref_path = args.precision_reference
+    if "inkling" in Path(summary.get("model", "")).name.lower() and ref_path == DEFAULT_PRECISION_REFERENCE:
+        ref_path = INKLING2_PRECISION_REFERENCE
+    ref = load_precision_reference(ref_path, Path(summary.get("model", "")))
     if ref is None:
         print("no usable precision reference; nothing to rescore", file=sys.stderr)
         return 1
@@ -1206,6 +1210,9 @@ def main() -> int:
     model_name_lower = args.model.name.lower()
     is_gemma_model = "gemma" in model_name_lower
     is_qwen4_model = "qwen4" in model_name_lower
+    is_inkling2_model = "inkling" in model_name_lower
+    if is_inkling2_model and args.precision_reference == DEFAULT_PRECISION_REFERENCE:
+        args.precision_reference = INKLING2_PRECISION_REFERENCE
 
     builtin_mtp = bool(args.builtin_mtp or (is_qwen4_model and args.assistant is None))
     assistant_path: Path | None = args.assistant

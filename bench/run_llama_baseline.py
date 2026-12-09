@@ -64,6 +64,12 @@ def main() -> int:
         action="store_true",
         help="Run draft-mtp from the model's own nextn layers (Qwen4) instead of an --assistant GGUF",
     )
+    parser.add_argument(
+        "--dspark",
+        type=Path,
+        default=None,
+        help="DSpark drafter GGUF (Inkling 2): also run llama-server with --spec-type draft-dspark",
+    )
     parser.add_argument("--skip-bench", action="store_true")
     parser.add_argument("--skip-mtp", action="store_true")
     parser.add_argument("--skip-ngram", action="store_true")
@@ -173,6 +179,8 @@ def main() -> int:
         modes_to_run.append("ngram-simple")
     if not args.skip_mtp and (args.builtin_mtp or args.assistant.exists()):
         modes_to_run.append("draft-mtp")
+    if args.dspark is not None:
+        modes_to_run.append("draft-dspark")
 
     modes_out: dict[str, Any] = {}
     reference_prompts: dict[str, Any] = {
@@ -188,7 +196,11 @@ def main() -> int:
         mode_runs: dict[str, list[dict[str, Any]]] = {}
         with LlamaServerSession(
             model_path=args.model,
-            assistant_path=args.assistant if (mode == "draft-mtp" and not args.builtin_mtp) else None,
+            assistant_path=(
+                args.dspark
+                if mode == "draft-dspark"
+                else args.assistant if (mode == "draft-mtp" and not args.builtin_mtp) else None
+            ),
             spec_mode=mode,
             draft_len=args.draft_len,
             ctx_size=args.ctx_size,
@@ -254,6 +266,7 @@ def main() -> int:
         "llama_version": llama_ver,
         "model": str(args.model),
         "assistant_model": "builtin" if args.builtin_mtp else (str(args.assistant) if args.assistant.exists() else None),
+        "dspark_model": str(args.dspark) if args.dspark is not None else None,
         "draft_len": args.draft_len,
         "ctx_size": args.ctx_size,
         "synthetic": synthetic,

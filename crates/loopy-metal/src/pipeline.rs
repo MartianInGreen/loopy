@@ -26,10 +26,13 @@ pub enum QuantType {
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
+    IQ2XXS = 16,
     IQ2XS = 17,
     IQ3XXS = 18,
+    IQ4NL = 20,
     IQ2S = 22,
     BF16 = 30,
+    NVFP4 = 40,
 }
 
 impl QuantType {
@@ -44,10 +47,13 @@ impl QuantType {
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            16 => Ok(Self::IQ2XXS),
             17 => Ok(Self::IQ2XS),
             18 => Ok(Self::IQ3XXS),
+            20 => Ok(Self::IQ4NL),
             22 => Ok(Self::IQ2S),
             30 => Ok(Self::BF16),
+            40 => Ok(Self::NVFP4),
             other => Err(MetalError::UnsupportedQuantType(other)),
         }
     }
@@ -55,12 +61,14 @@ impl QuantType {
     pub fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q8_0 | Self::IQ4NL => 32,
+            Self::NVFP4 => 64,
             Self::Q2K
             | Self::Q3K
             | Self::Q4K
             | Self::Q5K
             | Self::Q6K
+            | Self::IQ2XXS
             | Self::IQ2XS
             | Self::IQ3XXS
             | Self::IQ2S => 256,
@@ -78,9 +86,12 @@ impl QuantType {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::IQ2XXS => 66,
             Self::IQ2XS => 74,
             Self::IQ3XXS => 98,
+            Self::IQ4NL => 18,
             Self::IQ2S => 82,
+            Self::NVFP4 => 36,
         }
     }
 
@@ -113,6 +124,12 @@ pub enum ShaderSuite {
     Qwen4Quant,
     /// Qwen4 non-weight kernels (agent OPS): `shaders/qwen4_ops.metal`, `src/qwen4_ops.rs`.
     Qwen4Ops,
+    /// Inkling 2 weight kernels: `shaders/inkling2_quant.metal`, `src/inkling2_quant.rs`.
+    Inkling2Quant,
+    /// Inkling 2 non-weight kernels: `shaders/inkling2_ops.metal`, `src/inkling2_ops.rs`.
+    Inkling2Ops,
+    /// Inkling 2 DSpark speculative drafter kernels: `shaders/inkling2_dspark.metal`, `src/inkling2_dspark.rs`.
+    Inkling2DSpark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,8 +195,11 @@ static SRC_ASSISTANT: &str = include_str!("../shaders/assistant.metal");
 static SRC_QUANT_PACKED: &str = include_str!("../shaders/quant_packed.metal");
 static SRC_QWEN4_QUANT: &str = include_str!("../shaders/qwen4_quant.metal");
 static SRC_QWEN4_OPS: &str = include_str!("../shaders/qwen4_ops.metal");
+static SRC_INKLING2_QUANT: &str = include_str!("../shaders/inkling2_quant.metal");
+static SRC_INKLING2_OPS: &str = include_str!("../shaders/inkling2_ops.metal");
+static SRC_INKLING2_DSPARK: &str = include_str!("../shaders/inkling2_dspark.metal");
 
-const N_SUITES: usize = 10;
+const N_SUITES: usize = 13;
 
 pub struct PipelineCache {
     device: MetalDevice,
@@ -223,6 +243,9 @@ impl PipelineCache {
             ShaderSuite::QuantPacked => 7,
             ShaderSuite::Qwen4Quant => 8,
             ShaderSuite::Qwen4Ops => 9,
+            ShaderSuite::Inkling2Quant => 10,
+            ShaderSuite::Inkling2Ops => 11,
+            ShaderSuite::Inkling2DSpark => 12,
         }
     }
 
@@ -238,6 +261,9 @@ impl PipelineCache {
             ShaderSuite::QuantPacked => "quant_packed.metal",
             ShaderSuite::Qwen4Quant => "qwen4_quant.metal",
             ShaderSuite::Qwen4Ops => "qwen4_ops.metal",
+            ShaderSuite::Inkling2Quant => "inkling2_quant.metal",
+            ShaderSuite::Inkling2Ops => "inkling2_ops.metal",
+            ShaderSuite::Inkling2DSpark => "inkling2_dspark.metal",
         }
     }
 
@@ -260,6 +286,9 @@ impl PipelineCache {
                 }
             }
             ShaderSuite::Qwen4Ops => format!("{SRC_COMMON}\n{SRC_QWEN4_OPS}"),
+            ShaderSuite::Inkling2Quant => format!("{SRC_COMMON}\n{SRC_INKLING2_QUANT}"),
+            ShaderSuite::Inkling2Ops => format!("{SRC_COMMON}\n{SRC_INKLING2_OPS}"),
+            ShaderSuite::Inkling2DSpark => format!("{SRC_COMMON}\n{SRC_INKLING2_DSPARK}"),
         }
     }
 
@@ -274,6 +303,26 @@ impl PipelineCache {
     /// - `ops2`: `(Fast, Fast)` on `Qwen4Ops` only
     /// - `quant1`: `(Safe, Fast)` on `Qwen4Quant` only
     fn suite_math_opts(suite: ShaderSuite) -> (MTLMathMode, MTLMathFloatingPointFunctions) {
+        if matches!(
+            suite,
+            ShaderSuite::Inkling2Quant | ShaderSuite::Inkling2Ops | ShaderSuite::Inkling2DSpark
+        ) {
+            let fm = std::env::var("LOOPY_INKLING2_FAST_MATH").unwrap_or_default();
+            return match (suite, fm.trim()) {
+                (_, "1") => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast),
+                (_, "2") => (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast),
+                (ShaderSuite::Inkling2Ops | ShaderSuite::Inkling2DSpark, "ops1") => {
+                    (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast)
+                }
+                (ShaderSuite::Inkling2Ops | ShaderSuite::Inkling2DSpark, "ops2") => {
+                    (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast)
+                }
+                (ShaderSuite::Inkling2Quant, "quant1") => {
+                    (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Fast)
+                }
+                _ => (MTLMathMode::Safe, MTLMathFloatingPointFunctions::Precise),
+            };
+        }
         if !matches!(suite, ShaderSuite::Qwen4Quant | ShaderSuite::Qwen4Ops) {
             return (MTLMathMode::Fast, MTLMathFloatingPointFunctions::Fast);
         }
@@ -332,6 +381,9 @@ impl PipelineCache {
             ShaderSuite::QuantPacked,
             ShaderSuite::Qwen4Quant,
             ShaderSuite::Qwen4Ops,
+            ShaderSuite::Inkling2Quant,
+            ShaderSuite::Inkling2Ops,
+            ShaderSuite::Inkling2DSpark,
         ] {
             self.get_or_compile_library(suite)?;
         }

@@ -62,6 +62,10 @@ fn layout_kind_name(layout: &PackedLayout) -> &'static str {
         PackedLayout::Qwen4HcUpColMajor { .. } => "Qwen4HcUpColMajor",
         PackedLayout::Qwen4MoeGateUpPair { .. } => "Qwen4MoeGateUpPair",
         PackedLayout::Qwen4MoeDownPacked { .. } => "Qwen4MoeDownPacked",
+        PackedLayout::Inkling2Bf16Mat { .. } => "Inkling2Bf16Mat",
+        PackedLayout::Inkling2MoeGateUpPair { .. } => "Inkling2MoeGateUpPair",
+        PackedLayout::Inkling2MoeDownNvfp4 { .. } => "Inkling2MoeDownNvfp4",
+        PackedLayout::Inkling2MoeDownIq4Nl { .. } => "Inkling2MoeDownIq4Nl",
         PackedLayout::Raw { .. } => "Raw",
     }
 }

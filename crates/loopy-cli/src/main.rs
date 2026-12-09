@@ -32,7 +32,8 @@ pub enum Commands {
     Compare(compare::CompareArgs),
     /// Prebuild or inspect a 16 KiB aligned .loopy-pack weight cache.
     Pack(pack::PackArgs),
-    /// Qwen4 high-precision reference (CPU, or the f64 CUDA kernels with --device gpu): greedy
+    /// Qwen4 or Inkling 2 high-precision reference (CPU, or for Qwen4 the f64 CUDA kernels with
+    /// --device gpu; the Inkling 2 path is CPU only and slow): greedy
     /// tokens and top-2 margins for a prompt suite.
     Reference(reference::ReferenceArgs),
 }

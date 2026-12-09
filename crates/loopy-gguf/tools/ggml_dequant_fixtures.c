@@ -1,6 +1,7 @@
 // Writes dequantization fixtures for crates/loopy-gguf/tests/ggml_dequant.rs using ggml itself.
 //
-// For each of IQ2_XS, IQ2_S, IQ3_XXS and Q5_K it dumps raw blocks plus ggml's to_float output:
+// For each of IQ2_XS, IQ2_S, IQ3_XXS, Q5_K, IQ2_XXS, IQ4_NL and NVFP4 it dumps raw blocks
+// plus ggml's to_float output:
 //   <type>_random: random block bytes (finite f16 scales), so every grid index and sign bit is hit
 //   <type>_quant:  random gaussian rows quantized by ggml_quantize_chunk
 //   <type>_model:  a few real rows from the GGUF given as argv[2] (optional)
@@ -42,8 +43,21 @@ static void write_pair(const char *dir, const char *name, enum ggml_type t, cons
     free(y);
 }
 
-// Offset of the f16 super-block scale `d` inside one block; random bytes elsewhere.
-static void fix_scales(enum ggml_type t, uint8_t *blk) {
+// Offset of the block scale inside one block; random bytes elsewhere.
+static void fix_scales(enum ggml_type t, uint8_t *blk, int b) {
+    if (t == GGML_TYPE_NVFP4) {
+        // 4 sub-blocks of 16, each with one unsigned E4M3 scale byte (0x00 and 0x7F decode to 0).
+        for (int s = 0; s < 4; s++) {
+            if (b == 0 && s == 0) {
+                blk[s] = 0x00;
+            } else if (b == 0 && s == 1) {
+                blk[s] = 0x7f;
+            } else {
+                blk[s] = (uint8_t)(0x08 + (next_u32() % 0x70));
+            }
+        }
+        return;
+    }
     // Q5_K has d and dmin at bytes 0..4; the IQ types have d at bytes 0..2.
     int nscale = t == GGML_TYPE_Q5_K ? 2 : 1;
     for (int s = 0; s < nscale; s++) {
@@ -54,22 +68,26 @@ static void fix_scales(enum ggml_type t, uint8_t *blk) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s outdir [model.gguf]\n", argv[0]); return 1; }
+    if (argc < 2) { fprintf(stderr, "usage: %s outdir [model.gguf ...]\n", argv[0]); return 1; }
     const char *dir = argv[1];
-    enum ggml_type types[] = {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_K};
-    const char *names[] = {"iq2_xs", "iq2_s", "iq3_xxs", "q5_k"};
-    const int64_t qk = 256;
+    enum ggml_type types[] = {
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_K,
+        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_NVFP4
+    };
+    const char *names[] = {"iq2_xs", "iq2_s", "iq3_xxs", "q5_k", "iq2_xxs", "iq4_nl", "nvfp4"};
+    const int ntypes = (int)(sizeof(types) / sizeof(types[0]));
 
-    for (int ti = 0; ti < 4; ti++) {
+    for (int ti = 0; ti < ntypes; ti++) {
         enum ggml_type t = types[ti];
+        int64_t qk = ggml_blck_size(t);
         size_t bs = ggml_type_size(t);
         char name[64];
 
-        // Random blocks.
-        int nb = 16;
+        // Random blocks (4096 values per type, regardless of block size).
+        int nb = (int)(4096 / qk);
         uint8_t *raw = malloc(nb * bs);
         for (size_t i = 0; i < nb * bs; i++) raw[i] = (uint8_t)next_u32();
-        for (int b = 0; b < nb; b++) fix_scales(t, raw + b * bs);
+        for (int b = 0; b < nb; b++) fix_scales(t, raw + b * bs, b);
         snprintf(name, sizeof name, "%s_random", names[ti]);
         write_pair(dir, name, t, raw, nb * bs, nb * qk);
         free(raw);
@@ -92,36 +110,41 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 3) return 0;
-    struct ggml_context *meta = NULL;
-    struct gguf_init_params p = {.no_alloc = true, .ctx = &meta};
-    struct gguf_context *g = gguf_init_from_file(argv[2], p);
-    if (!g) { fprintf(stderr, "cannot open %s\n", argv[2]); return 1; }
-    FILE *mf = fopen(argv[2], "rb");
-    size_t data_off = gguf_get_data_offset(g);
-    for (int ti = 0; ti < 4; ti++) {
-        enum ggml_type t = types[ti];
-        for (int64_t id = 0; id < gguf_get_n_tensors(g); id++) {
-            if (gguf_get_tensor_type(g, id) != t) continue;
-            const char *tname = gguf_get_tensor_name(g, id);
-            struct ggml_tensor *tt = ggml_get_tensor(meta, tname);
-            int64_t ne0 = tt->ne[0], nrows = ggml_nrows(tt);
-            size_t rb = ggml_row_size(t, ne0);
-            int64_t rows[3] = {0, nrows / 2 + 7, nrows - 1};
-            uint8_t *buf = malloc(3 * rb);
-            for (int r = 0; r < 3; r++) {
-                fseeko(mf, (off_t)(data_off + gguf_get_tensor_offset(g, id) + rows[r] * rb), SEEK_SET);
-                if (fread(buf + r * rb, 1, rb, mf) != rb) { fprintf(stderr, "short read\n"); return 1; }
+    int found[7] = {0};
+    for (int ai = 2; ai < argc; ai++) {
+        struct ggml_context *meta = NULL;
+        struct gguf_init_params p = {.no_alloc = true, .ctx = &meta};
+        struct gguf_context *g = gguf_init_from_file(argv[ai], p);
+        if (!g) { fprintf(stderr, "cannot open %s\n", argv[ai]); return 1; }
+        FILE *mf = fopen(argv[ai], "rb");
+        size_t data_off = gguf_get_data_offset(g);
+        for (int ti = 0; ti < ntypes; ti++) {
+            if (found[ti]) continue;
+            enum ggml_type t = types[ti];
+            for (int64_t id = 0; id < gguf_get_n_tensors(g); id++) {
+                if (gguf_get_tensor_type(g, id) != t) continue;
+                const char *tname = gguf_get_tensor_name(g, id);
+                struct ggml_tensor *tt = ggml_get_tensor(meta, tname);
+                int64_t ne0 = tt->ne[0], nrows = ggml_nrows(tt);
+                size_t rb = ggml_row_size(t, ne0);
+                int64_t rows[3] = {0, nrows / 2 + 7, nrows - 1};
+                uint8_t *buf = malloc(3 * rb);
+                for (int r = 0; r < 3; r++) {
+                    fseeko(mf, (off_t)(data_off + gguf_get_tensor_offset(g, id) + rows[r] * rb), SEEK_SET);
+                    if (fread(buf + r * rb, 1, rb, mf) != rb) { fprintf(stderr, "short read\n"); return 1; }
+                }
+                char name[64];
+                snprintf(name, sizeof name, "%s_model", names[ti]);
+                printf("  model rows %lld,%lld,%lld of %s (ne0 %lld)\n", (long long)rows[0],
+                       (long long)rows[1], (long long)rows[2], tname, (long long)ne0);
+                write_pair(dir, name, t, buf, 3 * rb, 3 * ne0);
+                free(buf);
+                found[ti] = 1;
+                break;
             }
-            char name[64];
-            snprintf(name, sizeof name, "%s_model", names[ti]);
-            printf("  model rows %lld,%lld,%lld of %s (ne0 %lld)\n", (long long)rows[0],
-                   (long long)rows[1], (long long)rows[2], tname, (long long)ne0);
-            write_pair(dir, name, t, buf, 3 * rb, 3 * ne0);
-            free(buf);
-            break;
         }
+        fclose(mf);
+        gguf_free(g);
     }
-    fclose(mf);
-    gguf_free(g);
     return 0;
 }

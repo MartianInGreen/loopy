@@ -1616,3 +1616,638 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
 
     b.build()
 }
+
+/// Shape and quant choices for `build_mini_inkling2_gguf`.
+#[derive(Clone, Debug)]
+pub struct MiniInkling2Spec {
+    pub seed: u64,
+    /// `true` writes `inkling2_loop` with loop keys and controller tensors, `false` writes
+    /// plain `inkling2`.
+    pub looped: bool,
+    pub hidden_size: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub n_layers: usize,
+    pub attn_res_block_size: usize,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_count: usize,
+    pub loop_gate_rank: usize,
+    /// Per physical layer, `true` = sliding window. Must have `n_layers` entries.
+    pub layer_is_swa: Vec<bool>,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    /// Expert hidden width. Use a multiple of 64 so `ffn_down_exps` can be NVFP4.
+    pub expert_ff: usize,
+    pub rel_dim: usize,
+    pub rel_extent: usize,
+    pub sliding_window: usize,
+    pub conv_kernel: usize,
+    /// Padded vocabulary (rows of `token_embd` and `output`).
+    pub vocab_size: usize,
+    /// Tokenizer vocabulary. Must be at least 256.
+    pub vocab_size_unpadded: usize,
+    pub context_length: usize,
+    pub rms_norm_eps: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_scale_floor: usize,
+    pub log_scale_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    /// `0.0` leaves the key out.
+    pub expert_weights_scale: f32,
+    /// `0.0` leaves the key out.
+    pub final_logit_softcap: f32,
+    /// Layers below this index store NVFP4 experts, the rest Q8_0.
+    pub nvfp4_expert_layers: usize,
+    /// Quant type for dense matmul weights whose row length allows it.
+    pub dense_type: GgmlType,
+    /// Adds `.scale` tensors of every shape the loader accepts, one `.input_scale` and one
+    /// F8_E4M3 weight.
+    pub with_scales: bool,
+    /// Adds `exp_probs_b.bias` on odd layers.
+    pub with_exp_probs_b: bool,
+}
+
+impl Default for MiniInkling2Spec {
+    fn default() -> Self {
+        Self {
+            seed: 0x1A2B_3C4D_5E6F_7081,
+            looped: true,
+            hidden_size: 64,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            n_layers: 8,
+            attn_res_block_size: 2,
+            loop_start: 2,
+            loop_end: 6,
+            loop_count: 3,
+            loop_gate_rank: 4,
+            // Full attention in the prelude (1), the loop core (3) and the coda (6).
+            layer_is_swa: vec![true, false, true, false, true, true, false, true],
+            n_experts: 8,
+            n_experts_used: 2,
+            expert_ff: 64,
+            rel_dim: 4,
+            rel_extent: 10,
+            sliding_window: 8,
+            conv_kernel: 4,
+            vocab_size: 320,
+            vocab_size_unpadded: 300,
+            context_length: 256,
+            rms_norm_eps: 1e-6,
+            qk_clip: 2.0,
+            rel_clip: 1.0,
+            log_scale_floor: 4,
+            log_scale_alpha: 0.1,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            expert_weights_scale: 2.0,
+            final_logit_softcap: 30.0,
+            nvfp4_expert_layers: 5,
+            dense_type: GgmlType::Q8_0,
+            with_scales: true,
+            with_exp_probs_b: true,
+        }
+    }
+}
+
+impl MiniInkling2Spec {
+    /// The same model without the loop: 8 layers run once each.
+    pub fn no_loop() -> Self {
+        Self {
+            looped: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Builds a small in-memory `inkling2` or `inkling2_loop` GGUF with every tensor and metadata
+/// key of the real model.
+pub fn build_mini_inkling2_gguf(spec: &MiniInkling2Spec) -> Vec<u8> {
+    let arch = if spec.looped { "inkling2_loop" } else { "inkling2" };
+    let d = spec.hidden_size;
+    let hd = spec.head_dim;
+    let nh = spec.n_heads;
+    let n_kv = spec.n_kv_heads;
+    let q_dim = nh * hd;
+    let kv_dim = n_kv * hd;
+    let nc = spec.conv_kernel;
+    let ff = spec.expert_ff;
+    let n_exp = spec.n_experts;
+    assert_eq!(spec.layer_is_swa.len(), spec.n_layers);
+    assert!(spec.vocab_size_unpadded >= 256 && spec.vocab_size_unpadded <= spec.vocab_size);
+    assert!(nh % n_kv == 0);
+
+    let (tokens, ttypes, merges, eos_id, pad_id, _) = synthetic_qwen4_vocab(spec.vocab_size_unpadded);
+
+    let key = |s: &str| format!("{arch}.{s}");
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", arch)
+        .kv_str("general.name", "mini-inkling-2")
+        .kv_u32(key("block_count"), spec.n_layers as u32)
+        .kv_u32(key("context_length"), spec.context_length as u32)
+        .kv_u32(key("embedding_length"), d as u32)
+        // The real GGUF stores both head counts as per-layer arrays.
+        .kv_array(
+            key("attention.head_count"),
+            GgufArray::I32(vec![nh as i32; spec.n_layers]),
+        )
+        .kv_array(
+            key("attention.head_count_kv"),
+            GgufArray::I32(vec![n_kv as i32; spec.n_layers]),
+        )
+        .kv_u32(key("attention.key_length"), hd as u32)
+        .kv_u32(key("attention.value_length"), hd as u32)
+        .kv_f32(key("attention.layer_norm_rms_epsilon"), spec.rms_norm_eps)
+        .kv_f32(key("attention.qk_clip"), spec.qk_clip)
+        .kv_u32(key("attn_res.block_size"), spec.attn_res_block_size as u32)
+        .kv_u32(key("shortconv.l_cache"), nc as u32)
+        .kv_u32(key("attention.relative_length"), spec.rel_dim as u32)
+        .kv_u32(key("attention.relative_extent"), spec.rel_extent as u32)
+        .kv_f32(key("attention.relative_clip"), spec.rel_clip)
+        .kv_u32(key("attention.log_scale_floor"), spec.log_scale_floor as u32)
+        .kv_f32(key("attention.log_scale_alpha"), spec.log_scale_alpha)
+        .kv_u32(key("vocab_size"), spec.vocab_size as u32)
+        .kv_u32(key("vocab_size_unpadded"), spec.vocab_size_unpadded as u32)
+        .kv_u32(key("expert_count"), n_exp as u32)
+        .kv_u32(key("expert_used_count"), spec.n_experts_used as u32)
+        .kv_u32(key("expert_feed_forward_length"), ff as u32)
+        .kv_f32(key("activation.situ_beta"), spec.situ_beta)
+        .kv_f32(key("activation.situ_linear_beta"), spec.situ_linear_beta)
+        .kv_u32(key("attention.sliding_window"), spec.sliding_window as u32)
+        .kv_array(
+            key("attention.sliding_window_pattern"),
+            GgufArray::Bool(spec.layer_is_swa.clone()),
+        );
+    if spec.expert_weights_scale != 0.0 {
+        b = b.kv_f32(key("expert_weights_scale"), spec.expert_weights_scale);
+    }
+    if spec.final_logit_softcap != 0.0 {
+        b = b.kv_f32(key("final_logit_softcapping"), spec.final_logit_softcap);
+    }
+    if spec.looped {
+        b = b
+            .kv_u32(key("loop.start"), spec.loop_start as u32)
+            .kv_u32(key("loop.end"), spec.loop_end as u32)
+            .kv_u32(key("loop.count"), spec.loop_count as u32)
+            .kv_u32(key("loop.gate_rank"), spec.loop_gate_rank as u32);
+    }
+    let mut b = b
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "inkling2")
+        .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+        .kv_array("tokenizer.ggml.token_type", GgufArray::I32(ttypes))
+        .kv_array("tokenizer.ggml.merges", GgufArray::String(merges))
+        .kv_u32("tokenizer.ggml.eos_token_id", eos_id)
+        .kv_u32("tokenizer.ggml.padding_token_id", pad_id)
+        .kv_bool("tokenizer.ggml.add_bos_token", false)
+        .kv_bool("tokenizer.ggml.add_eos_token", false)
+        .kv_bool("tokenizer.ggml.clean_spaces", false);
+
+    let mut rng = DetRng(spec.seed);
+    let dense = |ne0: usize| select_quant_for_ne0(spec.dense_type, ne0);
+
+    b.add_quantized_tensor(
+        "token_embd.weight",
+        &[d as u64, spec.vocab_size as u64],
+        dense(d),
+        &rng.vec(d * spec.vocab_size, 0.25),
+    );
+    b.add_f32_tensor("token_embd_norm.weight", &[d as u64], &rng.norm_vec(d));
+    b.add_quantized_tensor(
+        "output.weight",
+        &[d as u64, spec.vocab_size as u64],
+        dense(d),
+        &rng.vec(d * spec.vocab_size, 0.12),
+    );
+    b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm_vec(d));
+    b.add_f32_tensor("output_res_query.weight", &[d as u64], &rng.vec(d, 1.0));
+
+    for il in 0..spec.n_layers {
+        let p = format!("blk.{il}");
+        let is_swa = spec.layer_is_swa[il];
+        let ext = if is_swa { spec.sliding_window } else { spec.rel_extent };
+
+        // Attention projections.
+        for (name, cols, rows) in [
+            ("attn_q", d, q_dim),
+            ("attn_k", d, kv_dim),
+            ("attn_v", d, kv_dim),
+            ("attn_output", q_dim, d),
+        ] {
+            b.add_quantized_tensor(
+                format!("{p}.{name}.weight"),
+                &[cols as u64, rows as u64],
+                dense(cols),
+                &rng.vec(cols * rows, 0.2),
+            );
+        }
+        // One F8_E4M3 weight, which llama.cpp only accepts together with a scale.
+        let gate_vals = rng.vec(d * q_dim, 0.2);
+        if spec.with_scales && il == spec.n_layers - 1 {
+            b.add_quantized_tensor(
+                format!("{p}.attn_gate.weight"),
+                &[d as u64, q_dim as u64],
+                GgmlType::F8_E4M3,
+                &gate_vals,
+            );
+            b.add_f32_tensor(format!("{p}.attn_gate.scale"), &[1], &[0.75]);
+        } else {
+            b.add_quantized_tensor(
+                format!("{p}.attn_gate.weight"),
+                &[d as u64, q_dim as u64],
+                dense(d),
+                &gate_vals,
+            );
+        }
+        if spec.with_scales {
+            if il == 0 {
+                // per tensor
+                b.add_f32_tensor(format!("{p}.attn_q.scale"), &[1], &[1.25]);
+                b.add_f32_tensor(format!("{p}.attn_q.input_scale"), &[1], &[0.5]);
+            }
+            if il == 1 {
+                // per output row
+                let s: Vec<f32> = (0..d).map(|_| 1.0 + rng.next_sym(0.3)).collect();
+                b.add_f32_tensor(format!("{p}.attn_output.scale"), &[d as u64], &s);
+            }
+        }
+
+        b.add_f32_tensor(
+            format!("{p}.attn_q_clip.weight"),
+            &[hd as u64, nh as u64],
+            &rng.norm_vec(hd * nh),
+        );
+        b.add_quantized_tensor(
+            format!("{p}.attn_sink_proj.weight"),
+            &[d as u64, nh as u64],
+            dense(d),
+            &rng.vec(d * nh, 0.1),
+        );
+        b.add_quantized_tensor(
+            format!("{p}.attn_rel.weight"),
+            &[d as u64, (spec.rel_dim * nh) as u64],
+            dense(d),
+            &rng.vec(d * spec.rel_dim * nh, 0.2),
+        );
+        b.add_f32_tensor(
+            format!("{p}.attn_rel_bias.weight"),
+            &[spec.rel_dim as u64, ext as u64],
+            &rng.vec(spec.rel_dim * ext, 0.5),
+        );
+        b.add_f32_tensor(
+            format!("{p}.attn_rel_clip.weight"),
+            &[spec.rel_dim as u64, nh as u64],
+            &rng.norm_vec(spec.rel_dim * nh),
+        );
+        for (name, ch) in [
+            ("attn_k_conv", kv_dim),
+            ("attn_v_conv", kv_dim),
+            ("attn_post_conv", d),
+            ("ffn_post_conv", d),
+        ] {
+            b.add_f32_tensor(
+                format!("{p}.{name}.weight"),
+                &[nc as u64, ch as u64],
+                &rng.vec(nc * ch, 0.5),
+            );
+        }
+        if is_swa {
+            b.add_f32_tensor(format!("{p}.attn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        } else {
+            for name in ["attn_q_inp_norm", "attn_k_inp_norm", "attn_v_inp_norm"] {
+                b.add_f32_tensor(format!("{p}.{name}.weight"), &[d as u64], &rng.norm_vec(d));
+            }
+            for name in ["attn_k_conv_proj", "attn_v_conv_proj"] {
+                b.add_quantized_tensor(
+                    format!("{p}.{name}.weight"),
+                    &[d as u64, (nc * n_kv) as u64],
+                    dense(d),
+                    &rng.vec(d * nc * n_kv, 0.1),
+                );
+            }
+        }
+        if il > 0 {
+            let nq = if is_swa { 1 } else { 3 };
+            b.add_f32_tensor(
+                format!("{p}.attn_res_query.weight"),
+                &[d as u64, nq as u64],
+                &rng.vec(d * nq, 1.0),
+            );
+        }
+        b.add_f32_tensor(format!("{p}.ffn_res_query.weight"), &[d as u64], &rng.vec(d, 1.0));
+
+        // MoE.
+        b.add_f32_tensor(format!("{p}.ffn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        b.add_f32_tensor(
+            format!("{p}.ffn_gate_inp.weight"),
+            &[d as u64, n_exp as u64],
+            &rng.vec(d * n_exp, 0.3),
+        );
+        if spec.with_exp_probs_b && il % 2 == 1 {
+            b.add_f32_tensor(format!("{p}.exp_probs_b.bias"), &[n_exp as u64], &rng.vec(n_exp, 0.2));
+        }
+        let exp_pref = if il < spec.nvfp4_expert_layers {
+            GgmlType::NVFP4
+        } else {
+            GgmlType::Q8_0
+        };
+        b.add_quantized_tensor(
+            format!("{p}.ffn_gate_up_exps.weight"),
+            &[d as u64, (2 * ff) as u64, n_exp as u64],
+            select_quant_for_ne0(exp_pref, d),
+            &rng.vec(d * 2 * ff * n_exp, 0.2),
+        );
+        b.add_quantized_tensor(
+            format!("{p}.ffn_down_exps.weight"),
+            &[ff as u64, d as u64, n_exp as u64],
+            select_quant_for_ne0(exp_pref, ff),
+            &rng.vec(ff * d * n_exp, 0.2),
+        );
+        if spec.with_scales {
+            match il {
+                // per tensor
+                2 => b.add_f32_tensor(format!("{p}.ffn_gate_up_exps.scale"), &[1], &[0.8]),
+                // per expert
+                3 => {
+                    let s: Vec<f32> = (0..n_exp).map(|_| 1.0 + rng.next_sym(0.3)).collect();
+                    b.add_f32_tensor(format!("{p}.ffn_down_exps.scale"), &[n_exp as u64], &s);
+                }
+                // per output row and expert
+                4 => {
+                    let s: Vec<f32> = (0..2 * ff * n_exp).map(|_| 1.0 + rng.next_sym(0.3)).collect();
+                    b.add_f32_tensor(
+                        format!("{p}.ffn_gate_up_exps.scale"),
+                        &[(2 * ff) as u64, n_exp as u64],
+                        &s,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Loop controllers on the core layers.
+        if spec.looped && il >= spec.loop_start && il < spec.loop_end {
+            let rank = spec.loop_gate_rank;
+            b.add_f32_tensor(
+                format!("{p}.loop_msg_query.weight"),
+                &[d as u64, 4],
+                &rng.vec(d * 4, 1.0),
+            );
+            for c in ["q", "k", "v", "ffn"] {
+                b.add_f32_tensor(
+                    format!("{p}.loop_{c}_ctrl_down.weight"),
+                    &[(2 * d) as u64, rank as u64],
+                    &rng.vec(2 * d * rank, 0.2),
+                );
+                b.add_f32_tensor(
+                    format!("{p}.loop_{c}_ctrl_gain.weight"),
+                    &[rank as u64, d as u64],
+                    &rng.vec(rank * d, 0.3),
+                );
+                b.add_f32_tensor(
+                    format!("{p}.loop_{c}_ctrl_forget.weight"),
+                    &[rank as u64, d as u64],
+                    &rng.vec(rank * d, 0.3),
+                );
+            }
+        }
+    }
+
+    b.build()
+}
+
+#[cfg(test)]
+mod inkling2_synthetic_tests {
+    use super::*;
+    use crate::gguf::GgufFile;
+    use crate::tokenizer::Tokenizer;
+
+    #[test]
+    fn synthetic_inkling2_loop_gguf_parses() {
+        let spec = MiniInkling2Spec::default();
+        let bytes = build_mini_inkling2_gguf(&spec);
+        assert_eq!(bytes, build_mini_inkling2_gguf(&spec), "builder must be deterministic");
+        let g = GgufFile::from_bytes(bytes).unwrap();
+        assert_eq!(g.get_str("general.architecture"), Some("inkling2_loop"));
+        assert_eq!(g.get_u32("inkling2_loop.loop.count"), Some(3));
+        assert_eq!(g.get_str("tokenizer.ggml.pre"), Some("inkling2"));
+
+        // NVFP4 experts: 36 bytes per 64 weights.
+        let gu = g.tensor("blk.0.ffn_gate_up_exps.weight").unwrap();
+        assert_eq!(gu.ggml_type, GgmlType::NVFP4);
+        assert_eq!(gu.dims[..3], [64, 128, 8]);
+        assert_eq!(gu.byte_size, 64 * 128 * 8 / 64 * 36);
+        let down = g.tensor("blk.0.ffn_down_exps.weight").unwrap();
+        assert_eq!(down.ggml_type, GgmlType::NVFP4);
+        assert_eq!(down.dims[..3], [64, 64, 8]);
+        // Later layers keep Q8_0 experts, loop controllers stay F32.
+        assert_eq!(
+            g.tensor("blk.5.ffn_down_exps.weight").unwrap().ggml_type,
+            GgmlType::Q8_0
+        );
+        assert_eq!(
+            g.tensor("blk.2.loop_ffn_ctrl_gain.weight").unwrap().ggml_type,
+            GgmlType::F32
+        );
+        // The NVFP4 tensor dequantizes to finite values of the right magnitude.
+        let w = g.dequantize_tensor("blk.0.ffn_gate_up_exps.weight").unwrap();
+        assert!(w.iter().all(|v| v.is_finite() && v.abs() <= 0.25));
+        assert!(w.iter().any(|v| v.abs() > 0.1));
+
+        // Padded embedding rows, unpadded tokenizer.
+        assert_eq!(g.tensor("token_embd.weight").unwrap().dims[1], 320);
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(tok.vocab_size(), 300);
+    }
+
+    #[test]
+    fn synthetic_inkling2_no_loop_gguf_has_no_loop_tensors() {
+        let g = GgufFile::from_bytes(build_mini_inkling2_gguf(&MiniInkling2Spec::no_loop())).unwrap();
+        assert_eq!(g.get_str("general.architecture"), Some("inkling2"));
+        assert!(g.get_u32("inkling2.loop.count").is_none());
+        assert!(g.tensors().iter().all(|t| !t.name.contains(".loop_")));
+        assert!(g.tensor("blk.7.ffn_post_conv.weight").is_some());
+    }
+}
+
+/// Shape choices for `build_mini_dspark_gguf`, a DSpark drafter (`dflash` with the RNN Markov
+/// head) for the mini Inkling 2 model of `MiniInkling2Spec::default()`.
+#[derive(Clone, Debug)]
+pub struct MiniDSparkSpec {
+    pub seed: u64,
+    /// Must equal the target's width.
+    pub hidden_size: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub ff_dim: usize,
+    pub block_size: usize,
+    /// Target visit indexes, the last one usually the target's visit count (final norm).
+    pub target_layers: Vec<usize>,
+    pub markov_rank: usize,
+    /// Tokenizer vocabulary of the target (`vocab_size_unpadded`).
+    pub vocab_size: usize,
+    /// llama.cpp `n_swa`.
+    pub sliding_window: usize,
+    pub layer_is_swa: Vec<bool>,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub final_logit_softcap: f32,
+    /// Layer matmuls. The real file uses Q8_0.
+    pub dense_type: GgmlType,
+    /// `joint_proj`, `markov_w1`, `markov_w2`. The real file uses BF16.
+    pub markov_type: GgmlType,
+    pub eos_token_id: u32,
+}
+
+impl Default for MiniDSparkSpec {
+    fn default() -> Self {
+        Self {
+            seed: 0x05BA_4C0D_D5BA_4C01,
+            hidden_size: 64,
+            n_layers: 3,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            ff_dim: 128,
+            block_size: 8,
+            // The mini target runs 16 visits: prelude 0-1, three core passes 2-13, coda 14-15.
+            // Visit 6 restarts the second pass from the prelude output.
+            target_layers: vec![1, 6, 11, 16],
+            markov_rank: 8,
+            vocab_size: 300,
+            sliding_window: 6,
+            layer_is_swa: vec![true, false, true],
+            rms_norm_eps: 1e-6,
+            rope_theta: 1.0e6,
+            final_logit_softcap: 30.0,
+            dense_type: GgmlType::Q8_0,
+            markov_type: GgmlType::BF16,
+            eos_token_id: 1,
+        }
+    }
+}
+
+/// Builds a small in-memory DSpark drafter GGUF with every tensor and metadata key of
+/// `dspark-Inkling-2-Mini-Q8_0.gguf`. Like the real file it has no `token_embd` or `output`.
+pub fn build_mini_dspark_gguf(spec: &MiniDSparkSpec) -> Vec<u8> {
+    let d = spec.hidden_size;
+    let hd = spec.head_dim;
+    let q_dim = spec.n_heads * hd;
+    let kv_dim = spec.n_kv_heads * hd;
+    let ff = spec.ff_dim;
+    let r = spec.markov_rank;
+    let v = spec.vocab_size;
+    let nf = spec.target_layers.len();
+    assert_eq!(spec.layer_is_swa.len(), spec.n_layers);
+    assert!(spec.n_heads % spec.n_kv_heads == 0);
+
+    let key = |s: &str| format!("dflash.{s}");
+    let mut b = GgufBuilder::new()
+        .kv_str("general.architecture", "dflash")
+        .kv_str("general.name", "mini-dspark")
+        .kv_u32(key("block_count"), spec.n_layers as u32)
+        .kv_u32(key("context_length"), 4096)
+        .kv_u32(key("embedding_length"), d as u32)
+        .kv_u32(key("feed_forward_length"), ff as u32)
+        .kv_u32(key("attention.head_count"), spec.n_heads as u32)
+        .kv_u32(key("attention.head_count_kv"), spec.n_kv_heads as u32)
+        .kv_u32(key("attention.key_length"), hd as u32)
+        .kv_u32(key("attention.value_length"), hd as u32)
+        .kv_u32(key("rope.dimension_count"), hd as u32)
+        .kv_f32(key("rope.freq_base"), spec.rope_theta)
+        .kv_f32(key("attention.layer_norm_rms_epsilon"), spec.rms_norm_eps)
+        .kv_u32(key("attention.sliding_window"), spec.sliding_window as u32)
+        .kv_array(
+            key("attention.sliding_window_pattern"),
+            GgufArray::Bool(spec.layer_is_swa.clone()),
+        )
+        .kv_f32(key("final_logit_softcapping"), spec.final_logit_softcap)
+        .kv_u32(key("block_size"), spec.block_size as u32)
+        .kv_array(
+            key("target_layers"),
+            GgufArray::I32(spec.target_layers.iter().map(|&l| l as i32).collect()),
+        )
+        .kv_bool(key("sample_from_anchor"), false)
+        .kv_bool(key("has_confidence_head"), false)
+        .kv_bool(key("has_markov_context"), true)
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "inkling2")
+        .kv_u32("tokenizer.ggml.eos_token_id", spec.eos_token_id)
+        .kv_u32("tokenizer.ggml.mask_token_id", 0)
+        .kv_bool("tokenizer.ggml.add_bos_token", false);
+
+    let mut rng = DetRng(spec.seed);
+    let dense = |ne0: usize| select_quant_for_ne0(spec.dense_type, ne0);
+
+    let joint_dim = 2 * r + 2 * d;
+    b.add_f32_tensor("joint_proj.bias", &[(3 * r) as u64], &rng.vec(3 * r, 0.3));
+    b.add_quantized_tensor(
+        "joint_proj.weight",
+        &[joint_dim as u64, (3 * r) as u64],
+        spec.markov_type,
+        &rng.vec(joint_dim * 3 * r, 0.3),
+    );
+    // Real values are small and not normalized. Keep them away from zero so every tap matters.
+    let mix: Vec<f32> = (0..nf).map(|_| 0.6 + rng.next_sym(0.4)).collect();
+    b.add_f32_tensor("markov_ctx_mix.weight", &[nf as u64], &mix);
+    b.add_f32_tensor("markov_ctx_norm.weight", &[d as u64], &rng.norm_vec(d));
+    b.add_quantized_tensor(
+        "markov_w1.weight",
+        &[r as u64, v as u64],
+        spec.markov_type,
+        &rng.vec(r * v, 1.0),
+    );
+    b.add_quantized_tensor(
+        "markov_w2.weight",
+        &[r as u64, v as u64],
+        spec.markov_type,
+        &rng.vec(r * v, 1.0),
+    );
+    b.add_f32_tensor("markov_w2.bias", &[v as u64], &rng.vec(v, 0.5));
+    b.add_f32_tensor(
+        "mask_embd.weight",
+        &[d as u64, (spec.block_size - 1) as u64],
+        &rng.vec(d * (spec.block_size - 1), 1.0),
+    );
+    b.add_f32_tensor("output_norm.weight", &[d as u64], &rng.norm_vec(d));
+    b.add_f32_tensor("token_embd_norm.weight", &[d as u64], &rng.norm_vec(d));
+
+    for il in 0..spec.n_layers {
+        let p = format!("blk.{il}");
+        for (name, cols, rows) in [
+            ("attn_q", d, q_dim),
+            ("attn_k", d, kv_dim),
+            ("attn_v", d, kv_dim),
+            ("attn_output", q_dim, d),
+            ("attn_k_ctx", d, kv_dim),
+            ("attn_v_ctx", d, kv_dim),
+            ("ffn_gate", d, ff),
+            ("ffn_up", d, ff),
+            ("ffn_down", ff, d),
+        ] {
+            b.add_quantized_tensor(
+                format!("{p}.{name}.weight"),
+                &[cols as u64, rows as u64],
+                dense(cols),
+                &rng.vec(cols * rows, 0.25),
+            );
+        }
+        b.add_f32_tensor(format!("{p}.attn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        for name in ["attn_q_norm", "attn_k_norm", "attn_k_ctx_norm"] {
+            b.add_f32_tensor(format!("{p}.{name}.weight"), &[hd as u64], &rng.norm_vec(hd));
+        }
+        let mix: Vec<f32> = (0..nf).map(|_| 0.6 + rng.next_sym(0.4)).collect();
+        b.add_f32_tensor(format!("{p}.ctx_mix.weight"), &[nf as u64], &mix);
+        b.add_f32_tensor(format!("{p}.ctx_norm.weight"), &[d as u64], &rng.norm_vec(d));
+        b.add_f32_tensor(format!("{p}.ffn_norm.weight"), &[d as u64], &rng.norm_vec(d));
+    }
+
+    b.build()
+}

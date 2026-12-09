@@ -10,32 +10,43 @@ pub mod tokenizer;
 mod unicode_tables;
 
 pub use chat_template::{
-    format_gemma4_chat, format_qwen4_chat, format_qwen4_chat_with_options, strip_qwen4_thinking,
-    strip_thinking, ChatFormatOptions, ChatMessage, ChatRole,
+    format_gemma4_chat, format_inkling2_chat, format_inkling2_chat_with_effort,
+    format_qwen4_chat, format_qwen4_chat_with_options, inkling2_effort_from_name,
+    split_inkling2_response, strip_inkling2_thinking, strip_qwen4_thinking, strip_thinking,
+    ChatFormatOptions, ChatMessage, ChatRole, INKLING2_DEFAULT_REASONING_EFFORT,
+    INKLING2_MAX_REASONING_EFFORT,
 };
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};
 pub use pack::{
-    pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major, pack_qwen4_moe_down_expert,
-    pack_qwen4_moe_gate_up_expert, qwen4_moe_body_block_bytes,
+    f32_slice_is_lossless_bf16, inkling2_moe_body_block_bytes, inkling2_moe_down_iq4nl_layout,
+    inkling2_moe_down_nvfp4_layout, inkling2_moe_gate_up_layout, pack_inkling2_bf16_mat,
+    pack_inkling2_moe_down_iq4nl_expert, pack_inkling2_moe_down_nvfp4_expert,
+    pack_inkling2_moe_gate_up_expert, pack_qwen4_hc_down_stream, pack_qwen4_hc_up_col_major,
+    pack_qwen4_moe_down_expert, pack_qwen4_moe_gate_up_expert, qwen4_moe_body_block_bytes,
     qwen4_moe_down_packed_layout_params, qwen4_moe_gu_packed_layout_params,
     qwen4_packed_moe_supported, LoopyPack, PackedEntry, PackedLayout, LOOPY_PACK_MAGIC,
     LOOPY_PACK_PAGE_ALIGN, LOOPY_PACK_TENSOR_ALIGN, LOOPY_PACK_VERSION,
 };
 pub use quant::{
     dequantize_row, dequantize_row_bf16, dequantize_row_f16, dequantize_row_f32,
-    dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq3_xxs, dequantize_row_mxfp4,
+    dequantize_row_f8_e4m3, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
+    dequantize_row_iq3_xxs, dequantize_row_iq4_nl, dequantize_row_mxfp4, dequantize_row_nvfp4,
     dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_0, dequantize_row_q4_1,
     dequantize_row_q4_k, dequantize_row_q5_0, dequantize_row_q5_k, dequantize_row_q6_k,
     dequantize_row_q8_0, dequantize_tensor_to_f32, dot_row_f32, e8m0_to_fp32_half,
-    get_scale_min_k4, quantize_row, quantize_row_bf16, quantize_row_f16, quantize_row_mxfp4,
-    quantize_row_q4_0, quantize_row_q4_1, quantize_row_q4_k, quantize_row_q5_0, quantize_row_q6_k,
-    quantize_row_q8_0, GgmlType, KVALUES_MXFP4,
+    f8_e4m3_to_fp32, fp32_to_ue4m3, get_scale_min_k4, quantize_row, quantize_row_bf16,
+    quantize_row_f16, quantize_row_f8_e4m3, quantize_row_iq4_nl, quantize_row_mxfp4,
+    quantize_row_nvfp4, quantize_row_q4_0, quantize_row_q4_1, quantize_row_q4_k,
+    quantize_row_q5_0, quantize_row_q6_k, quantize_row_q8_0, ue4m3_to_fp32_half, GgmlType,
+    KVALUES_MXFP4, NVFP4_BLOCK, NVFP4_BLOCK_BYTES, NVFP4_SUB_BLOCK,
 };
+pub use iq_grids::KVALUES_IQ4NL;
 #[cfg(any(test, feature = "test-utils"))]
 pub use synthetic::{
-    build_mini_gemma4_assistant_gguf, build_mini_gemma4_moe_gguf, build_mini_qwen4_gguf,
-    GgufBuilder, MiniGemma4AssistantSpec, MiniGemma4MoeSpec, MiniQwen4Spec,
+    build_mini_dspark_gguf, build_mini_gemma4_assistant_gguf, build_mini_gemma4_moe_gguf,
+    build_mini_inkling2_gguf, build_mini_qwen4_gguf, GgufBuilder, MiniDSparkSpec,
+    MiniGemma4AssistantSpec, MiniGemma4MoeSpec, MiniInkling2Spec, MiniQwen4Spec,
 };
 pub use tokenizer::{
     gpt2_byte_to_char, gpt2_bytes_to_unicode, gpt2_char_to_byte, gpt2_unicode_to_bytes,
