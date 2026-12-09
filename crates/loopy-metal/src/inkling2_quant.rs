@@ -296,20 +296,25 @@ pub fn moe_ks(rows: u32, cols: u32, ty: QuantType, min_experts: u32) -> u32 {
 /// Rows per threadgroup of `ink2_moe_down_x4`.
 const INK2_DOWN_X4_ROWS: u32 = 32;
 
+/// Largest step `ink2_moe_down_x4` runs. It covers decode and DSpark verify windows; at batch 8
+/// and 16 it was 6% and 11% slower than `ink2_moe_down` on the M4 Pro.
+const INK2_DOWN_X4_MAX_TOK: u32 = 4;
+
 /// Decode MoE down uses `ink2_moe_down_x4` (4 lanes per row, bit-identical to `ink2_moe_down`
 /// when the k-split is 1) for packed NVFP4 / IQ4_NL. `LOOPY_INKLING2_DOWN_X4=0` turns it off.
-fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool) -> bool {
+fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("LOOPY_INKLING2_DOWN_X4").map_or(true, |v| v != "0"));
     on && packed
+        && n_tok <= INK2_DOWN_X4_MAX_TOK
         && matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL)
         && moe_ks(d, ff, ty, top_k) == 1
         && ff % 64 == 0
 }
 
 /// Row threadgroups of the decode MoE down kernel `moe_down` picks.
-fn moe_down_row_tgs(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool) -> u32 {
-    if moe_down_x4(d, ff, ty, top_k, packed) {
+fn moe_down_row_tgs(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: u32) -> u32 {
+    if moe_down_x4(d, ff, ty, top_k, packed, n_tok) {
         d.div_ceil(INK2_DOWN_X4_ROWS)
     } else {
         moe_row_tgs(d, ff, ty, top_k)
@@ -768,7 +773,7 @@ impl Inkling2QuantKernels {
             w_scale,
             renorm_eps,
             gu_row_tgs: moe_row_tgs(ff, d, gu_ty, top_k),
-            down_row_tgs: moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed),
+            down_row_tgs: moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed, n_tok),
             n_groups: grid[0] * grid[1],
             _pad: 0,
         };
@@ -809,7 +814,7 @@ impl Inkling2QuantKernels {
         down_packed: bool,
     ) -> Result<(), MetalError> {
         let gu_row_tgs = moe_row_tgs(ff, d, gu_ty, top_k);
-        let down_row_tgs = moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed);
+        let down_row_tgs = moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed, n_tok);
         let pso = self.pso("ink2_moe_plan", QuantType::F32, 1, false)?;
         let p = Ink2MoePlanParams {
             n_tok,
@@ -953,7 +958,7 @@ impl Inkling2QuantKernels {
             expert_stride
         };
         let ks = moe_ks(d, ff, ty, top_k);
-        let name = if moe_down_x4(d, ff, ty, top_k, packed) { "ink2_moe_down_x4" } else { "ink2_moe_down" };
+        let name = if moe_down_x4(d, ff, ty, top_k, packed, n_tok) { "ink2_moe_down_x4" } else { "ink2_moe_down" };
         let pso = self.pso(name, ty, n_tok_bucket(n_tok).min(4), packed)?;
         let p = Ink2MoeParams {
             n_tok,
