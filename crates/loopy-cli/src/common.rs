@@ -187,9 +187,15 @@ impl LoadedQwen4Runtime {
         let device = Device::system_default()?;
         let weights = Arc::new(Qwen4Weights::load_from_gguf(device, model_path)?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        // `LOOPY_QWEN4_KV_CAP` sets the single-stream context size (default 8192 positions).
+        let kv_cap = std::env::var("LOOPY_QWEN4_KV_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(EngineConfig::default().initial_full_kv_capacity);
         let engine_cfg = EngineConfig {
             fp16_acc,
             profile,
+            initial_full_kv_capacity: kv_cap,
             ..EngineConfig::default()
         };
         let engine = Qwen4EngineImpl::new(weights, engine_cfg)?;

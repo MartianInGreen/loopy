@@ -2360,8 +2360,10 @@ impl MetalInkling2Engine {
 
     pub fn prefill(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<PrefillOutput> {
         self.warmup()?;
-        self.ensure_seq_capacity(0, tokens.len() + 128)?;
+        // Reset first: the DSpark drafter cannot grow its KV cache while it still holds the
+        // previous sequence.
         self.reset()?;
+        self.ensure_seq_capacity(0, tokens.len() + 128)?;
         self.prefill_seq_with_dspark(0, tokens, sampling, self.dspark.is_some())
     }
 
@@ -2672,6 +2674,7 @@ impl MetalInkling2Engine {
         let use_dspark = greedy
             && self.dspark.is_some()
             && matches!(cfg.spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
+        self.reset()?;
         self.ensure_seq_capacity(0, prompt_tokens.len() + cfg.max_tokens + 64)?;
 
         let t0 = Instant::now();
