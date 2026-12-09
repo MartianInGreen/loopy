@@ -5,7 +5,7 @@
 - `Qwen4-35B-A3B` `Q4_K_M` on one RTX 5090 reaches `504.55 tok/s` single-user decode with MTP, `14,720.06 tok/s` `pp2048` prefill, and `1,373.09 tok/s` aggregate batch-16 decode with zero parity loss against greedy single-stream execution.
 - `Gemma 4 26B-A4B` `Q4_0` on an Apple M1 Max reaches `84.32 tok/s` single-user decode at `0.55 GB` peak host RSS and `147.88 tok/s` aggregate batch-8 decode.
 - `Qwen4-35B-A3B` `IQ2_XS` on a 16 GB Mac mini (M4 Pro VM) reaches `73.8 tok/s` single-user decode with MTP, 1.63x llama.cpp on the same GGUF.
-- `Inkling 2 Mini` `UD-IQ3_XXS` on the same Mac mini reaches `36.8 tok/s` with DSpark speculative decoding, 2.6x llama.cpp running the same drafter.
+- `Inkling 2 Mini` `UD-IQ3_XXS` on the same Mac mini reaches `37.6 tok/s` with DSpark speculative decoding, 2.7x llama.cpp running the same drafter.
 
 ![Qwen4-35B-A3B benchmark on one RTX 5090](bench/results/loopy_qwen4_5090_final.png)
 
@@ -294,25 +294,25 @@ loopy numbers come from `bench/mac/jobs/inkling2_compare.sh`: 5 interleaved roun
 
 | Metric | llama.cpp | loopy | vs llama.cpp |
 | --- | ---: | ---: | ---: |
-| decode tok/s with DSpark, mean of 4 prompts | 14.1 | 36.8 | 2.6x |
-| decode tok/s, no speculation, mean of 4 prompts | 7.6 | 30.0 | 3.9x |
-| `tg128` decode tok/s | 9.1 | 31.6 | 3.5x |
-| `pp512` prefill tok/s | 259.8 | 350.6 | 1.35x |
-| `pp2048` prefill tok/s | 229.2 | 335.7 | 1.46x |
-| batch-8 aggregate decode tok/s | 2.4 | 70.3 | 29.7x |
-| batch-16 aggregate decode tok/s | not run | 80.6 | |
+| decode tok/s with DSpark, mean of 4 prompts | 14.1 | 37.6 | 2.7x |
+| decode tok/s, no speculation, mean of 4 prompts | 7.6 | 31.9 | 4.2x |
+| `tg128` decode tok/s | 9.1 | 33.7 | 3.7x |
+| `pp512` prefill tok/s | 259.8 | 350.3 | 1.35x |
+| `pp2048` prefill tok/s | 229.2 | 335.4 | 1.46x |
+| batch-8 aggregate decode tok/s | 2.4 | 70.3 | 29.8x |
+| batch-16 aggregate decode tok/s | not run | 80.8 | |
 
-With DSpark loopy decodes `36.6`, `34.9`, `40.5` and `35.3 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, against `31.4`, `29.4`, `28.1` and `31.3` without it. llama.cpp decodes `15.5`, `12.6`, `13.6` and `14.7` with DSpark. DSpark gains loopy 23% and llama.cpp 85%. llama.cpp's plain decode is slow on this VM, so a verify window costs it little more than one token. loopy's plain decode already reads about 100 GB/s, so each extra verified token costs it more.
+With DSpark loopy decodes `37.5`, `35.7`, `41.0` and `36.4 tok/s` on `short_qa`, `code_refactor`, `long_context` and `story_gen`, against `33.4`, `31.2`, `29.7` and `33.3` without it. llama.cpp decodes `15.5`, `12.6`, `13.6` and `14.7` with DSpark. DSpark gains loopy 18% and llama.cpp 85%. llama.cpp's plain decode is slow on this VM, so a verify window costs it little more than one token. loopy's plain decode already reads about 108 GB/s, so each extra verified token costs it more.
 
-- `tg128` runs at about 100 GB/s of the 200 GB/s this GPU streams.
-- llama.cpp holds 12.4 to 14.0 GB resident in single-stream runs and 13.9 GB at batch 8, where it swaps. The batch-8 ratio measures memory pressure, not kernels. loopy batch 16 peaks at 3.0 GB RSS with no swap growth.
+- `tg128` runs at about 108 GB/s of the 200 GB/s this GPU streams.
+- llama.cpp holds 12.4 to 14.0 GB resident in single-stream runs and 13.9 GB at batch 8, where it swaps. The batch-8 ratio measures memory pressure, not kernels. loopy batch 16 peaks at 3.1 GB RSS with no swap growth.
 
 Accuracy:
 
 - DSpark tokens equal plain loopy tokens on every prompt in all 5 rounds, 2560 of 2560. A draft only decides how many tokens one verify window checks.
 - Batch-8 and batch-16 slots match single-stream, 40 of 40 and 80 of 80.
-- The f64 CPU reference covers only the first 16 tokens of `short_qa`. loopy, llama.cpp and the reference agree on all 16.
-- loopy and llama.cpp part ways at token 80 of `short_qa`, 63 of `code_refactor`, 110 of `long_context` and 25 of `story_gen`. Without a longer reference, which engine is closer at those steps is not known.
+- An f64 CPU reference ([inkling2_f64_reference.json](bench/results/mac/inkling2_f64_reference.json), from `bench/mac/inkling2_f64_reference.sh`) covers all 128 greedy tokens of each prompt. loopy matches it on `short_qa`, `long_context` and `story_gen`, plain and with DSpark. On `code_refactor` it leaves the reference at token 84, where the reference's top two logits differ by 0.03.
+- llama.cpp leaves the reference on every prompt: at token 80 of `short_qa`, 63 of `code_refactor`, 110 of `long_context` and 25 of `story_gen`. The reference's top-two margins at those steps are 0.00, 0.15, 0.12 and 0.02, so each is a near-tie that fp16 rounding can flip.
 
 ## CLI reference
 
