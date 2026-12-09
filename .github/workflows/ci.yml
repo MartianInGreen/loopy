@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-core-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run platform-independent crate tests
+        run: cargo test -p loopy-core -p loopy-gguf
+      - name: Run clippy on core crates
+        run: cargo clippy -p loopy-core -p loopy-gguf --all-targets -- -D warnings
+      - name: Check and test embedded Web UI scripts
+        run: |
+          node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js
+          node --test scripts/test_web_ui.mjs
+
+  macos-workspace:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit and HTTP server tests
+        run: cargo test --workspace -- --test-threads=1
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings

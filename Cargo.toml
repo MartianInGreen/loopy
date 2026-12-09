@@ -13,6 +13,10 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+authors = ["Loopy Contributors"]
+readme = "README.md"
+keywords = ["llm", "inference", "cuda", "metal", "gguf"]
+categories = ["command-line-utilities", "science"]
 
 [workspace.dependencies]
 loopy-gguf = { path = "crates/loopy-gguf" }

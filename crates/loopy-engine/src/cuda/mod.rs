@@ -18,7 +18,7 @@ pub use batch::{
 };
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
-pub use qwen4::CudaQwen4Engine;
+pub use qwen4::{CudaQwen4Engine, UnifiedMtpStepResult};
 pub use qwen4_batch::BatchQwen4Engine;
 pub use qwen4_weights::Qwen4Weights;
 pub use weights::{AssistantWeights, LoadOptions, ModelWeights};

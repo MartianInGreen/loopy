@@ -2,6 +2,7 @@ mod bench;
 mod common;
 mod compare;
 mod inspect;
+mod models;
 mod pack;
 mod reference;
 mod run;
@@ -10,9 +11,13 @@ mod sys;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Loopy: local Apple Silicon Metal inference engine for Gemma models.
+/// Loopy: high-throughput local LLM inference engine for CUDA and Apple Silicon Metal.
 #[derive(Debug, Parser)]
-#[command(name = "loopy", version, about = "Apple Silicon Metal inference engine for Gemma models")]
+#[command(
+    name = "loopy",
+    version,
+    about = "High-throughput local LLM inference engine for CUDA and Apple Silicon Metal"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -20,7 +25,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Inspect GGUF metadata, quant counts, active parameters, and M1 Max estimates.
+    /// Download a built-in model alias, Hugging Face URI, or URL to the local model cache.
+    Pull(models::PullArgs),
+    /// List downloaded models and built-in aliases.
+    Models(models::ModelsArgs),
+    /// Inspect GGUF metadata, quant counts, active parameters, and throughput estimates.
     Inspect(inspect::InspectArgs),
     /// Run single-shot or interactive chat inference on a GGUF model.
     Run(run::RunArgs),
@@ -62,6 +71,8 @@ impl SpecArg {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Pull(args) => models::execute_pull(args),
+        Commands::Models(args) => models::execute_models(args),
         Commands::Inspect(args) => inspect::execute(args),
         Commands::Run(args) => run::execute(args),
         Commands::Serve(args) => serve::execute(args),
@@ -116,6 +127,25 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(c3.command, Commands::Serve(_)));
+
+        let c3b = Cli::try_parse_from([
+            "loopy",
+            "serve",
+            "qwen4-35b",
+            "--api-key",
+            "secret",
+            "--ctx-size",
+            "8192",
+            "--no-ui",
+        ])
+        .unwrap();
+        assert!(matches!(c3b.command, Commands::Serve(_)));
+
+        let c7 = Cli::try_parse_from(["loopy", "pull", "qwen4-35b", "--dry-run"]).unwrap();
+        assert!(matches!(c7.command, Commands::Pull(_)));
+
+        let c8 = Cli::try_parse_from(["loopy", "models", "--json"]).unwrap();
+        assert!(matches!(c8.command, Commands::Models(_)));
 
         let c4 = Cli::try_parse_from([
             "loopy",

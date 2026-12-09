@@ -732,6 +732,25 @@ impl Tokenizer {
         TokenStreamDecoder {
             tokenizer: self,
             skip_special,
+            preserved_special_ids: Vec::new(),
+            pending: Vec::with_capacity(8),
+        }
+    }
+
+    /// Streams tokens with special tokens skipped except for explicit control tags such as `<think>` or `<tool_call>`.
+    pub fn stream_decoder_preserving(&self, preserve_tags: &[&str]) -> TokenStreamDecoder<'_> {
+        let mut preserved_special_ids = Vec::with_capacity(preserve_tags.len());
+        for tag in preserve_tags {
+            if let Some(id) = self.token_to_id(tag) {
+                if !preserved_special_ids.contains(&id) {
+                    preserved_special_ids.push(id);
+                }
+            }
+        }
+        TokenStreamDecoder {
+            tokenizer: self,
+            skip_special: true,
+            preserved_special_ids,
             pending: Vec::with_capacity(8),
         }
     }
@@ -742,12 +761,18 @@ impl Tokenizer {
 pub struct TokenStreamDecoder<'a> {
     tokenizer: &'a Tokenizer,
     skip_special: bool,
+    preserved_special_ids: Vec<u32>,
     pending: Vec<u8>,
 }
 
 impl<'a> TokenStreamDecoder<'a> {
     pub fn push(&mut self, id: u32) -> String {
-        let piece = self.tokenizer.token_to_bytes(id, self.skip_special);
+        let skip = if self.preserved_special_ids.contains(&id) {
+            false
+        } else {
+            self.skip_special
+        };
+        let piece = self.tokenizer.token_to_bytes(id, skip);
         if piece.is_empty() {
             return String::new();
         }

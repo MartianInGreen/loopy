@@ -2,7 +2,7 @@
 """Renders the compact 3-card Qwen4-35B-A3B RTX 5090 summary image.
 
 Usage:
-    python3 scripts/render_qwen4_card.py [--png out.png]
+    python3 scripts/render_qwen4_card.py [--png out.png] [--theme dark|light]
 
 Reads bench/results/comparison_qwen4_5090.json and bench/results/ollama_qwen4_5090.json,
 writes a temporary HTML page next to the PNG, and captures a 1520x1280 screenshot
@@ -22,7 +22,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "bench" / "results"
 PROMPTS = ["short_qa", "code_refactor", "long_context", "story_gen"]
-COLORS = {"loopy": "#338ced", "llama": "#e76624", "ollama": "#00a888"}
+THEMES = {
+    "dark": {
+        "bg": "#0b0b0d",
+        "card_bg": "#0b0b0d",
+        "border": "#2a2a2e",
+        "fg": "#efefef",
+        "muted": "#9c9c9c",
+        "ratio": "#34d399",
+        "colors": {"loopy": "#338ced", "llama": "#e76624", "ollama": "#00a888"},
+    },
+    "light": {
+        "bg": "#ffffff",
+        "card_bg": "#ffffff",
+        "border": "#e2e4e9",
+        "fg": "#111216",
+        "muted": "#5c616d",
+        "ratio": "#047857",
+        "colors": {"loopy": "#257be5", "llama": "#e76624", "ollama": "#00997b"},
+    },
+}
+COLORS = THEMES["dark"]["colors"]
 NAMES = {"loopy": "loopy", "llama": "llama.cpp", "ollama": "Ollama"}
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -90,7 +110,7 @@ def load_metrics(cmp_path: Path, oll_path: Path) -> tuple[list[dict], str, int]:
     return cards, date_str, rounds
 
 
-def render_card(card: dict, ratio_label: str = "vs next best") -> str:
+def render_card(card: dict, bar_colors: dict[str, str], ratio_label: str = "vs next best") -> str:
     rows = card["rows"]
     vals = {eng: v for eng, v in rows if v is not None}
     top = max(vals.values()) if vals else 1.0
@@ -105,7 +125,7 @@ def render_card(card: dict, ratio_label: str = "vs next best") -> str:
         row_html.append(
             f'<div class="row">'
             f'<span class="eng">{NAMES[eng]}</span>'
-            f'<span class="track"><span class="bar" style="width:{pct:.2f}%;background:{COLORS[eng]}"></span></span>'
+            f'<span class="track"><span class="bar" style="width:{pct:.2f}%;background:{bar_colors[eng]}"></span></span>'
             f'<span class="{cls}">{val_txt}</span>'
             f'</div>'
         )
@@ -126,6 +146,7 @@ def build_html(
     cards: list[dict],
     date_str: str,
     rounds: int,
+    theme_name: str = "dark",
     *,
     title: str = "Qwen4-35B-A3B on one RTX 5090",
     legend_items: list[tuple[str, str]] | None = None,
@@ -134,6 +155,8 @@ def build_html(
     card_height: int = 148,
     ratio_label: str = "vs next best",
 ) -> str:
+    t = THEMES[theme_name]
+    bar_colors = t["colors"]
     if legend_items is None:
         legend_items = [
             ("loopy", "loopy"),
@@ -147,10 +170,10 @@ def build_html(
             "Ollama 0.40.21 prefill measured through its API."
         )
     legend = "".join(
-        f'<span><i style="background:{COLORS[k]}"></i>{html.escape(label)}</span>'
+        f'<span><i style="background:{bar_colors[k]}"></i>{html.escape(label)}</span>'
         for k, label in legend_items
     )
-    cards_html = "".join(render_card(c, ratio_label) for c in cards)
+    cards_html = "".join(render_card(c, bar_colors, ratio_label) for c in cards)
 
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
@@ -159,8 +182,8 @@ def build_html(
 html, body {{
   width:760px;
   height:{height}px;
-  background:#0b0b0d;
-  color:#efefef;
+  background:{t["bg"]};
+  color:{t["fg"]};
   font:13px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing:antialiased;
 }}
@@ -174,14 +197,14 @@ h1 {{
   font-weight:700;
   letter-spacing:-0.015em;
   line-height:1.2;
-  color:#efefef;
+  color:{t["fg"]};
   margin-bottom:10px;
 }}
 .legend {{
   display:flex;
   align-items:center;
   gap:22px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:13px;
   margin-bottom:18px;
 }}
@@ -203,8 +226,8 @@ h1 {{
 }}
 .card {{
   height:{card_height}px;
-  background:#0b0b0d;
-  border:1px solid #2a2a2e;
+  background:{t["card_bg"]};
+  border:1px solid {t["border"]};
   border-radius:11px;
   padding:14px 18px 14px 18px;
   display:flex;
@@ -219,18 +242,18 @@ h1 {{
 .ctitle {{
   font-size:14.5px;
   font-weight:700;
-  color:#efefef;
+  color:{t["fg"]};
   line-height:1.25;
 }}
 .csub {{
   font-size:12px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   margin-top:2px;
 }}
 .ratio {{
   font-size:13px;
   font-weight:700;
-  color:#34d399;
+  color:{t["ratio"]};
   font-variant-numeric:tabular-nums;
   line-height:1.25;
 }}
@@ -247,7 +270,7 @@ h1 {{
   height:14px;
 }}
 .eng {{
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:13px;
 }}
 .track {{
@@ -264,7 +287,7 @@ h1 {{
   text-align:right;
   font-size:13.5px;
   font-variant-numeric:tabular-nums;
-  color:#efefef;
+  color:{t["fg"]};
   font-weight:500;
 }}
 .val.me {{
@@ -272,7 +295,7 @@ h1 {{
 }}
 .foot {{
   margin-top:16px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:12px;
   line-height:1.45;
 }}
@@ -289,14 +312,16 @@ def main() -> None:
     ap.add_argument("--png", type=Path, default=RESULTS / "loopy_qwen4_5090_final.png")
     ap.add_argument("--comparison", type=Path, default=RESULTS / "comparison_qwen4_5090.json")
     ap.add_argument("--ollama", type=Path, default=RESULTS / "ollama_qwen4_5090.json")
+    ap.add_argument("--theme", choices=["dark", "light"], default="dark")
     args = ap.parse_args()
 
     cards, date_str, rounds = load_metrics(args.comparison, args.ollama)
-    screenshot(build_html(cards, date_str, rounds), args.png, 640)
+    screenshot(build_html(cards, date_str, rounds, args.theme), args.png, 640)
 
 
 def screenshot(page: str, png: Path, height: int) -> None:
-    html_path = png.with_suffix(".html")
+    png_path = png.resolve()
+    html_path = png_path.with_suffix(".html")
     html_path.write_text(page, encoding="utf-8")
 
     chrome = next((c for c in CHROME_CANDIDATES if Path(c).exists() or shutil.which(c)), None)
@@ -310,7 +335,7 @@ def screenshot(page: str, png: Path, height: int) -> None:
             "--disable-gpu",
             "--hide-scrollbars",
             "--force-device-scale-factor=2",
-            f"--screenshot={png}",
+            f"--screenshot={png_path}",
             f"--window-size=760,{height}",
             html_path.as_uri(),
         ],
@@ -318,7 +343,7 @@ def screenshot(page: str, png: Path, height: int) -> None:
         capture_output=True,
     )
     html_path.unlink()
-    print(f"wrote {png}")
+    print(f"wrote {png_path}")
 
 
 if __name__ == "__main__":

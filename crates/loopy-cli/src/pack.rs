@@ -137,10 +137,8 @@ fn print_summary(s: &PackSummary) {
     }
 }
 
-pub fn execute(args: PackArgs) -> anyhow::Result<()> {
-    if !args.model.exists() {
-        anyhow::bail!("Model file not found: {}", args.model.display());
-    }
+pub fn execute(mut args: PackArgs) -> anyhow::Result<()> {
+    args.model = crate::models::resolve_model_arg(&args.model)?;
 
     let t0 = Instant::now();
     let is_lpack_input = args.model.extension().and_then(|e| e.to_str()) == Some("lpack");

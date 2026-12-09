@@ -39,6 +39,28 @@ fn parse_cuda_version(nvcc: &Path) -> Option<(u32, u32)> {
 }
 
 fn gencode_flags(nvcc: &Path) -> Vec<String> {
+    if let Ok(archs) = env::var("LOOPY_CUDA_ARCHS") {
+        let mut parsed: Vec<(u32, String)> = archs
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u32>().ok().map(|n| (n, s.to_string())))
+            .collect();
+        if !parsed.is_empty() {
+            parsed.sort_by_key(|(n, _)| *n);
+            parsed.dedup_by_key(|(n, _)| *n);
+            let mut flags = Vec::with_capacity(parsed.len() * 2 + 2);
+            for (_, arch) in &parsed {
+                flags.push("-gencode".into());
+                flags.push(format!("arch=compute_{arch},code=sm_{arch}"));
+            }
+            if let Some((_, highest)) = parsed.last() {
+                flags.push("-gencode".into());
+                flags.push(format!("arch=compute_{highest},code=compute_{highest}"));
+            }
+            return flags;
+        }
+    }
     if let Ok(arch) = env::var("LOOPY_CUDA_ARCH") {
         let trimmed = arch.trim();
         if !trimmed.is_empty() {
@@ -72,6 +94,7 @@ fn gencode_flags(nvcc: &Path) -> Vec<String> {
 fn main() {
     println!("cargo:rerun-if-changed=kernels/");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 

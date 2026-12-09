@@ -104,7 +104,17 @@ __device__ __forceinline__ T loopy_ld_act(const T* p) {
 static inline bool loopy_pdl_enabled() {
     static const bool on = [] {
         const char* e = getenv("LOOPY_QWEN4_PDL");
-        return !(e != nullptr && e[0] == '0');
+        if (e != nullptr && e[0] == '0') {
+            return false;
+        }
+        int dev = 0;
+        int cc_major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess
+            || cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            return false;
+        }
+        // Programmatic dependent launch requires Hopper (sm_90) or newer.
+        return cc_major >= 9;
     }();
     return on;
 }
@@ -1311,4 +1321,62 @@ __device__ __forceinline__ float qwen4_dot_bf16x8_f4(uint4 w, float4 x0, float4 
     acc0       = fmaf(__uint_as_float(w.w << 16),          x1.z, acc0);
     acc1       = fmaf(__uint_as_float(w.w & 0xFFFF0000u),  x1.w, acc1);
     return acc0 + acc1;
+}
+
+// 256-bit (32-byte) global cached weight load for sm_100+/sm_120 (emits LDG.E.256)
+// and in-place 4x4 uint2 transpose across each 4-lane quad (sub = lane & 3u).
+struct __align__(32) Qwen4U32x8 {
+    uint2 u[4];
+};
+
+__device__ __forceinline__ Qwen4U32x8 qwen4_ldg256_u2x4(const void* ptr) {
+    Qwen4U32x8 r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(r.u[0].x), "=r"(r.u[0].y), "=r"(r.u[1].x), "=r"(r.u[1].y),
+          "=r"(r.u[2].x), "=r"(r.u[2].y), "=r"(r.u[3].x), "=r"(r.u[3].y)
+        : "l"(ptr)
+    );
+#else
+    const uint4* p4 = reinterpret_cast<const uint4*>(ptr);
+    const uint4 a = __ldg(p4);
+    const uint4 b = __ldg(p4 + 1);
+    r.u[0] = make_uint2(a.x, a.y);
+    r.u[1] = make_uint2(a.z, a.w);
+    r.u[2] = make_uint2(b.x, b.y);
+    r.u[3] = make_uint2(b.z, b.w);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ uint2 qwen4_shfl_xor_u2(uint2 v, uint32_t lane_mask) {
+    uint2 out;
+    out.x = __shfl_xor_sync(0xffffffffu, v.x, lane_mask);
+    out.y = __shfl_xor_sync(0xffffffffu, v.y, lane_mask);
+    return out;
+}
+
+__device__ __forceinline__ void qwen4_xpose_quad_u2(Qwen4U32x8& r, uint32_t sub) {
+    const bool odd1 = (sub & 1u) != 0u;
+    const uint2 s0 = qwen4_shfl_xor_u2(odd1 ? r.u[0] : r.u[1], 1u);
+    const uint2 s1 = qwen4_shfl_xor_u2(odd1 ? r.u[2] : r.u[3], 1u);
+    if (odd1) {
+        r.u[0] = s0;
+        r.u[2] = s1;
+    } else {
+        r.u[1] = s0;
+        r.u[3] = s1;
+    }
+
+    const bool hi2 = (sub & 2u) != 0u;
+    const uint2 s2 = qwen4_shfl_xor_u2(hi2 ? r.u[0] : r.u[2], 2u);
+    const uint2 s3 = qwen4_shfl_xor_u2(hi2 ? r.u[1] : r.u[3], 2u);
+    if (hi2) {
+        r.u[0] = s2;
+        r.u[1] = s3;
+    } else {
+        r.u[2] = s2;
+        r.u[3] = s3;
+    }
 }

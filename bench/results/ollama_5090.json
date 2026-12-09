@@ -2,7 +2,7 @@
   "schema_version": 1,
   "generated_at_utc": "2026-12-05T02:52:32.208396+00:00",
   "ollama_version": "0.40.21",
-  "model": "/data/home/.cache/loopy/models/gemma-4-26B_q4_0-it.gguf",
+  "model": "~/.cache/loopy/models/gemma-4-26B_q4_0-it.gguf",
   "ollama_model_name": "loopy-gemma4-26b-q4",
   "rounds": 2,
   "max_tokens": 128,

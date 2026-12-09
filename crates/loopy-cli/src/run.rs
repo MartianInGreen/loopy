@@ -121,6 +121,7 @@ fn sampling_from_args(args: &RunArgs) -> SamplingParams {
         top_p: args.top_p,
         min_p: args.min_p.unwrap_or(0.0),
         seed: args.seed.unwrap_or(0x5EED_1009),
+        ..SamplingParams::default()
     }
 }
 
@@ -600,10 +601,8 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     Ok(())
 }
 
-pub fn execute(args: RunArgs) -> anyhow::Result<()> {
-    if !args.model.exists() {
-        anyhow::bail!("Model file not found: {}", args.model.display());
-    }
+pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
+    args.model = crate::models::resolve_model_arg(&args.model)?;
     if let Some(ref assistant) = args.assistant {
         if !assistant.exists() {
             anyhow::bail!("Assistant GGUF file not found: {}", assistant.display());

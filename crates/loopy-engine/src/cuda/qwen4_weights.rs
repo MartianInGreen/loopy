@@ -312,6 +312,7 @@ pub struct Qwen4HcWeights {
 pub struct Qwen4PleWeights {
     pub ple_key: Qwen4MatrixWeight,
     pub ple_value: Qwen4MatrixWeight,
+    pub ple_kv: Option<Qwen4MatrixWeight>,
     pub norm_key: CudaBufferView,
     pub norm_query: CudaBufferView,
     pub norm_conv: CudaBufferView,
@@ -423,6 +424,16 @@ pub struct Qwen4PleGpu {
     pub params: CudaBufferView,
 }
 
+pub struct Qwen4BitPlane4 {
+    pub w_hi: CudaBufferView,
+    pub r_norm: CudaBufferView,
+}
+
+#[inline]
+pub fn lmh_exact_prune_enabled() -> bool {
+    std::env::var("LOOPY_QWEN4_LMH_EXACT_PRUNE").map_or(true, |v| v.trim() != "0")
+}
+
 pub struct Qwen4Weights {
     device: CudaDevice,
     /// Declared before `gguf` so the pinned registration drops before the mmap goes away.
@@ -438,6 +449,7 @@ pub struct Qwen4Weights {
     pub output_weight: Option<Qwen4MatrixWeight>,
     /// Raw GGUF fallback for `output.weight` (or tied `token_embd`) when not `Q8_0` or `Q6_K`.
     pub output_weight_raw: Option<(CudaQuantType, CudaBufferView)>,
+    pub lm_head_bp4: Option<Qwen4BitPlane4>,
     pub output_hc: Qwen4HcWeights,
     pub trunk_layers: Vec<Qwen4LayerWeights>,
     pub mtp: Option<Qwen4MtpWeights>,
@@ -982,18 +994,111 @@ impl Qwen4Uploader {
 
         let ple = if lcfg.has_ple {
             let ple_dim = config.ple_dim();
-            let ple_key = self.upload_matrix_2d(
-                gguf,
-                &format!("blk.{layer_idx}.ple_key.weight"),
-                ple_dim,
-                hc_dim,
-            )?;
-            let ple_value = self.upload_matrix_2d(
-                gguf,
-                &format!("blk.{layer_idx}.ple_value.weight"),
-                ple_dim,
-                d,
-            )?;
+            let ple_k_name = format!("blk.{layer_idx}.ple_key.weight");
+            let ple_v_name = format!("blk.{layer_idx}.ple_value.weight");
+            let k_info = gguf.require_tensor(&ple_k_name)?;
+            let v_info = gguf.require_tensor(&ple_v_name)?;
+            if k_info.dims[0] as usize != ple_dim || k_info.dims[1] as usize != hc_dim {
+                return Err(EngineError::InvalidArgument(format!(
+                    "tensor '{ple_k_name}' dims {:?} != [{ple_dim}, {hc_dim}]",
+                    k_info.dims
+                )));
+            }
+            if v_info.dims[0] as usize != ple_dim || v_info.dims[1] as usize != d {
+                return Err(EngineError::InvalidArgument(format!(
+                    "tensor '{ple_v_name}' dims {:?} != [{ple_dim}, {d}]",
+                    v_info.dims
+                )));
+            }
+            let (ple_kv, ple_key, ple_value) = if ple_dim % 32 == 0
+                && k_info.ggml_type == GgmlType::Q8_0
+                && v_info.ggml_type == GgmlType::Q8_0
+            {
+                let total_rows = hc_dim + d;
+                let n_blocks = ple_dim / 32;
+                let row_bytes = n_blocks * 34;
+                let label = format!("blk.{layer_idx}.ple_kv");
+                let qs_buf = self.alloc_buf(total_rows * n_blocks * 32, &label)?;
+                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &label)?;
+                let k_raw = gguf.tensor_data(k_info);
+                let v_raw = gguf.tensor_data(v_info);
+                self.repack_q8_0_rows(k_raw, &qs_buf, &sc_buf, hc_dim, n_blocks, row_bytes, 0)?;
+                self.repack_q8_0_rows(
+                    v_raw,
+                    &qs_buf,
+                    &sc_buf,
+                    d,
+                    n_blocks,
+                    row_bytes,
+                    hc_dim,
+                )?;
+                self.evict_tensor_pages(gguf, k_raw);
+                self.evict_tensor_pages(gguf, v_raw);
+                let qs_full = qs_buf.full_view();
+                let sc_full = sc_buf.full_view();
+                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
+                    let qs_bytes = rows * n_blocks * 32;
+                    let sc_bytes = rows * n_blocks * 2;
+                    Ok(Qwen4MatrixWeight::Q8_0(CudaPackedQ8_0Parts {
+                        qs: qs_full.slice(row_off * n_blocks * 32, qs_bytes)?,
+                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
+                        n_rows: rows,
+                        n_cols: ple_dim,
+                        byte_size: qs_bytes + sc_bytes,
+                    }))
+                };
+                (
+                    Some(mk(0, total_rows)?),
+                    mk(0, hc_dim)?,
+                    mk(hc_dim, d)?,
+                )
+            } else if ple_dim % 32 == 0
+                && k_info.ggml_type == GgmlType::Q4_0
+                && v_info.ggml_type == GgmlType::Q4_0
+            {
+                let total_rows = hc_dim + d;
+                let n_blocks = ple_dim / 32;
+                let row_bytes = n_blocks * 18;
+                let label = format!("blk.{layer_idx}.ple_kv");
+                let qs_buf = self.alloc_buf(total_rows * n_blocks * 16, &label)?;
+                let sc_buf = self.alloc_buf(total_rows * n_blocks * 2, &label)?;
+                let k_raw = gguf.tensor_data(k_info);
+                let v_raw = gguf.tensor_data(v_info);
+                self.repack_q4_0_rows(k_raw, &qs_buf, &sc_buf, hc_dim, n_blocks, row_bytes, 0)?;
+                self.repack_q4_0_rows(
+                    v_raw,
+                    &qs_buf,
+                    &sc_buf,
+                    d,
+                    n_blocks,
+                    row_bytes,
+                    hc_dim,
+                )?;
+                self.evict_tensor_pages(gguf, k_raw);
+                self.evict_tensor_pages(gguf, v_raw);
+                let qs_full = qs_buf.full_view();
+                let sc_full = sc_buf.full_view();
+                let mk = |row_off: usize, rows: usize| -> Result<Qwen4MatrixWeight> {
+                    let qs_bytes = rows * n_blocks * 16;
+                    let sc_bytes = rows * n_blocks * 2;
+                    Ok(Qwen4MatrixWeight::Q4_0(CudaPackedQ4Parts {
+                        qs: qs_full.slice(row_off * n_blocks * 16, qs_bytes)?,
+                        scales: sc_full.slice(row_off * n_blocks * 2, sc_bytes)?,
+                        n_rows: rows,
+                        n_cols: ple_dim,
+                        byte_size: qs_bytes + sc_bytes,
+                    }))
+                };
+                (
+                    Some(mk(0, total_rows)?),
+                    mk(0, hc_dim)?,
+                    mk(hc_dim, d)?,
+                )
+            } else {
+                let ple_key = self.upload_matrix_2d(gguf, &ple_k_name, ple_dim, hc_dim)?;
+                let ple_value = self.upload_matrix_2d(gguf, &ple_v_name, ple_dim, d)?;
+                (None, ple_key, ple_value)
+            };
             let norm_key =
                 self.upload_1d_f32(gguf, &format!("blk.{layer_idx}.ple_norm_key.weight"), hc_dim)?;
             let norm_query = self.upload_1d_f32(
@@ -1015,6 +1120,7 @@ impl Qwen4Uploader {
             Some(Qwen4PleWeights {
                 ple_key,
                 ple_value,
+                ple_kv,
                 norm_key,
                 norm_query,
                 norm_conv,
@@ -1446,6 +1552,33 @@ impl Qwen4Weights {
             }
             None => token_embd_raw.clone(),
         };
+        let lm_head_bp4 = if lmh_exact_prune_enabled() {
+            if let Qwen4MatrixWeight::Q8_0(p) = output_weight.as_ref().unwrap_or(&token_embd) {
+                if p.n_cols == 2048 {
+                    let w_hi_buf = up.alloc_buf(p.n_rows * (p.n_cols / 2), "lm_head.bp4.hi")?;
+                    let r_norm_buf = up.alloc_buf(p.n_rows * 2, "lm_head.bp4.rnorm")?;
+                    up.kernels.qwen4_split_q8_0_bitplane4(
+                        &up.stream,
+                        p.qs.dev_ptr(),
+                        p.scales.dev_ptr(),
+                        p.n_rows as u32,
+                        p.n_cols as u32,
+                        w_hi_buf.dev_ptr(),
+                        r_norm_buf.dev_ptr(),
+                    )?;
+                    Some(Qwen4BitPlane4 {
+                        w_hi: w_hi_buf.full_view(),
+                        r_norm: r_norm_buf.full_view(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let output_hc = up.load_hc_weights(
             &gguf,
@@ -1536,6 +1669,7 @@ impl Qwen4Weights {
             token_embd_raw,
             output_weight,
             output_weight_raw,
+            lm_head_bp4,
             output_hc,
             trunk_layers,
             mtp,

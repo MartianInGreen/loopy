@@ -57,6 +57,9 @@ void launch_repack_q4_k_raw_to_cuda(cudaStream_t, const uint8_t*, uint4*, uint32
 void launch_qwen4_quant_warmup(cudaStream_t);
 void launch_embed_lookup_q8_0(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, const uint32_t*, uint32_t, const DeviceStepState*, uint32_t, int, float*);
 void launch_lm_head_q8_0_argmax(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, const float*, uint32_t, float*, uint32_t*, uint32_t*, DeviceStepState*, int);
+void launch_lm_head_q8_0_argmax_fused(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, const float*, uint32_t, float*, uint32_t*, uint32_t*, DeviceStepState*, int, unsigned int*);
+void launch_qwen4_split_q8_0_bitplane4(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, uint32_t*, __half*);
+void launch_lm_head_q8_0_argmax_prune4(cudaStream_t, const uint4*, const __half*, const uint32_t*, const __half*, uint32_t, uint32_t, const float*, uint32_t, const uint32_t*, float*, uint32_t*, float*, uint32_t*, uint32_t*, DeviceStepState*, int, unsigned int*);
 void launch_lm_head_q8_0_logits(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, const float*, uint32_t, float*);
 void launch_q8_0_gemm_packed(cudaStream_t, const uint4*, const __half*, uint32_t, uint32_t, const float*, uint32_t, float*);
 void launch_q4_k_gemm_packed(cudaStream_t, const uint4*, const uint32_t*, const __half2*, uint32_t, uint32_t, const float*, uint32_t, float*);
@@ -80,6 +83,15 @@ int launch_qwen4_moe_shexp_fused(
     const float*, int, const void*, const void*, const void*, const void*, const void*, const void*,
     uint32_t, float*, float*
 );
+int launch_qwen4_moe_shexp_fused_d4(
+    cudaStream_t, const int32_t*, const float*,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float*,
+    int, const void*, const void*, const void*, const void*,
+    int, const void*, const void*, const void*, const void*,
+    int, const void*, const void*, const void*, const void*,
+    const float*, int, const void*, const void*, const void*, const void*, const void*, const void*,
+    uint32_t, float*, float*, void*
+);
 void launch_qwen4_shexp_swiglu_add(
     cudaStream_t, const float*, const float*,
     int, const void*, const void*, const void*, const void*, const void*, const void*,
@@ -89,6 +101,8 @@ void launch_qwen4_shexp_swiglu_add(
 // Qwen4 architecture op kernels (`qwen4_ops.cu`)
 void launch_qwen4_ple_gather(cudaStream_t, const uint8_t*, int, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint64_t*, uint32_t*, const DeviceStepState*, uint32_t, uint32_t, float, float*);
 void launch_qwen4_ple_gather_window(cudaStream_t, const uint8_t*, int, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint64_t*, uint32_t*, const DeviceStepState*, uint32_t, uint32_t, float, float*, const uint32_t*);
+void launch_qwen4_ple_gather_tree3(cudaStream_t, const uint8_t*, int, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint64_t*, uint32_t*, const DeviceStepState*, uint32_t, float, float*, const uint32_t*);
+void launch_qwen4_ple_gather_batched(cudaStream_t, const uint8_t*, int, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint64_t*, uint32_t*, uint64_t, const uint32_t*, const uint32_t*, const uint32_t*, uint32_t, float, float*);
 void launch_qwen4_hc_init(cudaStream_t, const float*, uint32_t, uint32_t, uint32_t, float*);
 void launch_qwen4_grouped_rmsnorm(cudaStream_t, const float*, const float*, uint32_t, uint32_t, uint32_t, float, float*);
 void launch_qwen4_hc_silu_scale_split(cudaStream_t, const float*, uint32_t, uint32_t, uint32_t, float*, float*);
@@ -98,12 +112,16 @@ void launch_qwen4_hc_post_combine_rmsnorm(cudaStream_t, float*, const float*, co
 void launch_qwen4_ple_gate_norm(cudaStream_t, const float*, const float*, const float*, const float*, const float*, const float*, uint32_t, uint32_t, uint32_t, float, float*, float*);
 void launch_qwen4_ple_dilated_conv1d_add(cudaStream_t, const float*, const float*, const __half*, float*, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*);
 void launch_qwen4_ple_dilated_conv1d_add_pp(cudaStream_t, const float*, const float*, const __half*, float*, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*, float*);
+void launch_qwen4_ple_dilated_conv1d_add_pp2(cudaStream_t, const float*, const float*, const __half*, float*, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*, float*, float*);
 void launch_qwen4_gdn_beta_decay(cudaStream_t, const float*, const float*, const float*, const float*, uint32_t, uint32_t, float*, float*);
 void launch_qwen4_gdn_conv1d_silu_l2norm(cudaStream_t, const float*, uint32_t, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, const uint32_t*, uint64_t, float*, float*, float*);
 void launch_qwen4_gdn_conv1d_silu_l2norm_pp(cudaStream_t, const float*, uint32_t, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, const uint32_t*, uint64_t, float*, float*, float*, float*);
+void launch_qwen4_gdn_conv1d_silu_l2norm_pp2(cudaStream_t, const float*, uint32_t, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, const uint32_t*, uint64_t, float*, float*, float*, float*, float*);
+void launch_qwen4_gdn_wy_prefill(cudaStream_t, const float*, const float*, const float*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float*);
 void launch_qwen4_gdn_recurrence(cudaStream_t, const float*, const float*, const float*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*);
 void launch_qwen4_gdn_recurrence_gated(cudaStream_t, const float*, const float*, const float*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*, const float*, uint32_t, uint32_t, const float*, float, unsigned int*);
 void launch_qwen4_gdn_recurrence_gated_pp(cudaStream_t, const float*, const float*, const float*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*, const float*, uint32_t, uint32_t, const float*, float, unsigned int*, float*);
+void launch_qwen4_gdn_recurrence_gated_pp2(cudaStream_t, const float*, const float*, const float*, const float*, const float*, float*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t*, uint64_t, float*, const float*, uint32_t, uint32_t, const float*, float, unsigned int*, float*, float*);
 void launch_qwen4_gdn_sigmoid_gated_rmsnorm(cudaStream_t, const float*, const float*, uint32_t, uint32_t, const float*, uint32_t, uint32_t, uint32_t, float, float*);
 void launch_qwen4_qsa_qknorm_rope_kvwrite(cudaStream_t, const float*, const float*, const float*, const float*, const float*, __half*, __half*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, const DeviceStepState*, int, const uint32_t*, const uint64_t*, const uint64_t*, float*, float*);
 void launch_qwen4_qsa_qknorm_rope_kvwrite_packed(cudaStream_t, const float*, const float*, const float*, const float*, const float*, __half*, __half*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, const DeviceStepState*, int, const uint32_t*, const uint64_t*, const uint64_t*, float*, float*, uint32_t);
@@ -369,6 +387,157 @@ int32_t loopy_cuda_graph_destroy(uint64_t graph_exec) {
     return static_cast<int32_t>(cudaGraphExecDestroy(
         reinterpret_cast<cudaGraphExec_t>(static_cast<uintptr_t>(graph_exec))
     ));
+}
+
+int32_t loopy_cuda_graph_create(uint64_t* out_graph) {
+    cudaGraph_t graph = nullptr;
+    cudaError_t err = cudaGraphCreate(&graph, 0);
+    if (out_graph != nullptr) {
+        *out_graph = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(graph));
+    }
+    return static_cast<int32_t>(err);
+}
+
+int32_t loopy_cuda_graph_destroy_raw(uint64_t graph) {
+    return static_cast<int32_t>(cudaGraphDestroy(
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph))
+    ));
+}
+
+int32_t loopy_cuda_graph_end_capture_raw(uint64_t stream, uint64_t* out_graph) {
+    cudaGraph_t graph = nullptr;
+    cudaError_t err = cudaStreamEndCapture(st_from_u64(stream), &graph);
+    if (out_graph != nullptr) {
+        *out_graph = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(graph));
+    }
+    return static_cast<int32_t>(err);
+}
+
+int32_t loopy_cuda_graph_instantiate(uint64_t graph, uint64_t* out_graph_exec) {
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t err = cudaGraphInstantiateWithFlags(
+        &exec,
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph)),
+        0
+    );
+    if (out_graph_exec != nullptr) {
+        *out_graph_exec = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(exec));
+    }
+    return static_cast<int32_t>(err);
+}
+
+int32_t loopy_cuda_graph_add_child_node(
+    uint64_t graph, uint64_t child_graph, const uint64_t* deps, uint32_t n_deps, uint64_t* out_node
+) {
+    if (n_deps > 16u) return static_cast<int32_t>(cudaErrorInvalidValue);
+    cudaGraphNode_t dep_arr[16];
+    for (uint32_t i = 0u; i < n_deps; ++i) {
+        dep_arr[i] = reinterpret_cast<cudaGraphNode_t>(static_cast<uintptr_t>(deps[i]));
+    }
+    cudaGraphNode_t node = nullptr;
+    cudaError_t err = cudaGraphAddChildGraphNode(
+        &node,
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph)),
+        n_deps > 0u ? dep_arr : nullptr,
+        static_cast<size_t>(n_deps),
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(child_graph))
+    );
+    if (out_node != nullptr) {
+        *out_node = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node));
+    }
+    return static_cast<int32_t>(err);
+}
+
+int32_t loopy_cuda_graph_cond_handle_create(
+    uint64_t graph, uint32_t default_val, uint32_t flags, uint64_t* out_handle
+) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    cudaGraphConditionalHandle handle = 0;
+    cudaError_t err = cudaGraphConditionalHandleCreate(
+        &handle,
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph)),
+        default_val,
+        (flags != 0u) ? cudaGraphCondAssignDefault : 0u
+    );
+    if (out_handle != nullptr) {
+        *out_handle = static_cast<uint64_t>(handle);
+    }
+    return static_cast<int32_t>(err);
+#else
+    (void)graph; (void)default_val; (void)flags;
+    if (out_handle != nullptr) *out_handle = 0ULL;
+    return static_cast<int32_t>(cudaErrorNotSupported);
+#endif
+}
+
+int32_t loopy_cuda_graph_add_cond_node(
+    uint64_t graph, uint64_t cond_handle, int32_t cond_type, uint32_t n_bodies,
+    const uint64_t* deps, uint32_t n_deps, uint64_t* out_node, uint64_t* out_body_graphs
+) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    if (n_deps > 16u || n_bodies == 0u || out_body_graphs == nullptr) {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    cudaGraphConditionalNodeType ctype;
+    if (cond_type == 0) {
+        ctype = cudaGraphCondTypeIf;
+    } else if (cond_type == 1) {
+        ctype = cudaGraphCondTypeWhile;
+    } else if (cond_type == 2) {
+#if CUDART_VERSION >= 12080
+        ctype = cudaGraphCondTypeSwitch;
+#else
+        return static_cast<int32_t>(cudaErrorNotSupported);
+#endif
+    } else {
+        return static_cast<int32_t>(cudaErrorInvalidValue);
+    }
+    cudaGraphNode_t dep_arr[16];
+    for (uint32_t i = 0u; i < n_deps; ++i) {
+        dep_arr[i] = reinterpret_cast<cudaGraphNode_t>(static_cast<uintptr_t>(deps[i]));
+    }
+    cudaGraphNodeParams params{};
+    params.type = cudaGraphNodeTypeConditional;
+    params.conditional.handle = static_cast<cudaGraphConditionalHandle>(cond_handle);
+    params.conditional.type = ctype;
+    params.conditional.size = n_bodies;
+    cudaGraphNode_t node = nullptr;
+    const cudaGraphNode_t* dep_ptr = (n_deps > 0u) ? dep_arr : nullptr;
+#if CUDART_VERSION >= 13000
+    cudaError_t err = cudaGraphAddNode(
+        &node,
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph)),
+        dep_ptr,
+        nullptr,
+        static_cast<size_t>(n_deps),
+        &params
+    );
+#else
+    cudaError_t err = cudaGraphAddNode(
+        &node,
+        reinterpret_cast<cudaGraph_t>(static_cast<uintptr_t>(graph)),
+        dep_ptr,
+        static_cast<size_t>(n_deps),
+        &params
+    );
+#endif
+    if (err != cudaSuccess) {
+        return static_cast<int32_t>(err);
+    }
+    if (out_node != nullptr) {
+        *out_node = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node));
+    }
+    if (params.conditional.phGraph_out != nullptr) {
+        for (uint32_t i = 0u; i < n_bodies; ++i) {
+            out_body_graphs[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(params.conditional.phGraph_out[i]));
+        }
+    }
+    return static_cast<int32_t>(cudaSuccess);
+#else
+    (void)graph; (void)cond_handle; (void)cond_type; (void)n_bodies;
+    (void)deps; (void)n_deps; (void)out_node; (void)out_body_graphs;
+    return static_cast<int32_t>(cudaErrorNotSupported);
+#endif
 }
 
 // Kernel wrappers
@@ -931,6 +1100,51 @@ int32_t loopy_cuda_lm_head_q8_0_argmax(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+int32_t loopy_cuda_lm_head_q8_0_argmax_fused(
+    uint64_t stream, uint64_t w_qs, uint64_t w_scales, uint32_t n_rows, uint32_t n_cols,
+    uint64_t x, uint32_t n_tok, uint64_t partial_vals, uint64_t partial_idxs,
+    uint64_t out_tokens, uint64_t state_ptr, int32_t update_state, uint64_t lmh_done
+) {
+    launch_lm_head_q8_0_argmax_fused(
+        st_from_u64(stream), ptr_from_u64<const uint4>(w_qs), ptr_from_u64<const __half>(w_scales),
+        n_rows, n_cols, ptr_from_u64<const float>(x), n_tok,
+        ptr_from_u64<float>(partial_vals), ptr_from_u64<uint32_t>(partial_idxs),
+        ptr_from_u64<uint32_t>(out_tokens), ptr_from_u64<DeviceStepState>(state_ptr), update_state,
+        ptr_from_u64<unsigned int>(lmh_done)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_split_q8_0_bitplane4(
+    uint64_t stream, uint64_t w_qs, uint64_t w_scales, uint32_t n_rows, uint32_t n_cols,
+    uint64_t w_hi_out, uint64_t r_norm_out
+) {
+    launch_qwen4_split_q8_0_bitplane4(
+        st_from_u64(stream), ptr_from_u64<const uint4>(w_qs), ptr_from_u64<const __half>(w_scales),
+        n_rows, n_cols, ptr_from_u64<uint32_t>(w_hi_out), ptr_from_u64<__half>(r_norm_out)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_lm_head_q8_0_argmax_prune4(
+    uint64_t stream, uint64_t w_qs, uint64_t w_scales, uint64_t w_hi, uint64_t w_r_norm,
+    uint32_t n_rows, uint32_t n_cols, uint64_t x, uint32_t n_tok, uint64_t seed_tok_ids,
+    uint64_t x_norm_tmp, uint64_t lb_u32_tmp, uint64_t partial_vals, uint64_t partial_idxs,
+    uint64_t out_tokens, uint64_t state_ptr, int32_t update_state, uint64_t lmh_done
+) {
+    launch_lm_head_q8_0_argmax_prune4(
+        st_from_u64(stream), ptr_from_u64<const uint4>(w_qs), ptr_from_u64<const __half>(w_scales),
+        ptr_from_u64<const uint32_t>(w_hi), ptr_from_u64<const __half>(w_r_norm),
+        n_rows, n_cols, ptr_from_u64<const float>(x), n_tok,
+        ptr_from_u64<const uint32_t>(seed_tok_ids),
+        ptr_from_u64<float>(x_norm_tmp), ptr_from_u64<uint32_t>(lb_u32_tmp),
+        ptr_from_u64<float>(partial_vals), ptr_from_u64<uint32_t>(partial_idxs),
+        ptr_from_u64<uint32_t>(out_tokens), ptr_from_u64<DeviceStepState>(state_ptr), update_state,
+        ptr_from_u64<unsigned int>(lmh_done)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
 int32_t loopy_cuda_lm_head_q8_0_logits(
     uint64_t stream, uint64_t w_qs, uint64_t w_scales, uint32_t n_rows, uint32_t n_cols,
     uint64_t x, uint32_t n_tok, uint64_t logits
@@ -1051,6 +1265,37 @@ int32_t loopy_cuda_qwen4_moe_shexp_fused(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+int32_t loopy_cuda_qwen4_moe_shexp_fused_d4(
+    uint64_t stream, uint64_t topk_experts, uint64_t topk_weights,
+    uint32_t n_tok, uint32_t top_k, uint32_t n_experts, uint32_t d, uint32_t moe_ff,
+    uint64_t x,
+    int32_t gate_qtype, uint64_t gate_p0, uint64_t gate_p1, uint64_t gate_p2, uint64_t gate_p3,
+    int32_t up_qtype, uint64_t up_p0, uint64_t up_p1, uint64_t up_p2, uint64_t up_p3,
+    int32_t down_qtype, uint64_t down_p0, uint64_t down_p1, uint64_t down_p2, uint64_t down_p3,
+    uint64_t sh_gate_inp, int32_t sh_qtype,
+    uint64_t sh_g_p0, uint64_t sh_g_p1, uint64_t sh_u_p0, uint64_t sh_u_p1, uint64_t sh_d_p0, uint64_t sh_d_p1,
+    uint32_t shexp_ff, uint64_t slot_inter, uint64_t moe_out, uint64_t d4_scratch
+) {
+    const int handled = launch_qwen4_moe_shexp_fused_d4(
+        st_from_u64(stream), ptr_from_u64<const int32_t>(topk_experts), ptr_from_u64<const float>(topk_weights),
+        n_tok, top_k, n_experts, d, moe_ff, ptr_from_u64<const float>(x),
+        gate_qtype, ptr_from_u64<const void>(gate_p0), ptr_from_u64<const void>(gate_p1),
+        ptr_from_u64<const void>(gate_p2), ptr_from_u64<const void>(gate_p3),
+        up_qtype, ptr_from_u64<const void>(up_p0), ptr_from_u64<const void>(up_p1),
+        ptr_from_u64<const void>(up_p2), ptr_from_u64<const void>(up_p3),
+        down_qtype, ptr_from_u64<const void>(down_p0), ptr_from_u64<const void>(down_p1),
+        ptr_from_u64<const void>(down_p2), ptr_from_u64<const void>(down_p3),
+        ptr_from_u64<const float>(sh_gate_inp), sh_qtype,
+        ptr_from_u64<const void>(sh_g_p0), ptr_from_u64<const void>(sh_g_p1),
+        ptr_from_u64<const void>(sh_u_p0), ptr_from_u64<const void>(sh_u_p1),
+        ptr_from_u64<const void>(sh_d_p0), ptr_from_u64<const void>(sh_d_p1),
+        shexp_ff, ptr_from_u64<float>(slot_inter), ptr_from_u64<float>(moe_out),
+        ptr_from_u64<void>(d4_scratch)
+    );
+    if (!handled) return -1;
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
 int32_t loopy_cuda_qwen4_shexp_swiglu_add(
     uint64_t stream, uint64_t x, uint64_t gate_inp_shexp,
     int32_t qtype, uint64_t g_p0, uint64_t g_p1, uint64_t u_p0, uint64_t u_p1,
@@ -1093,6 +1338,39 @@ int32_t loopy_cuda_qwen4_ple_gather_window(
         ptr_from_u64<const uint64_t>(params), ptr_from_u64<uint32_t>(hist),
         ptr_from_u64<const DeviceStepState>(state), start_pos, n_tok, scale, ptr_from_u64<float>(out),
         ptr_from_u64<const uint32_t>(tok_ids)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_ple_gather_tree3(
+    uint64_t stream, uint64_t table, int32_t ggml_type, uint64_t row_bytes, uint64_t n_rows,
+    uint32_t head_dim, uint32_t n_heads, uint32_t heads_per_ngram, uint32_t ngram_size, uint32_t eos,
+    uint64_t params, uint64_t hist, uint64_t state, uint32_t start_pos, float scale, uint64_t out,
+    uint64_t tok_ids
+) {
+    launch_qwen4_ple_gather_tree3(
+        st_from_u64(stream), ptr_from_u64<const uint8_t>(table), ggml_type, row_bytes, n_rows,
+        head_dim, n_heads, heads_per_ngram, ngram_size, eos,
+        ptr_from_u64<const uint64_t>(params), ptr_from_u64<uint32_t>(hist),
+        ptr_from_u64<const DeviceStepState>(state), start_pos, scale, ptr_from_u64<float>(out),
+        ptr_from_u64<const uint32_t>(tok_ids)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_ple_gather_batched(
+    uint64_t stream, uint64_t table, int32_t ggml_type, uint64_t row_bytes, uint64_t n_rows,
+    uint32_t head_dim, uint32_t n_heads, uint32_t heads_per_ngram, uint32_t ngram_size, uint32_t eos,
+    uint64_t params, uint64_t hist, uint64_t hist_slot_stride,
+    uint64_t batch_pos, uint64_t batch_slots, uint64_t tok_ids,
+    uint32_t n_tok, float scale, uint64_t out
+) {
+    launch_qwen4_ple_gather_batched(
+        st_from_u64(stream), ptr_from_u64<const uint8_t>(table), ggml_type, row_bytes, n_rows,
+        head_dim, n_heads, heads_per_ngram, ngram_size, eos,
+        ptr_from_u64<const uint64_t>(params), ptr_from_u64<uint32_t>(hist), hist_slot_stride,
+        ptr_from_u64<const uint32_t>(batch_pos), ptr_from_u64<const uint32_t>(batch_slots),
+        ptr_from_u64<const uint32_t>(tok_ids), n_tok, scale, ptr_from_u64<float>(out)
     );
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -1226,6 +1504,22 @@ int32_t loopy_cuda_qwen4_ple_dilated_conv1d_add_pp(
     return static_cast<int32_t>(cudaGetLastError());
 }
 
+int32_t loopy_cuda_qwen4_ple_dilated_conv1d_add_pp2(
+    uint64_t stream, uint64_t normed, uint64_t gated, uint64_t conv_w_f16, uint64_t ple_conv_state,
+    uint32_t n_tok, uint32_t channels, uint32_t conv_kernel, uint32_t dilation,
+    uint64_t batch_slots, uint64_t batch_state_stride, uint64_t res_hc,
+    uint64_t ple_conv_state_mid, uint64_t ple_conv_state_mid1
+) {
+    launch_qwen4_ple_dilated_conv1d_add_pp2(
+        st_from_u64(stream), ptr_from_u64<const float>(normed), ptr_from_u64<const float>(gated),
+        ptr_from_u64<const __half>(conv_w_f16), ptr_from_u64<float>(ple_conv_state),
+        n_tok, channels, conv_kernel, dilation,
+        ptr_from_u64<const uint32_t>(batch_slots), batch_state_stride, ptr_from_u64<float>(res_hc),
+        ptr_from_u64<float>(ple_conv_state_mid), ptr_from_u64<float>(ple_conv_state_mid1)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
 int32_t loopy_cuda_qwen4_gdn_beta_decay(
     uint64_t stream, uint64_t ba_or_beta, uint64_t alpha_in, uint64_t dt_bias, uint64_t ssm_a,
     uint32_t n_tok, uint32_t n_v_heads, uint64_t beta_out, uint64_t g_out
@@ -1267,6 +1561,35 @@ int32_t loopy_cuda_qwen4_gdn_conv1d_silu_l2norm_pp(
         ptr_from_u64<const uint32_t>(batch_slots), batch_state_stride,
         ptr_from_u64<float>(q_out), ptr_from_u64<float>(k_out), ptr_from_u64<float>(v_out),
         ptr_from_u64<float>(conv_state_mid)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_gdn_conv1d_silu_l2norm_pp2(
+    uint64_t stream, uint64_t qkv_in, uint32_t qkv_stride, uint64_t conv_w, uint64_t conv_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
+    uint32_t conv_kernel, float eps, uint64_t batch_slots, uint64_t batch_state_stride,
+    uint64_t q_out, uint64_t k_out, uint64_t v_out, uint64_t conv_state_mid, uint64_t conv_state_mid1
+) {
+    launch_qwen4_gdn_conv1d_silu_l2norm_pp2(
+        st_from_u64(stream), ptr_from_u64<const float>(qkv_in), qkv_stride,
+        ptr_from_u64<const float>(conv_w), ptr_from_u64<float>(conv_state),
+        n_tok, h_k, h_v, head_k_dim, head_v_dim, conv_kernel, eps,
+        ptr_from_u64<const uint32_t>(batch_slots), batch_state_stride,
+        ptr_from_u64<float>(q_out), ptr_from_u64<float>(k_out), ptr_from_u64<float>(v_out),
+        ptr_from_u64<float>(conv_state_mid), ptr_from_u64<float>(conv_state_mid1)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_gdn_wy_prefill(
+    uint64_t stream, uint64_t q, uint64_t k, uint64_t v, uint64_t g, uint64_t beta, uint64_t ssm_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim, uint64_t out
+) {
+    launch_qwen4_gdn_wy_prefill(
+        st_from_u64(stream), ptr_from_u64<const float>(q), ptr_from_u64<const float>(k),
+        ptr_from_u64<const float>(v), ptr_from_u64<const float>(g), ptr_from_u64<const float>(beta),
+        ptr_from_u64<float>(ssm_state), n_tok, h_k, h_v, head_k_dim, head_v_dim, ptr_from_u64<float>(out)
     );
     return static_cast<int32_t>(cudaGetLastError());
 }
@@ -1317,6 +1640,25 @@ int32_t loopy_cuda_qwen4_gdn_recurrence_gated_pp(
         ptr_from_u64<const float>(z), z_stride, z_offset,
         ptr_from_u64<const float>(ssm_norm), eps, ptr_from_u64<unsigned int>(gdn_done),
         ptr_from_u64<float>(ssm_state_mid)
+    );
+    return static_cast<int32_t>(cudaGetLastError());
+}
+
+int32_t loopy_cuda_qwen4_gdn_recurrence_gated_pp2(
+    uint64_t stream, uint64_t q, uint64_t k, uint64_t v, uint64_t g, uint64_t beta, uint64_t ssm_state,
+    uint32_t n_tok, uint32_t h_k, uint32_t h_v, uint32_t head_k_dim, uint32_t head_v_dim,
+    uint64_t batch_slots, uint64_t batch_state_stride, uint64_t out,
+    uint64_t z, uint32_t z_stride, uint32_t z_offset, uint64_t ssm_norm, float eps, uint64_t gdn_done,
+    uint64_t ssm_state_mid, uint64_t ssm_state_mid1
+) {
+    launch_qwen4_gdn_recurrence_gated_pp2(
+        st_from_u64(stream), ptr_from_u64<const float>(q), ptr_from_u64<const float>(k),
+        ptr_from_u64<const float>(v), ptr_from_u64<const float>(g), ptr_from_u64<const float>(beta),
+        ptr_from_u64<float>(ssm_state), n_tok, h_k, h_v, head_k_dim, head_v_dim,
+        ptr_from_u64<const uint32_t>(batch_slots), batch_state_stride, ptr_from_u64<float>(out),
+        ptr_from_u64<const float>(z), z_stride, z_offset,
+        ptr_from_u64<const float>(ssm_norm), eps, ptr_from_u64<unsigned int>(gdn_done),
+        ptr_from_u64<float>(ssm_state_mid), ptr_from_u64<float>(ssm_state_mid1)
     );
     return static_cast<int32_t>(cudaGetLastError());
 }

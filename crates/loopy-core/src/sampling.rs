@@ -1,4 +1,10 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+
+fn default_rep_penalty() -> f32 {
+    1.0
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
@@ -7,6 +13,12 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub min_p: f32,
     pub seed: u64,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_rep_penalty")]
+    pub repetition_penalty: f32,
 }
 
 impl Default for SamplingParams {
@@ -17,6 +29,9 @@ impl Default for SamplingParams {
             top_p: 1.0,
             min_p: 0.0,
             seed: 0x5EED_1009,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
         }
     }
 }
@@ -26,8 +41,14 @@ impl SamplingParams {
         Self::default()
     }
 
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || (self.repetition_penalty > 0.0 && (self.repetition_penalty - 1.0).abs() > 1e-6)
+    }
+
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0
+        (self.temperature <= 0.0 || self.top_k == 1) && !self.has_penalties()
     }
 }
 
@@ -73,22 +94,21 @@ impl Sampler {
         ((z >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        if logits.is_empty() {
-            return 0;
+    #[inline]
+    fn adjusted_logit(&self, raw_logit: f32, count: u32) -> f32 {
+        if count == 0 {
+            return raw_logit;
         }
-        if self.params.is_greedy() || self.params.top_k == 1 {
-            return greedy_argmax(logits);
+        let mut l = raw_logit;
+        let rp = self.params.repetition_penalty;
+        if rp > 0.0 && (rp - 1.0).abs() > 1e-6 {
+            l = if l > 0.0 { l / rp } else { l * rp };
         }
+        l - self.params.presence_penalty - self.params.frequency_penalty * (count as f32)
+    }
 
-        let inv_temp = 1.0f32 / self.params.temperature;
-        self.scratch.clear();
-        self.scratch.reserve(logits.len());
-        for (i, &l) in logits.iter().enumerate() {
-            self.scratch.push((i as u32, l * inv_temp));
-        }
-
-        // Top-k filtering via select_nth_unstable_by when enabled and smaller than vocab.
+    /// Samples from `self.scratch` containing `(token_id, scaled_logit)` pairs.
+    fn sample_from_scratch(&mut self) -> u32 {
         let k = self.params.top_k;
         if k > 0 && k < self.scratch.len() {
             self.scratch
@@ -150,5 +170,96 @@ impl Sampler {
             }
         }
         self.scratch[0].0
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        if self.params.temperature <= 0.0 || self.params.top_k == 1 {
+            return greedy_argmax(logits);
+        }
+
+        let inv_temp = 1.0f32 / self.params.temperature;
+        self.scratch.clear();
+        self.scratch.reserve(logits.len());
+        for (i, &l) in logits.iter().enumerate() {
+            self.scratch.push((i as u32, l * inv_temp));
+        }
+        self.sample_from_scratch()
+    }
+
+    /// Samples a token while applying presence, frequency, and repetition penalties over `history`.
+    pub fn sample_with_history(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        if !self.params.has_penalties() || history.is_empty() {
+            return self.sample(logits);
+        }
+
+        let mut counts: HashMap<u32, u32> = HashMap::with_capacity(history.len().min(512));
+        for &tok in history {
+            *counts.entry(tok).or_insert(0) += 1;
+        }
+
+        if self.params.temperature <= 0.0 || self.params.top_k == 1 {
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (idx, &raw_l) in logits.iter().enumerate() {
+                let count = counts.get(&(idx as u32)).copied().unwrap_or(0);
+                let l = self.adjusted_logit(raw_l, count);
+                if l > best_val {
+                    best_val = l;
+                    best_id = idx;
+                }
+            }
+            return best_id as u32;
+        }
+
+        let inv_temp = 1.0f32 / self.params.temperature;
+        self.scratch.clear();
+        self.scratch.reserve(logits.len());
+        for (idx, &raw_l) in logits.iter().enumerate() {
+            let count = counts.get(&(idx as u32)).copied().unwrap_or(0);
+            let l = self.adjusted_logit(raw_l, count);
+            self.scratch.push((idx as u32, l * inv_temp));
+        }
+        self.sample_from_scratch()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_with_history_applies_presence_frequency_and_repetition_penalties() {
+        let logits = [1.0f32, 3.0, 2.5, 2.0];
+
+        let mut pp = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            presence_penalty: 1.0,
+            ..SamplingParams::default()
+        });
+        assert!(pp.params().has_penalties());
+        assert!(!pp.params().is_greedy());
+        assert_eq!(pp.sample_with_history(&logits, &[1]), 2);
+
+        let mut fp = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            frequency_penalty: 0.8,
+            ..SamplingParams::default()
+        });
+        // Token 1 drops to 3.0 - 1.6 = 1.4, token 2 stays at 2.5.
+        assert_eq!(fp.sample_with_history(&logits, &[1, 1]), 2);
+
+        let mut rp = Sampler::new(SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..SamplingParams::default()
+        });
+        // Positive logit divides by repetition_penalty: 3.0 / 2.0 = 1.5 < 2.5.
+        assert_eq!(rp.sample_with_history(&logits, &[1]), 2);
     }
 }

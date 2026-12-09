@@ -755,6 +755,7 @@ fn test_shared_kv_layers_d128_mtp5_stochastic_and_stops() {
                     top_p: 0.9,
                     min_p: 0.05,
                     seed: 42,
+                    ..SamplingParams::default()
                 },
                 spec_mode: SpecMode::Mtp { draft_len: 2 },
                 draft_conf: 0.0,

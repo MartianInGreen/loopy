@@ -6,7 +6,7 @@ use std::sync::Arc;
 use loopy_core::{greedy_argmax, CpuQwen4Model, CpuQwen4State, SamplingParams};
 use loopy_engine::{
     BatchEngineConfig, BatchQwen4Engine, CudaQwen4Engine, Device, EngineConfig, GenerateConfig,
-    Qwen4Weights, SamplingMode, SpecMode,
+    Qwen4Weights, SamplingMode, SpecMode, UnifiedMtpStepResult,
 };
 use loopy_gguf::{
     build_mini_qwen4_gguf, format_qwen4_chat, ChatMessage, GgufFile, MiniQwen4Spec, Tokenizer,
@@ -152,7 +152,7 @@ fn test_cuda_synthetic_qwen4_cpu_ref_parity_and_spec_modes() {
         .map(|s| {
             let len = 6 + (s % 4) * 4; // lengths 6, 10, 14, 18 (mix of dense and sparse!)
             (0..len)
-                .map(|i| (((i * 5 + s * 13 + 1) % (spec.vocab_size - 8)) as u32))
+                .map(|i| ((i * 5 + s * 13 + 1) % (spec.vocab_size - 8)) as u32)
                 .collect()
         })
         .collect();
@@ -827,6 +827,70 @@ fn test_cuda_router_fused_matches_unfused() {
             assert_eq!(bits(&wwa), bits(&wwb), "n_exp={n_exp} it={it}: expert weights differ");
         }
     }
+
+    // Multi-token (n_tok = 2, 3, 4) router verification covering LOOPY_QWEN4_ROUTER_ATOMIC=1..4.
+    let atomic_mode = std::env::var("LOOPY_QWEN4_ROUTER_ATOMIC")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let fast_top8 = atomic_mode == 3 || atomic_mode == 4;
+    let n_exp = 256usize;
+    let w: Vec<f32> = (0..n_exp * d).map(|_| 0.05 * unit()).collect();
+    let w_buf = device.alloc_uninit(w.len() * 4, None).unwrap();
+    w_buf.upload_sync(&stream, &as_bytes(&w)).unwrap();
+    let done = device.alloc_zeroed(16, None).unwrap();
+    for n_tok in [2usize, 3, 4] {
+        let x_buf = device.alloc_uninit(n_tok * d * 4, None).unwrap();
+        let logits_a = device.alloc_uninit(n_tok * n_exp * 4, None).unwrap();
+        let logits_b = device.alloc_uninit(n_tok * n_exp * 4, None).unwrap();
+        let (ea, wa) = (
+            device.alloc_uninit(n_tok * top_k * 4, None).unwrap(),
+            device.alloc_uninit(n_tok * top_k * 4, None).unwrap(),
+        );
+        let (eb, wb) = (
+            device.alloc_uninit(n_tok * top_k * 4, None).unwrap(),
+            device.alloc_uninit(n_tok * top_k * 4, None).unwrap(),
+        );
+        for it in 0..8usize {
+            let x: Vec<f32> = (0..n_tok * d).map(|_| unit()).collect();
+            x_buf.upload_sync(&stream, &as_bytes(&x)).unwrap();
+            kernels
+                .f32_gemm(&stream, w_buf.dev_ptr(), n_exp as u32, d as u32, x_buf.dev_ptr(), n_tok as u32, logits_a.dev_ptr())
+                .unwrap();
+            kernels
+                .qwen4_router_softmax_topk(&stream, logits_a.dev_ptr(), n_tok as u32, n_exp as u32, top_k as u32, ea.dev_ptr(), wa.dev_ptr())
+                .unwrap();
+            let ran = kernels
+                .qwen4_router_gemv_topk_f32_ntok(
+                    &stream,
+                    w_buf.dev_ptr(),
+                    n_exp as u32,
+                    d as u32,
+                    x_buf.dev_ptr(),
+                    n_tok as u32,
+                    logits_b.dev_ptr(),
+                    top_k as u32,
+                    eb.dev_ptr(),
+                    wb.dev_ptr(),
+                    done.dev_ptr(),
+                )
+                .unwrap();
+            assert!(ran, "fused ntok router declined n_tok={n_tok}");
+            let la = logits_a.read_f32(&stream, n_tok * n_exp).unwrap();
+            let lb = logits_b.read_f32(&stream, n_tok * n_exp).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+            assert_eq!(bits(&la), bits(&lb), "ntok={n_tok} it={it}: router logits differ");
+            let (ida, idb) = (ea.read_f32(&stream, n_tok * top_k).unwrap(), eb.read_f32(&stream, n_tok * top_k).unwrap());
+            assert_eq!(bits(&ida), bits(&idb), "ntok={n_tok} it={it}: expert ids differ");
+            let (wwa, wwb) = (wa.read_f32(&stream, n_tok * top_k).unwrap(), wb.read_f32(&stream, n_tok * top_k).unwrap());
+            if fast_top8 {
+                let max_d = wwa.iter().zip(wwb.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_d < 1e-6, "ntok={n_tok} it={it}: FAST_TOP8 weight diff={max_d}");
+            } else {
+                assert_eq!(bits(&wwa), bits(&wwb), "ntok={n_tok} it={it}: expert weights differ");
+            }
+        }
+    }
 }
 
 #[test]
@@ -912,6 +976,1203 @@ fn lm_head_argmax_matches_1tok_case(rows: usize, cols: usize) {
         assert_eq!(read_u32(n_tok), reference[..n_tok], "px={px} cols={cols} n_tok={n_tok} argmax differs from 1-token");
     }
     CudaKernels::qwen4_set_px_override(prev_px);
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_hc_mega_parity_and_graph() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream, GraphCapture};
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+    let prev_px = CudaKernels::qwen4_set_px_override(7);
+
+    let (hc, d, hc_lr, n_exp, top_k, max_tok) = (4usize, 2048usize, 256usize, 256usize, 8usize, 3usize);
+    let hc_dim = hc * d;
+    let eps = 1e-6f32;
+    let mut seed = 0xCAFE_BABE_1234_u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let mut unit = move || (rnd() % 20001) as f32 / 10000.0 - 1.0;
+    let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400];
+
+    let down_rows_max = hc_lr + hc;
+    let down_qs: Vec<u8> = (0..down_rows_max * hc_dim).map(|_| rnd() as u8).collect();
+    let down_scales: Vec<u16> = (0..down_rows_max * hc_dim / 32)
+        .map(|_| scale_bits[(rnd() % 3) as usize])
+        .collect();
+    let up_qs: Vec<u8> = (0..hc_dim * hc_lr).map(|_| rnd() as u8).collect();
+    let up_scales: Vec<u16> = (0..hc_dim * hc_lr / 32)
+        .map(|_| scale_bits[(rnd() % 3) as usize])
+        .collect();
+    let norm_w: Vec<f32> = (0..hc_dim).map(|_| 0.5 + 0.5 * unit()).collect();
+    let router_w: Vec<f32> = (0..n_exp * d).map(|_| 0.05 * unit()).collect();
+    let res_init: Vec<f32> = (0..max_tok * hc_dim).map(|_| unit()).collect();
+    let block_out: Vec<f32> = (0..max_tok * d).map(|_| unit()).collect();
+    let inj_init: Vec<f32> = (0..max_tok * hc).map(|_| unit()).collect();
+
+    let down_qs_buf = device.alloc_uninit(down_qs.len(), None).unwrap();
+    down_qs_buf.upload_sync(&stream, &down_qs).unwrap();
+    let down_sc_bytes: Vec<u8> = down_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let down_sc_buf = device.alloc_uninit(down_sc_bytes.len(), None).unwrap();
+    down_sc_buf.upload_sync(&stream, &down_sc_bytes).unwrap();
+    let up_qs_buf = device.alloc_uninit(up_qs.len(), None).unwrap();
+    up_qs_buf.upload_sync(&stream, &up_qs).unwrap();
+    let up_sc_bytes: Vec<u8> = up_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let up_sc_buf = device.alloc_uninit(up_sc_bytes.len(), None).unwrap();
+    up_sc_buf.upload_sync(&stream, &up_sc_bytes).unwrap();
+    let norm_buf = device.alloc_uninit(norm_w.len() * 4, None).unwrap();
+    norm_buf.upload_sync(&stream, &as_bytes(&norm_w)).unwrap();
+    let router_w_buf = device.alloc_uninit(router_w.len() * 4, None).unwrap();
+    router_w_buf.upload_sync(&stream, &as_bytes(&router_w)).unwrap();
+    let block_out_buf = device.alloc_uninit(block_out.len() * 4, None).unwrap();
+    block_out_buf.upload_sync(&stream, &as_bytes(&block_out)).unwrap();
+
+    let res_ref = device.alloc_uninit(max_tok * hc_dim * 4, None).unwrap();
+    let res_mega = device.alloc_uninit(max_tok * hc_dim * 4, None).unwrap();
+    let inj_ref = device.alloc_uninit(max_tok * hc * 4, None).unwrap();
+    let inj_mega = device.alloc_uninit(max_tok * hc * 4, None).unwrap();
+    let xn_ref = device.alloc_uninit(max_tok * hc_dim * 4, None).unwrap();
+    let xn_mega = device.alloc_uninit(max_tok * hc_dim * 4, None).unwrap();
+    let lo_ref = device.alloc_uninit(max_tok * down_rows_max * 4, None).unwrap();
+    let lo_mega = device.alloc_uninit(max_tok * down_rows_max * 4, None).unwrap();
+    let cur_ref = device.alloc_uninit(max_tok * d * 4, None).unwrap();
+    let cur_mega = device.alloc_uninit(max_tok * d * 4, None).unwrap();
+    let rlog_ref = device.alloc_uninit(max_tok * n_exp * 4, None).unwrap();
+    let rlog_mega = device.alloc_uninit(max_tok * n_exp * 4, None).unwrap();
+    let exp_ref = device.alloc_uninit(max_tok * top_k * 4, None).unwrap();
+    let exp_mega = device.alloc_uninit(max_tok * top_k * 4, None).unwrap();
+    let wgt_ref = device.alloc_uninit(max_tok * top_k * 4, None).unwrap();
+    let wgt_mega = device.alloc_uninit(max_tok * top_k * 4, None).unwrap();
+
+    let assert_close = |a: &[f32], b: &[f32], tol: f32, tag: &str| {
+        assert_eq!(a.len(), b.len(), "{tag}: len mismatch");
+        let mut max_d = 0.0f32;
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            let diff = (x - y).abs();
+            if diff > max_d {
+                max_d = diff;
+            }
+            assert!(diff <= tol, "{tag}@{i}: ref={x} mega={y} diff={diff}");
+        }
+    };
+
+    let mut ref_cur_graph = Vec::new();
+    for &n_tok in &[1u32, 2, 3] {
+        for &down_rows in &[260u32, 256] {
+            for &fuse_post in &[false, true] {
+                for &with_router in &[false, true] {
+                    if down_rows == 256 && with_router {
+                        continue;
+                    }
+                    for &grid_mult in &[1u32, 2] {
+                        let want_inj = down_rows == 260;
+                        let nt = n_tok as usize;
+                        res_ref.upload_sync(&stream, &as_bytes(&res_init[..nt * hc_dim])).unwrap();
+                        res_mega.upload_sync(&stream, &as_bytes(&res_init[..nt * hc_dim])).unwrap();
+                        inj_ref.upload_sync(&stream, &as_bytes(&inj_init[..nt * hc])).unwrap();
+                        inj_mega.upload_sync(&stream, &as_bytes(&inj_init[..nt * hc])).unwrap();
+
+                        if fuse_post {
+                            kernels
+                                .qwen4_hc_post_combine_rmsnorm(
+                                    &stream,
+                                    res_ref.dev_ptr(),
+                                    block_out_buf.dev_ptr(),
+                                    inj_ref.dev_ptr(),
+                                    norm_buf.dev_ptr(),
+                                    n_tok,
+                                    hc as u32,
+                                    d as u32,
+                                    eps,
+                                    xn_ref.dev_ptr(),
+                                )
+                                .unwrap();
+                        } else {
+                            kernels
+                                .qwen4_grouped_rmsnorm(
+                                    &stream,
+                                    res_ref.dev_ptr(),
+                                    norm_buf.dev_ptr(),
+                                    n_tok,
+                                    hc as u32,
+                                    d as u32,
+                                    eps,
+                                    xn_ref.dev_ptr(),
+                                )
+                                .unwrap();
+                        }
+                        kernels
+                            .q8_0_gemm_packed(
+                                &stream,
+                                down_qs_buf.dev_ptr(),
+                                down_sc_buf.dev_ptr(),
+                                down_rows,
+                                hc_dim as u32,
+                                xn_ref.dev_ptr(),
+                                n_tok,
+                                lo_ref.dev_ptr(),
+                            )
+                            .unwrap();
+                        let out_inj_ref = if want_inj { inj_ref.dev_ptr() } else { 0 };
+                        let up_ok = if n_tok == 1 {
+                            kernels
+                                .qwen4_hc_up_collapse_q8_0(
+                                    &stream,
+                                    up_qs_buf.dev_ptr(),
+                                    up_sc_buf.dev_ptr(),
+                                    hc as u32,
+                                    d as u32,
+                                    hc_lr as u32,
+                                    lo_ref.dev_ptr(),
+                                    out_inj_ref,
+                                    xn_ref.dev_ptr(),
+                                    cur_ref.dev_ptr(),
+                                )
+                                .unwrap()
+                        } else {
+                            kernels
+                                .qwen4_hc_up_collapse_q8_0_ntok(
+                                    &stream,
+                                    up_qs_buf.dev_ptr(),
+                                    up_sc_buf.dev_ptr(),
+                                    hc as u32,
+                                    d as u32,
+                                    hc_lr as u32,
+                                    down_rows,
+                                    lo_ref.dev_ptr(),
+                                    n_tok,
+                                    out_inj_ref,
+                                    xn_ref.dev_ptr(),
+                                    cur_ref.dev_ptr(),
+                                )
+                                .unwrap()
+                        };
+                        assert!(up_ok, "reference up_collapse declined n_tok={n_tok}");
+                        if with_router {
+                            kernels
+                                .f32_gemm(
+                                    &stream,
+                                    router_w_buf.dev_ptr(),
+                                    n_exp as u32,
+                                    d as u32,
+                                    cur_ref.dev_ptr(),
+                                    n_tok,
+                                    rlog_ref.dev_ptr(),
+                                )
+                                .unwrap();
+                            kernels
+                                .qwen4_router_softmax_topk(
+                                    &stream,
+                                    rlog_ref.dev_ptr(),
+                                    n_tok,
+                                    n_exp as u32,
+                                    top_k as u32,
+                                    exp_ref.dev_ptr(),
+                                    wgt_ref.dev_ptr(),
+                                )
+                                .unwrap();
+                        }
+
+                        let ran = kernels
+                            .qwen4_hc_mega_q8_0(
+                                &stream,
+                                res_mega.dev_ptr(),
+                                block_out_buf.dev_ptr(),
+                                inj_mega.dev_ptr(),
+                                norm_buf.dev_ptr(),
+                                down_qs_buf.dev_ptr(),
+                                down_sc_buf.dev_ptr(),
+                                down_rows,
+                                down_rows,
+                                up_qs_buf.dev_ptr(),
+                                up_sc_buf.dev_ptr(),
+                                lo_mega.dev_ptr(),
+                                if want_inj { inj_mega.dev_ptr() } else { 0 },
+                                xn_mega.dev_ptr(),
+                                cur_mega.dev_ptr(),
+                                n_tok,
+                                hc as u32,
+                                d as u32,
+                                hc_lr as u32,
+                                eps,
+                                u32::from(fuse_post),
+                                if with_router { router_w_buf.dev_ptr() } else { 0 },
+                                n_exp as u32,
+                                top_k as u32,
+                                rlog_mega.dev_ptr(),
+                                exp_mega.dev_ptr(),
+                                wgt_mega.dev_ptr(),
+                                grid_mult,
+                            )
+                            .unwrap();
+                        assert!(ran, "hc_mega declined n_tok={n_tok}");
+
+                        let tag = format!("t={n_tok} dr={down_rows} fp={fuse_post} rt={with_router} gm={grid_mult}");
+                        assert_close(&res_ref.read_f32(&stream, nt * hc_dim).unwrap(), &res_mega.read_f32(&stream, nt * hc_dim).unwrap(), 1e-6, &format!("{tag} res"));
+                        assert_close(&xn_ref.read_f32(&stream, nt * hc_dim).unwrap(), &xn_mega.read_f32(&stream, nt * hc_dim).unwrap(), 1e-6, &format!("{tag} xn"));
+                        assert_close(&inj_ref.read_f32(&stream, nt * hc).unwrap(), &inj_mega.read_f32(&stream, nt * hc).unwrap(), 1e-5, &format!("{tag} inj"));
+                        let cur_r = cur_ref.read_f32(&stream, nt * d).unwrap();
+                        assert_close(&cur_r, &cur_mega.read_f32(&stream, nt * d).unwrap(), 1e-5, &format!("{tag} cur"));
+                        if n_tok == 3 && down_rows == 260 && fuse_post && with_router && grid_mult == 2 {
+                            ref_cur_graph = cur_r;
+                        }
+                        if with_router {
+                            assert_close(&rlog_ref.read_f32(&stream, nt * n_exp).unwrap(), &rlog_mega.read_f32(&stream, nt * n_exp).unwrap(), 1e-5, &format!("{tag} rlog"));
+                            assert_close(&wgt_ref.read_f32(&stream, nt * top_k).unwrap(), &wgt_mega.read_f32(&stream, nt * top_k).unwrap(), 1e-5, &format!("{tag} wgt"));
+                            let ea: Vec<u32> = exp_ref.read_f32(&stream, nt * top_k).unwrap().into_iter().map(f32::to_bits).collect();
+                            let eb: Vec<u32> = exp_mega.read_f32(&stream, nt * top_k).unwrap().into_iter().map(f32::to_bits).collect();
+                            assert_eq!(ea, eb, "{tag} topk_experts differ");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify cooperative kernel capture + twice replay inside CudaGraph (n_tok=3, fuse_post=true, router=true, grid_mult=2).
+    GraphCapture::begin(&stream).unwrap();
+    let ran = kernels
+        .qwen4_hc_mega_q8_0(
+            &stream,
+            res_mega.dev_ptr(),
+            block_out_buf.dev_ptr(),
+            inj_mega.dev_ptr(),
+            norm_buf.dev_ptr(),
+            down_qs_buf.dev_ptr(),
+            down_sc_buf.dev_ptr(),
+            260,
+            260,
+            up_qs_buf.dev_ptr(),
+            up_sc_buf.dev_ptr(),
+            lo_mega.dev_ptr(),
+            inj_mega.dev_ptr(),
+            xn_mega.dev_ptr(),
+            cur_mega.dev_ptr(),
+            3,
+            hc as u32,
+            d as u32,
+            hc_lr as u32,
+            eps,
+            1,
+            router_w_buf.dev_ptr(),
+            n_exp as u32,
+            top_k as u32,
+            rlog_mega.dev_ptr(),
+            exp_mega.dev_ptr(),
+            wgt_mega.dev_ptr(),
+            2,
+        )
+        .unwrap();
+    assert!(ran);
+    let g_exec = GraphCapture::end_instantiate(&stream).unwrap();
+
+    let mut replay_cur: Vec<Vec<u32>> = Vec::new();
+    let mut replay_exp: Vec<Vec<u32>> = Vec::new();
+    for _ in 0..2 {
+        res_mega.upload_sync(&stream, &as_bytes(&res_init)).unwrap();
+        inj_mega.upload_sync(&stream, &as_bytes(&inj_init)).unwrap();
+        g_exec.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        replay_cur.push(cur_mega.read_f32(&stream, max_tok * d).unwrap().into_iter().map(f32::to_bits).collect());
+        replay_exp.push(exp_mega.read_f32(&stream, max_tok * top_k).unwrap().into_iter().map(f32::to_bits).collect());
+    }
+    assert_eq!(replay_cur[0], replay_cur[1], "hc_mega graph replay cur mismatch");
+    assert_eq!(replay_exp[0], replay_exp[1], "hc_mega graph replay exp mismatch");
+    assert_close(&ref_cur_graph, &cur_mega.read_f32(&stream, max_tok * d).unwrap(), 1e-5, "graph cur vs ref");
+
+    CudaKernels::qwen4_set_px_override(prev_px);
+}
+
+#[test]
+fn test_cuda_qwen4_draft_head_top2_and_tree3_gdn_bit_exact() {
+    use loopy_cuda::{
+        pack_f32_to_f16_bytes, CudaDevice, CudaKernels, CudaStream, Qwen4DraftTop2,
+        Qwen4QsaCommitDesc, QWEN4_DRAFT_TOP2_PARTIAL_BYTES,
+    };
+
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    fn next_u32(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+    fn next_f32(seed: &mut u64, scale: f32) -> f32 {
+        (((next_u32(seed) % 20001) as f32) / 10000.0 - 1.0) * scale
+    }
+
+    // 1. Top-2 draft head vs top-1 reference.
+    let rows = 4096usize;
+    let n_base = 4000usize;
+    let cols = 2048usize;
+    let qs: Vec<u8> = (0..rows * cols).map(|_| next_u32(&mut seed) as u8).collect();
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400];
+    let scales: Vec<u16> = (0..rows * cols / 32)
+        .map(|_| scale_bits[(next_u32(&mut seed) % 3) as usize])
+        .collect();
+    let x: Vec<f32> = (0..cols).map(|_| next_f32(&mut seed, 0.25)).collect();
+    let extra_ids_vec: Vec<u32> = vec![4010, 4025, 4050, 4088];
+
+    let to_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let to_u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|u| u.to_le_bytes()).collect() };
+
+    let wq_buf = device.alloc_uninit(qs.len(), None).unwrap();
+    wq_buf.upload_sync(&stream, &qs).unwrap();
+    let ws_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let ws_buf = device.alloc_uninit(ws_bytes.len(), None).unwrap();
+    ws_buf.upload_sync(&stream, &ws_bytes).unwrap();
+    let x_buf = device.alloc_uninit(cols * 4, None).unwrap();
+    x_buf.upload_sync(&stream, &to_f32_bytes(&x)).unwrap();
+    let extra_buf = device.alloc_uninit(extra_ids_vec.len() * 4, None).unwrap();
+    extra_buf.upload_sync(&stream, &to_u32_bytes(&extra_ids_vec)).unwrap();
+    let n_extra_buf = device.alloc_uninit(16, None).unwrap();
+    n_extra_buf
+        .upload_sync(&stream, &to_u32_bytes(&[extra_ids_vec.len() as u32, 0, 0, 0]))
+        .unwrap();
+
+    let pv = device.alloc_zeroed(2048 * 4, None).unwrap();
+    let pi = device.alloc_zeroed(2048 * 4, None).unwrap();
+    let ps = device.alloc_zeroed(2048 * 4, None).unwrap();
+    let out1 = device.alloc_zeroed(16, None).unwrap();
+    let prob1 = device.alloc_zeroed(16, None).unwrap();
+    let win1 = device.alloc_zeroed(16, None).unwrap();
+
+    kernels
+        .qwen4_draft_head_q8_0(
+            &stream,
+            wq_buf.dev_ptr(),
+            ws_buf.dev_ptr(),
+            n_base as u32,
+            cols as u32,
+            x_buf.dev_ptr(),
+            extra_buf.dev_ptr(),
+            n_extra_buf.dev_ptr(),
+            pv.dev_ptr(),
+            pi.dev_ptr(),
+            ps.dev_ptr(),
+            out1.dev_ptr(),
+            0,
+            prob1.dev_ptr(),
+            win1.dev_ptr(),
+        )
+        .unwrap();
+
+    let partial_top2 = device.alloc_zeroed(QWEN4_DRAFT_TOP2_PARTIAL_BYTES, None).unwrap();
+    let out_top2 = device
+        .alloc_zeroed(std::mem::size_of::<Qwen4DraftTop2>(), None)
+        .unwrap();
+    let win_top2 = device.alloc_zeroed(16, None).unwrap();
+
+    kernels
+        .qwen4_draft_head_q8_0_top2(
+            &stream,
+            wq_buf.dev_ptr(),
+            ws_buf.dev_ptr(),
+            n_base as u32,
+            cols as u32,
+            x_buf.dev_ptr(),
+            extra_buf.dev_ptr(),
+            n_extra_buf.dev_ptr(),
+            partial_top2.dev_ptr(),
+            out_top2.dev_ptr(),
+            0,
+            win_top2.dev_ptr(),
+        )
+        .unwrap();
+
+    let ref_tok = out1.read_u32(&stream, 1).unwrap()[0];
+    let ref_prob = prob1.read_f32(&stream, 1).unwrap()[0];
+    let top2 = out_top2.read_pod::<Qwen4DraftTop2>(&stream).unwrap();
+    let win2 = win_top2.read_u32(&stream, 4).unwrap();
+    assert_eq!(top2.tok0, ref_tok);
+    assert_ne!(top2.tok1, top2.tok0);
+    assert!((top2.p0 - ref_prob).abs() < 1e-5);
+    assert!(top2.p0 >= top2.p1 && top2.p1 >= 0.0 && top2.p0 + top2.p1 <= 1.0001);
+    assert_eq!(win2[1], top2.tok0);
+    assert_eq!(win2[2], top2.tok1);
+
+    // 2. Width-2 depth-1 tree3 GDN recurrence bit-exact parity vs linear [t0], [t0, t1], [t0, t2].
+    let (h_k, h_v, vd) = (4usize, 8usize, 128usize);
+    let q_vec: Vec<f32> = (0..3 * h_k * 128).map(|_| next_f32(&mut seed, 0.2)).collect();
+    let k_vec: Vec<f32> = (0..3 * h_k * 128).map(|_| next_f32(&mut seed, 0.2)).collect();
+    let v_vec: Vec<f32> = (0..3 * h_v * vd).map(|_| next_f32(&mut seed, 0.5)).collect();
+    let g_vec: Vec<f32> = (0..3 * h_v).map(|_| -0.05 - (next_f32(&mut seed, 0.4).abs())).collect();
+    let beta_vec: Vec<f32> = (0..3 * h_v).map(|_| 0.1 + 0.7 * next_f32(&mut seed, 0.5).abs()).collect();
+    let z_vec: Vec<f32> = (0..3 * h_v * vd).map(|_| next_f32(&mut seed, 0.5)).collect();
+    let norm_vec: Vec<f32> = (0..vd).map(|_| 0.8 + next_f32(&mut seed, 0.2)).collect();
+    let s_init: Vec<f32> = (0..h_v * vd * 128).map(|_| next_f32(&mut seed, 0.1)).collect();
+
+    let alloc_f32 = |v: &[f32]| -> Arc<loopy_cuda::CudaBuffer> {
+        let b = device.alloc_uninit(v.len() * 4, None).unwrap();
+        b.upload_sync(&stream, &to_f32_bytes(v)).unwrap();
+        b
+    };
+
+    let q_buf = alloc_f32(&q_vec);
+    let k_buf = alloc_f32(&k_vec);
+    let v_buf = alloc_f32(&v_vec);
+    let g_buf = alloc_f32(&g_vec);
+    let beta_buf = alloc_f32(&beta_vec);
+    let z_buf = alloc_f32(&z_vec);
+    let norm_buf = alloc_f32(&norm_vec);
+
+    // Alias ssm_state_in == ssm_state_a to verify safe register-first aliasing.
+    let ssm_tree_a = alloc_f32(&s_init);
+    let ssm_tree_mid = device.alloc_zeroed(s_init.len() * 4, None).unwrap();
+    let ssm_tree_b = device.alloc_zeroed(s_init.len() * 4, None).unwrap();
+    let out_tree = device.alloc_zeroed(3 * h_v * vd * 4, None).unwrap();
+    let gdn_done = device.alloc_zeroed(h_v * 4, None).unwrap();
+
+    kernels
+        .qwen4_gdn_recurrence_k128_tree3(
+            &stream,
+            q_buf.dev_ptr(),
+            k_buf.dev_ptr(),
+            v_buf.dev_ptr(),
+            g_buf.dev_ptr(),
+            beta_buf.dev_ptr(),
+            ssm_tree_a.dev_ptr(),
+            ssm_tree_mid.dev_ptr(),
+            ssm_tree_a.dev_ptr(),
+            ssm_tree_b.dev_ptr(),
+            h_k as u32,
+            h_v as u32,
+            vd as u32,
+            out_tree.dev_ptr(),
+            z_buf.dev_ptr(),
+            (h_v * vd) as u32,
+            0,
+            norm_buf.dev_ptr(),
+            1e-6,
+            gdn_done.dev_ptr(),
+        )
+        .unwrap();
+
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+    let tree_o = out_tree.read_f32(&stream, 3 * h_v * vd).unwrap();
+    let tree_s_mid = ssm_tree_mid.read_f32(&stream, s_init.len()).unwrap();
+    let tree_s_a = ssm_tree_a.read_f32(&stream, s_init.len()).unwrap();
+    let tree_s_b = ssm_tree_b.read_f32(&stream, s_init.len()).unwrap();
+
+    // Linear [t0] state parity.
+    let ssm_ref_m = alloc_f32(&s_init);
+    kernels
+        .qwen4_gdn_recurrence(
+            &stream,
+            q_buf.dev_ptr(),
+            k_buf.dev_ptr(),
+            v_buf.dev_ptr(),
+            g_buf.dev_ptr(),
+            beta_buf.dev_ptr(),
+            ssm_ref_m.dev_ptr(),
+            1,
+            h_k as u32,
+            h_v as u32,
+            128,
+            vd as u32,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        bits(&tree_s_mid),
+        bits(&ssm_ref_m.read_f32(&stream, s_init.len()).unwrap()),
+        "tree3 mid state differs from 1-tok recurrence"
+    );
+
+    // Linear [t0, t1] output + state parity.
+    let ssm_ref_a = alloc_f32(&s_init);
+    let out_ref_a = device.alloc_zeroed(2 * h_v * vd * 4, None).unwrap();
+    gdn_done.zero_async(&stream).unwrap();
+    kernels
+        .qwen4_gdn_recurrence_gated(
+            &stream,
+            q_buf.dev_ptr(),
+            k_buf.dev_ptr(),
+            v_buf.dev_ptr(),
+            g_buf.dev_ptr(),
+            beta_buf.dev_ptr(),
+            ssm_ref_a.dev_ptr(),
+            2,
+            h_k as u32,
+            h_v as u32,
+            128,
+            vd as u32,
+            0,
+            0,
+            out_ref_a.dev_ptr(),
+            z_buf.dev_ptr(),
+            (h_v * vd) as u32,
+            0,
+            norm_buf.dev_ptr(),
+            1e-6,
+            gdn_done.dev_ptr(),
+        )
+        .unwrap();
+    assert_eq!(
+        bits(&tree_o[..2 * h_v * vd]),
+        bits(&out_ref_a.read_f32(&stream, 2 * h_v * vd).unwrap()),
+        "tree3 branch A out differs from linear [t0, t1]"
+    );
+    assert_eq!(
+        bits(&tree_s_a),
+        bits(&ssm_ref_a.read_f32(&stream, s_init.len()).unwrap()),
+        "tree3 branch A state differs from linear [t0, t1]"
+    );
+
+    // Linear [t0, t2] output + state parity (compact slice copies).
+    let pack2 = |src: &[f32], stride: usize| -> Vec<f32> {
+        let mut v = Vec::with_capacity(2 * stride);
+        v.extend_from_slice(&src[..stride]);
+        v.extend_from_slice(&src[2 * stride..3 * stride]);
+        v
+    };
+    let qb = alloc_f32(&pack2(&q_vec, h_k * 128));
+    let kb = alloc_f32(&pack2(&k_vec, h_k * 128));
+    let vb = alloc_f32(&pack2(&v_vec, h_v * vd));
+    let gb = alloc_f32(&pack2(&g_vec, h_v));
+    let bb = alloc_f32(&pack2(&beta_vec, h_v));
+    let zb = alloc_f32(&pack2(&z_vec, h_v * vd));
+    let ssm_ref_b = alloc_f32(&s_init);
+    let out_ref_b = device.alloc_zeroed(2 * h_v * vd * 4, None).unwrap();
+    gdn_done.zero_async(&stream).unwrap();
+    kernels
+        .qwen4_gdn_recurrence_gated(
+            &stream,
+            qb.dev_ptr(),
+            kb.dev_ptr(),
+            vb.dev_ptr(),
+            gb.dev_ptr(),
+            bb.dev_ptr(),
+            ssm_ref_b.dev_ptr(),
+            2,
+            h_k as u32,
+            h_v as u32,
+            128,
+            vd as u32,
+            0,
+            0,
+            out_ref_b.dev_ptr(),
+            zb.dev_ptr(),
+            (h_v * vd) as u32,
+            0,
+            norm_buf.dev_ptr(),
+            1e-6,
+            gdn_done.dev_ptr(),
+        )
+        .unwrap();
+    let ref_b_o = out_ref_b.read_f32(&stream, 2 * h_v * vd).unwrap();
+    assert_eq!(
+        bits(&tree_o[2 * h_v * vd..3 * h_v * vd]),
+        bits(&ref_b_o[h_v * vd..2 * h_v * vd]),
+        "tree3 branch B out differs from linear [t0, t2]"
+    );
+    assert_eq!(
+        bits(&tree_s_b),
+        bits(&ssm_ref_b.read_f32(&stream, s_init.len()).unwrap()),
+        "tree3 branch B state differs from linear [t0, t2]"
+    );
+
+    // 3. GQA=8 dense QSA tree3_mode == 1 vs tree3_commit_kv(branch=2) + linear.
+    let (q_heads, kv_heads, hd) = (16usize, 2usize, 256usize);
+    let q_qsa: Vec<f32> = (0..3 * q_heads * hd).map(|_| next_f32(&mut seed, 0.25)).collect();
+    let gate_qsa: Vec<f32> = (0..3 * q_heads * hd).map(|_| next_f32(&mut seed, 0.5)).collect();
+    let kv_k_f32: Vec<f32> = (0..12 * kv_heads * hd).map(|_| next_f32(&mut seed, 0.25)).collect();
+    let kv_v_f32: Vec<f32> = (0..12 * kv_heads * hd).map(|_| next_f32(&mut seed, 0.25)).collect();
+    let qq_buf = alloc_f32(&q_qsa);
+    let gq_buf = alloc_f32(&gate_qsa);
+    let kk_buf = device.alloc_uninit(kv_k_f32.len() * 2, None).unwrap();
+    kk_buf
+        .upload_sync(&stream, &pack_f32_to_f16_bytes(&kv_k_f32))
+        .unwrap();
+    let kv_buf = device.alloc_uninit(kv_v_f32.len() * 2, None).unwrap();
+    kv_buf
+        .upload_sync(&stream, &pack_f32_to_f16_bytes(&kv_v_f32))
+        .unwrap();
+    let attn_tree = device.alloc_zeroed(3 * q_heads * hd * 4, None).unwrap();
+    kernels
+        .qwen4_qsa_dense_attn_gqa8_gated(
+            &stream,
+            qq_buf.dev_ptr(),
+            kk_buf.dev_ptr(),
+            kv_buf.dev_ptr(),
+            3,
+            q_heads as u32,
+            kv_heads as u32,
+            hd as u32,
+            0,
+            1.0 / (hd as f32).sqrt(),
+            5,
+            0,
+            false,
+            1,
+            0,
+            0,
+            0,
+            attn_tree.dev_ptr(),
+            gq_buf.dev_ptr(),
+        )
+        .unwrap();
+
+    let descs = [Qwen4QsaCommitDesc {
+        kv_k: kk_buf.dev_ptr(),
+        kv_v: kv_buf.dev_ptr(),
+        k_raw: 0,
+        k_pool: 0,
+        idx_k_norm: 0,
+    }];
+    let desc_bytes = unsafe {
+        std::slice::from_raw_parts(
+            descs.as_ptr() as *const u8,
+            std::mem::size_of::<Qwen4QsaCommitDesc>(),
+        )
+    };
+    let desc_buf = device.alloc_uninit(desc_bytes.len(), None).unwrap();
+    desc_buf.upload_sync(&stream, desc_bytes).unwrap();
+    kernels
+        .qwen4_qsa_tree3_commit_kv(
+            &stream,
+            desc_buf.dev_ptr(),
+            1,
+            kv_heads as u32,
+            hd as u32,
+            hd as u32,
+            0,
+            0,
+            64,
+            10_000_000.0,
+            1e-6,
+            5,
+            0,
+            false,
+            0,
+            2,
+        )
+        .unwrap();
+
+    // Now kv[pos=6] holds original kv[pos=7]; linear [pos=5, pos=6] at tok=1 must match tree tok=2.
+    let q_b_vec = [
+        &q_qsa[..q_heads * hd],
+        &q_qsa[2 * q_heads * hd..3 * q_heads * hd],
+    ]
+    .concat();
+    let g_b_vec = [
+        &gate_qsa[..q_heads * hd],
+        &gate_qsa[2 * q_heads * hd..3 * q_heads * hd],
+    ]
+    .concat();
+    let qb_qsa = alloc_f32(&q_b_vec);
+    let gb_qsa = alloc_f32(&g_b_vec);
+    let attn_lin_b = device.alloc_zeroed(2 * q_heads * hd * 4, None).unwrap();
+    kernels
+        .qwen4_qsa_dense_attn_gqa8_gated(
+            &stream,
+            qb_qsa.dev_ptr(),
+            kk_buf.dev_ptr(),
+            kv_buf.dev_ptr(),
+            2,
+            q_heads as u32,
+            kv_heads as u32,
+            hd as u32,
+            0,
+            1.0 / (hd as f32).sqrt(),
+            5,
+            0,
+            false,
+            0,
+            0,
+            0,
+            0,
+            attn_lin_b.dev_ptr(),
+            gb_qsa.dev_ptr(),
+        )
+        .unwrap();
+
+    let tree_qsa_out = attn_tree.read_f32(&stream, 3 * q_heads * hd).unwrap();
+    let lin_qsa_out = attn_lin_b.read_f32(&stream, 2 * q_heads * hd).unwrap();
+    assert_eq!(
+        bits(&tree_qsa_out[2 * q_heads * hd..3 * q_heads * hd]),
+        bits(&lin_qsa_out[q_heads * hd..2 * q_heads * hd]),
+        "QSA dense GQA8 tree3_mode=1 tok=2 differs from committed branch B"
+    );
+}
+
+#[test]
+fn test_cuda_qwen4_cond_loop_k1_matches_off() {
+    let spec = MiniQwen4Spec::default();
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"));
+    assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+    engine.set_cond_loop_enabled(true);
+
+    let full_prompt: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    for prompt in [&full_prompt[..], &full_prompt[..6]] {
+        let off_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        let cond_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Mtp { draft_len: 1 },
+            ..GenerateConfig::default()
+        };
+        let cond_out = engine
+            .generate_with_callback(prompt, &cond_cfg, |_| true)
+            .expect("generate cond k1");
+
+        assert_eq!(
+            cond_out.token_ids,
+            off_out.token_ids,
+            "cond loop K=1 output differed for prompt len {}",
+            prompt.len()
+        );
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_cond_k2_matches_off() {
+    let spec = MiniQwen4Spec::default();
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"));
+    assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+    engine.set_cond_loop_enabled(false);
+    engine.set_adaptive_k2_enabled(true);
+    engine.set_cond_k2_enabled(true);
+
+    let full_prompt: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    for prompt in [&full_prompt[..], &full_prompt[..6]] {
+        let off_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        let k2_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Mtp { draft_len: 2 },
+            ..GenerateConfig::default()
+        };
+        let cond_out = engine
+            .generate_with_callback(prompt, &k2_cfg, |_| true)
+            .expect("generate cond k2");
+
+        assert_eq!(
+            cond_out.token_ids,
+            off_out.token_ids,
+            "cond K2 output differed for prompt len {}",
+            prompt.len()
+        );
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_tree3_matches_off() {
+    let mut spec = MiniQwen4Spec::default();
+    spec.hidden_size = 512;
+    spec.n_heads = 8;
+    spec.n_kv_heads = 1;
+    spec.head_dim = 256;
+    spec.rope_dim = 64;
+    spec.ssm_state_size = 128;
+    spec.ssm_group_count = 2;
+    spec.ssm_time_step_rank = 4;
+    spec.indexer_n_heads = 2;
+    spec.indexer_head_dim = 64;
+    spec.indexer_top_k = 64;
+
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"));
+    assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+    engine.set_tree3_enabled(true);
+
+    let full_prompt: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    for prompt in [&full_prompt[..], &full_prompt[..6]] {
+        engine.set_cond_loop_enabled(false);
+        let off_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        let tree3_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Mtp { draft_len: 1 },
+            ..GenerateConfig::default()
+        };
+        let host_tree3_out = engine
+            .generate_with_callback(prompt, &tree3_cfg, |_| true)
+            .expect("generate host tree3");
+        assert_eq!(
+            host_tree3_out.token_ids,
+            off_out.token_ids,
+            "host tree3 output differed from Off for prompt len {}",
+            prompt.len()
+        );
+
+        engine.set_cond_loop_enabled(true);
+        let cond_tree3_out = engine
+            .generate_with_callback(prompt, &tree3_cfg, |_| true)
+            .expect("generate cond tree3");
+        assert_eq!(
+            cond_tree3_out.token_ids,
+            off_out.token_ids,
+            "cond loop tree3 output differed from Off for prompt len {}",
+            prompt.len()
+        );
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_unified_tree3_matches_off() {
+    for (top_k, prompt_len, max_tokens) in [(64usize, 16usize, 24usize), (16usize, 32usize, 36usize)] {
+        let mut spec = MiniQwen4Spec::default();
+        spec.hidden_size = 512;
+        spec.n_heads = 8;
+        spec.n_kv_heads = 1;
+        spec.head_dim = 256;
+        spec.rope_dim = 64;
+        spec.ssm_state_size = 128;
+        spec.ssm_group_count = 2;
+        spec.ssm_time_step_rank = 4;
+        spec.indexer_n_heads = 2;
+        spec.indexer_head_dim = 64;
+        spec.indexer_top_k = top_k;
+
+        let bytes = build_mini_qwen4_gguf(&spec);
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+        let device = Device::system_default().expect("cuda device");
+        let weights = Arc::new(
+            Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"),
+        );
+        assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+        let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+            .expect("cuda qwen4 engine");
+        engine.warmup().expect("warmup");
+
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+            .collect();
+        let off_cfg = GenerateConfig {
+            max_tokens,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(&prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        engine.set_unified_tree3(false);
+        engine.set_tree3_enabled(true);
+        engine.set_cond_loop_enabled(false);
+        let tree3_cfg = GenerateConfig {
+            max_tokens,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Mtp { draft_len: 1 },
+            ..GenerateConfig::default()
+        };
+        let tree3_out = engine
+            .generate_with_callback(&prompt, &tree3_cfg, |_| true)
+            .expect("generate sparse tree3");
+        assert_eq!(
+            tree3_out.token_ids, off_out.token_ids,
+            "tree3 differed from Off (top_k={top_k}, prompt_len={prompt_len})"
+        );
+
+        engine.set_tree3_enabled(false);
+        engine.set_unified_tree3(true);
+        engine.set_adaptive_k2_enabled(true);
+        engine.set_k2_pingpong_enabled(true);
+        let unified_cfg = GenerateConfig {
+            max_tokens,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Mtp { draft_len: 2 },
+            ..GenerateConfig::default()
+        };
+        let unified_out = engine
+            .generate_with_callback(&prompt, &unified_cfg, |_| true)
+            .expect("generate unified tree3");
+        assert_eq!(
+            unified_out.token_ids, off_out.token_ids,
+            "unified tree3 differed from Off (top_k={top_k}, prompt_len={prompt_len})"
+        );
+
+        if top_k == 16 {
+            for (p1_min, p2_min, tree3_p2_min, on_fb, label) in [
+                (0.9999f32, 0.9999f32, 0.0f32, true, "p1_low_to_tree3"),
+                (0.0f32, 0.9999f32, 0.0f32, true, "k2_fallback_to_tree3"),
+            ] {
+                let pf = engine
+                    .prefill_with_mtp(&prompt, SamplingMode::Greedy, true)
+                    .expect("prefill for direct unified step");
+                let cur_tok = pf.next_token_id;
+                assert_eq!(cur_tok, off_out.token_ids[0], "{label}: prefill token");
+                let res = engine
+                    .mtp_unified_step(cur_tok, p1_min, p2_min, tree3_p2_min, on_fb)
+                    .expect(label);
+                match res {
+                    UnifiedMtpStepResult::Tree3 { d1, d2, action, .. } => {
+                        let mut got = vec![cur_tok];
+                        if action.accepted_tokens > 0 {
+                            got.push(if action.branch == 2 { d2 } else { d1 });
+                        }
+                        got.push(action.bonus_tok);
+                        assert_eq!(
+                            got,
+                            off_out.token_ids[..got.len()],
+                            "{label}: tree3 direct step tokens mismatched Off"
+                        );
+                    }
+                    UnifiedMtpStepResult::Chain { .. } => {
+                        panic!("{label}: expected Tree3 branch");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_adaptive_k2_matches_off() {
+    let mut spec = MiniQwen4Spec::default();
+    spec.hidden_size = 512;
+    spec.n_heads = 8;
+    spec.n_kv_heads = 1;
+    spec.head_dim = 256;
+    spec.rope_dim = 64;
+    spec.ssm_state_size = 128;
+    spec.ssm_group_count = 2;
+    spec.ssm_time_step_rank = 4;
+    spec.indexer_n_heads = 2;
+    spec.indexer_head_dim = 64;
+    spec.indexer_top_k = 64;
+
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"));
+    assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+    engine.set_tree3_enabled(false);
+    engine.set_cond_loop_enabled(false);
+    engine.set_adaptive_k2_enabled(true);
+
+    let full_prompt: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    for prompt in [&full_prompt[..], &full_prompt[..6]] {
+        let off_cfg = GenerateConfig {
+            max_tokens: 24,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        for draft_len in [1usize, 2usize] {
+            let k2_cfg = GenerateConfig {
+                max_tokens: 24,
+                sampling: SamplingParams::greedy(),
+                spec_mode: SpecMode::Mtp { draft_len },
+                ..GenerateConfig::default()
+            };
+            let k2_out = engine
+                .generate_with_callback(prompt, &k2_cfg, |_| true)
+                .expect("generate adaptive k2");
+            assert_eq!(
+                k2_out.token_ids,
+                off_out.token_ids,
+                "adaptive K2 (draft_len={}) output differed from Off for prompt len {}",
+                draft_len,
+                prompt.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_k2_pingpong_matches_off() {
+    let mut spec = MiniQwen4Spec::default();
+    spec.hidden_size = 512;
+    spec.n_heads = 8;
+    spec.n_kv_heads = 1;
+    spec.head_dim = 256;
+    spec.rope_dim = 64;
+    spec.ssm_state_size = 128;
+    spec.ssm_group_count = 2;
+    spec.ssm_time_step_rank = 4;
+    spec.indexer_n_heads = 2;
+    spec.indexer_head_dim = 64;
+    spec.indexer_top_k = 64;
+
+    let bytes = build_mini_qwen4_gguf(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
+    let device = Device::system_default().expect("cuda device");
+    let weights =
+        Arc::new(Qwen4Weights::load_from_gguf_file(device, Arc::clone(&gguf)).expect("load weights"));
+    assert!(weights.has_mtp(), "MiniQwen4Spec must include built-in MTP");
+
+    let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), EngineConfig::default())
+        .expect("cuda qwen4 engine");
+    engine.warmup().expect("warmup");
+    engine.set_tree3_enabled(false);
+    engine.set_cond_loop_enabled(false);
+    engine.set_adaptive_k2_enabled(true);
+    engine.set_k2_pingpong_enabled(true);
+
+    let full_prompt: Vec<u32> = (0..16)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    for prompt in [&full_prompt[..], &full_prompt[..6]] {
+        let off_cfg = GenerateConfig {
+            max_tokens: 32,
+            sampling: SamplingParams::greedy(),
+            spec_mode: SpecMode::Off,
+            ..GenerateConfig::default()
+        };
+        let off_out = engine
+            .generate_with_callback(prompt, &off_cfg, |_| true)
+            .expect("generate off");
+
+        for draft_len in [1usize, 2usize] {
+            let k2_cfg = GenerateConfig {
+                max_tokens: 32,
+                sampling: SamplingParams::greedy(),
+                spec_mode: SpecMode::Mtp { draft_len },
+                ..GenerateConfig::default()
+            };
+            let k2_out = engine
+                .generate_with_callback(prompt, &k2_cfg, |_| true)
+                .expect("generate k2 pingpong");
+            assert_eq!(
+                k2_out.token_ids,
+                off_out.token_ids,
+                "K2 pingpong (draft_len={}) output differed from Off for prompt len {}",
+                draft_len,
+                prompt.len()
+            );
+        }
+
+        // Exercise all 3-bank rollback transitions (accepted=0, 1, 2 across banks 0->1->2->0) plus K=1 from bank 2.
+        engine.reset().expect("reset");
+        let pf = engine.prefill(prompt, SamplingMode::Greedy).expect("prefill replay");
+        assert_eq!(pf.next_token_id, off_out.token_ids[0]);
+        let mut got = vec![off_out.token_ids[0]];
+        for step in 0..8usize {
+            let pos = got.len() - 1;
+            if pos + 3 > off_out.token_ids.len() {
+                break;
+            }
+            let start = engine.seq_len();
+            let cur = got[pos];
+            match step % 5 {
+                0 | 1 => {
+                    // step 0: bank 0 -> 1; step 1: bank 1 -> 2 (n_keep = 1, mid0 = (live+1)%3)
+                    let bogus = [(off_out.token_ids[pos + 1] + 1) % (spec.vocab_size as u32), 5];
+                    let win = [cur, bogus[0], bogus[1]];
+                    let v = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).expect("v0");
+                    assert_eq!(v.token_ids[0], off_out.token_ids[pos + 1]);
+                    got.push(v.token_ids[0]);
+                    engine.commit_verify_replay(start, 3, 1, &[], false).expect("c0");
+                }
+                2 => {
+                    // K2 from bank 2 with n_keep = 3 (stays on bank 2)
+                    let d1 = off_out.token_ids[pos + 1];
+                    let d2 = off_out.token_ids[pos + 2];
+                    let win = [cur, d1, d2];
+                    let v = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).expect("v2");
+                    assert_eq!(v.token_ids[0], d1);
+                    assert_eq!(v.token_ids[1], d2);
+                    assert_eq!(v.token_ids[2], off_out.token_ids[pos + 3]);
+                    got.push(d1);
+                    got.push(d2);
+                    got.push(v.token_ids[2]);
+                    engine.commit_verify_replay(start, 3, 3, &[d1, d2], false).expect("c2");
+                }
+                3 => {
+                    // K2 from bank 2 with n_keep = 2 (mid1 = (2+2)%3 = 1)
+                    let d1 = off_out.token_ids[pos + 1];
+                    let d2 = (off_out.token_ids[pos + 2] + 1) % (spec.vocab_size as u32);
+                    let win = [cur, d1, d2];
+                    let v = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).expect("v1");
+                    assert_eq!(v.token_ids[0], d1);
+                    assert_eq!(v.token_ids[1], off_out.token_ids[pos + 2]);
+                    got.push(d1);
+                    got.push(v.token_ids[1]);
+                    engine.commit_verify_replay(start, 3, 2, &[d1], false).expect("c1");
+                }
+                _ => {
+                    // K1 from bank 1 with n_keep = 1 (rolls back to bank 0)
+                    let d1 = (off_out.token_ids[pos + 1] + 2) % (spec.vocab_size as u32);
+                    let win = [cur, d1];
+                    let v = engine.forward_verify_with_replay(&win, SamplingMode::Greedy).expect("v3");
+                    assert_eq!(v.token_ids[0], off_out.token_ids[pos + 1]);
+                    got.push(v.token_ids[0]);
+                    engine.commit_verify_replay(start, 2, 1, &[], false).expect("c3");
+                }
+            }
+        }
+        assert_eq!(got, off_out.token_ids[..got.len()]);
     }
 }
 
@@ -1476,4 +2737,2389 @@ fn debug_real_qwen4_ref_layers() {
         max_err[n_taps - 1],
         logit_rms_sum / n
     );
+}
+
+#[test]
+#[ignore]
+fn bench_cuda_qwen4_d1_kernels() {
+    use loopy_cuda::{CudaDevice, CudaEvent, CudaKernels, CudaQuantType, CudaQwen4MoeWeightView, CudaStream};
+    use std::collections::BTreeSet;
+    use std::io::{Read, Write};
+
+    let ref_dir = std::env::temp_dir();
+    let ref_a = ref_dir.join("loopy_d1_ref_a.bin");
+    let ref_b = ref_dir.join("loopy_d1_ref_b.bin");
+    let ref_c = ref_dir.join("loopy_d1_ref_c.bin");
+    let worker = std::env::var("LOOPY_D1_WORKER").ok();
+    if worker.is_none() {
+        for p in [&ref_a, &ref_b, &ref_c] {
+            let _ = std::fs::remove_file(p);
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let spawn = |tag: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "bench_cuda_qwen4_d1_kernels", "--ignored", "--nocapture"]);
+            cmd.env("LOOPY_D1_WORKER", tag);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("spawn d1 worker");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stdout.is_empty() {
+                print!("{stdout}");
+            }
+            if !out.status.success() {
+                eprint!("{stderr}");
+                panic!("d1 worker {tag} failed with {:?}", out.status);
+            }
+        };
+
+        spawn("ref:all", &[
+            ("LOOPY_QWEN4_DENSE_PIPE", "0"),
+            ("LOOPY_QWEN4_DENSE_V2", "0"),
+            ("LOOPY_QWEN4_MOE_V3", "0"),
+            ("LOOPY_QWEN4_MOE_D2", "0"),
+            ("LOOPY_QWEN4_HCUP_V4", "0"),
+            ("LOOPY_QWEN4_HCUP_V6", "0"),
+            ("LOOPY_QWEN4_HCUP_LDG256", "0"),
+            ("LOOPY_QWEN4_MOE_BENCH_STAGE", "0"),
+        ]);
+        spawn("chk:dp=3", &[
+            ("LOOPY_QWEN4_DENSE_PIPE", "3"),
+            ("LOOPY_QWEN4_DENSE_V2", "0"),
+            ("LOOPY_QWEN4_MOE_V3", "0"),
+            ("LOOPY_QWEN4_MOE_D2", "0"),
+            ("LOOPY_QWEN4_HCUP_V4", "0"),
+            ("LOOPY_QWEN4_HCUP_V6", "0"),
+            ("LOOPY_QWEN4_HCUP_LDG256", "0"),
+            ("LOOPY_QWEN4_MOE_BENCH_STAGE", "0"),
+        ]);
+        for dv2 in [1, 2, 3, 4, 5, 7, 8] {
+            spawn(
+                &format!("chk:dv2={dv2}"),
+                &[
+                    ("LOOPY_QWEN4_DENSE_PIPE", "0"),
+                    ("LOOPY_QWEN4_DENSE_V2", &dv2.to_string()),
+                    ("LOOPY_QWEN4_MOE_V3", "0"),
+                    ("LOOPY_QWEN4_MOE_D2", "0"),
+                    ("LOOPY_QWEN4_HCUP_V4", "0"),
+                    ("LOOPY_QWEN4_HCUP_V6", "0"),
+                    ("LOOPY_QWEN4_HCUP_LDG256", "0"),
+                    ("LOOPY_QWEN4_MOE_BENCH_STAGE", "0"),
+                ],
+            );
+        }
+        for hv6 in 1..=4 {
+            spawn(
+                &format!("chk:hv6={hv6}"),
+                &[
+                    ("LOOPY_QWEN4_DENSE_PIPE", "0"),
+                    ("LOOPY_QWEN4_DENSE_V2", "0"),
+                    ("LOOPY_QWEN4_MOE_V3", "0"),
+                    ("LOOPY_QWEN4_MOE_D2", "0"),
+                    ("LOOPY_QWEN4_HCUP_V4", "0"),
+                    ("LOOPY_QWEN4_HCUP_V6", &hv6.to_string()),
+                    ("LOOPY_QWEN4_HCUP_LDG256", "0"),
+                    ("LOOPY_QWEN4_MOE_BENCH_STAGE", "0"),
+                ],
+            );
+        }
+        for md2 in 1..=3 {
+            spawn(
+                &format!("chk:md2={md2}"),
+                &[
+                    ("LOOPY_QWEN4_DENSE_PIPE", "0"),
+                    ("LOOPY_QWEN4_DENSE_V2", "0"),
+                    ("LOOPY_QWEN4_MOE_V3", "0"),
+                    ("LOOPY_QWEN4_MOE_D2", &md2.to_string()),
+                    ("LOOPY_QWEN4_HCUP_V4", "0"),
+                    ("LOOPY_QWEN4_HCUP_V6", "0"),
+                    ("LOOPY_QWEN4_MOE_BENCH_STAGE", "0"),
+                ],
+            );
+            for st in [1, 2] {
+                let stage_tag = if st == 1 { "gate_up" } else { "down_red" };
+                spawn(
+                    &format!("moe:d2={md2}:{stage_tag}"),
+                    &[
+                        ("LOOPY_QWEN4_MOE_V3", "0"),
+                        ("LOOPY_QWEN4_MOE_D2", &md2.to_string()),
+                        ("LOOPY_QWEN4_MOE_BENCH_STAGE", &st.to_string()),
+                    ],
+                );
+            }
+        }
+        for st in [1, 2] {
+            let stage_tag = if st == 1 { "gate_up" } else { "down_red" };
+            spawn(
+                &format!("moe:d2=0:{stage_tag}"),
+                &[
+                    ("LOOPY_QWEN4_MOE_V3", "0"),
+                    ("LOOPY_QWEN4_MOE_D2", "0"),
+                    ("LOOPY_QWEN4_MOE_BENCH_STAGE", &st.to_string()),
+                ],
+            );
+        }
+        for p in [&ref_a, &ref_b, &ref_c] {
+            let _ = std::fs::remove_file(p);
+        }
+        return;
+    }
+
+    let tag = worker.unwrap();
+    let is_ref = tag.starts_with("ref:");
+    let only_suite_b = tag.starts_with("moe:");
+    let dp_mode = std::env::var("LOOPY_QWEN4_DENSE_PIPE").unwrap_or_else(|_| "0".into());
+    let dv2_mode = std::env::var("LOOPY_QWEN4_DENSE_V2").unwrap_or_else(|_| "0".into());
+    let mv_mode = std::env::var("LOOPY_QWEN4_MOE_V3").unwrap_or_else(|_| "0".into());
+    let md2_mode = std::env::var("LOOPY_QWEN4_MOE_D2").unwrap_or_else(|_| "0".into());
+    let md3_mode = std::env::var("LOOPY_QWEN4_MOE_D3").unwrap_or_else(|_| "0".into());
+    let hv_mode = std::env::var("LOOPY_QWEN4_HCUP_V4").unwrap_or_else(|_| "0".into());
+    let hv6_mode = std::env::var("LOOPY_QWEN4_HCUP_V6").unwrap_or_else(|_| "0".into());
+
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("cuda stream");
+    let kernels = CudaKernels::new();
+    let _prev_px = CudaKernels::qwen4_set_px_override(7);
+
+    // 128 MiB L2-eviction buffer (RTX 5090 has 96 MiB L2).
+    let l2_evict = device.alloc_zeroed(128 * 1024 * 1024, Some("d1_l2_evict")).unwrap();
+    let ev_start = CudaEvent::new().unwrap();
+    let ev_end = CudaEvent::new().unwrap();
+
+    let make_rng = |init: u64| {
+        let mut seed = init;
+        move || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        }
+    };
+    let as_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400];
+
+    let measure_us = |launch: &mut dyn FnMut()| -> f64 {
+        for _ in 0..8 {
+            l2_evict.zero_async(&stream).unwrap();
+            launch();
+        }
+        stream.synchronize().unwrap();
+        let reps = 40usize;
+        let mut total_ms = 0.0f64;
+        for _ in 0..reps {
+            l2_evict.zero_async(&stream).unwrap();
+            ev_start.record(&stream).unwrap();
+            launch();
+            ev_end.record(&stream).unwrap();
+            ev_end.synchronize().unwrap();
+            total_ms += CudaEvent::elapsed_ms(&ev_start, &ev_end).unwrap();
+        }
+        total_ms * 1000.0 / reps as f64
+    };
+
+    let write_bits = |path: &std::path::Path, data: &[u32]| {
+        let mut f = std::fs::File::create(path).expect("create ref bits");
+        for u in data {
+            f.write_all(&u.to_le_bytes()).unwrap();
+        }
+    };
+    let load_bits = |path: &std::path::Path| -> Vec<u32> {
+        let mut f = std::fs::File::open(path).expect("open ref bits");
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        buf.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let verify_bits = |label: &str, exp: &[u32], got: &[f32]| {
+        assert_eq!(exp.len(), got.len(), "[{label}] len mismatch");
+        let mut mismatches = 0usize;
+        for (idx, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+            if g.to_bits() != e {
+                if mismatches < 4 {
+                    eprintln!(
+                        "D1 MISMATCH [{label}] idx={idx}: got={g} (0x{:08x}) exp={} (0x{e:08x})",
+                        g.to_bits(),
+                        f32::from_bits(e)
+                    );
+                }
+                mismatches += 1;
+            }
+        }
+        assert_eq!(mismatches, 0, "[{label}] bit-exact check failed ({mismatches} diffs)");
+    };
+
+    // Suite A: Dense Q8_0 PX GEMM
+    if !only_suite_b && (is_ref || dp_mode != "0" || dv2_mode != "0") {
+        let mut rnd = make_rng(0x51A7_9C3B_0001_u64);
+        let mut bits_a: Vec<u32> = Vec::new();
+        let ref_bits_a = if is_ref { Vec::new() } else { load_bits(&ref_a) };
+        let mut cur_a = 0usize;
+        let max_tok = 4usize;
+        for &(rows, cols) in &[(12288usize, 2048usize), (9216, 2048), (2048, 4096)] {
+            let qs: Vec<u8> = (0..rows * cols).map(|_| rnd() as u8).collect();
+            let scales: Vec<u16> = (0..rows * cols / 32)
+                .map(|_| scale_bits[(rnd() % 3) as usize])
+                .collect();
+            let x: Vec<f32> = (0..max_tok * cols)
+                .map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0)
+                .collect();
+            let s_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let w_buf = device.alloc_uninit(qs.len(), None).unwrap();
+            w_buf.upload_sync(&stream, &qs).unwrap();
+            let s_buf = device.alloc_uninit(s_bytes.len(), None).unwrap();
+            s_buf.upload_sync(&stream, &s_bytes).unwrap();
+            let x_buf = device.alloc_uninit(x.len() * 4, None).unwrap();
+            x_buf.upload_sync(&stream, &as_f32_bytes(&x)).unwrap();
+            let out_buf = device.alloc_uninit(max_tok * rows * 4, None).unwrap();
+
+            for n_tok in [2usize, 3, 4] {
+                kernels
+                    .q8_0_gemm_packed(
+                        &stream,
+                        w_buf.dev_ptr(),
+                        s_buf.dev_ptr(),
+                        rows as u32,
+                        cols as u32,
+                        x_buf.dev_ptr(),
+                        n_tok as u32,
+                        out_buf.dev_ptr(),
+                    )
+                    .unwrap();
+                let got = out_buf.read_f32(&stream, n_tok * rows).unwrap();
+                if is_ref {
+                    bits_a.extend(got.iter().map(|v| v.to_bits()));
+                } else {
+                    verify_bits(
+                        &format!("suiteA:dp={dp_mode},dv2={dv2_mode}:{rows}x{cols}:t={n_tok}"),
+                        &ref_bits_a[cur_a..cur_a + got.len()],
+                        &got,
+                    );
+                    cur_a += got.len();
+                }
+
+                let us = measure_us(&mut || {
+                    kernels
+                        .q8_0_gemm_packed(
+                            &stream,
+                            w_buf.dev_ptr(),
+                            s_buf.dev_ptr(),
+                            rows as u32,
+                            cols as u32,
+                            x_buf.dev_ptr(),
+                            n_tok as u32,
+                            out_buf.dev_ptr(),
+                        )
+                        .unwrap();
+                });
+                let bytes = ((rows * cols / 32) * 34 + n_tok * (cols + rows) * 4) as f64;
+                let gbs = bytes / (us * 1e3);
+                println!("[SuiteA dp={dp_mode} dv2={dv2_mode}] {rows:5}x{cols:<4} t={n_tok} -> {us:6.2} us | {gbs:7.1} GB/s");
+            }
+        }
+        if is_ref {
+            write_bits(&ref_a, &bits_a);
+        } else {
+            assert_eq!(cur_a, ref_bits_a.len(), "suiteA len mismatch");
+        }
+    }
+
+    // Suite B: MoE Gate+Up + Down+Reduce (d=2048, moe_ff=512, n_experts=256, top_k=8)
+    if only_suite_b || is_ref || mv_mode != "0" || md2_mode != "0" || md3_mode != "0" {
+        let mut rnd = make_rng(0x51A7_9C3B_0002_u64);
+        let mut bits_b: Vec<u32> = Vec::new();
+        let ref_bits_b = if is_ref || only_suite_b { Vec::new() } else { load_bits(&ref_b) };
+        let mut cur_b = 0usize;
+        let (d, moe_ff, n_experts, top_k, max_tok) = (2048usize, 512usize, 256usize, 8usize, 4usize);
+        let topk_lists: [[i32; 8]; 4] = [
+            [0, 17, 34, 51, 68, 85, 102, 119],
+            [0, 17, 34, 136, 153, 170, 187, 204],
+            [17, 34, 136, 153, 210, 221, 232, 243],
+            [0, 136, 153, 210, 22, 44, 66, 88],
+        ];
+        let mut exp_ids = Vec::with_capacity(max_tok * top_k);
+        let mut exp_ws = Vec::with_capacity(max_tok * top_k);
+        for t in 0..max_tok {
+            for k in 0..top_k {
+                exp_ids.push(topk_lists[t][k]);
+                exp_ws.push((16 - k) as f32 / 100.0);
+            }
+        }
+        let mk_q4k = |rng: &mut dyn FnMut() -> u32, rows_per_exp: usize, cols: usize, n_exp: usize| -> (Vec<u8>, Vec<u8>) {
+            let nb = cols / 256;
+            let n_sb = n_exp * rows_per_exp * nb;
+            let qs: Vec<u8> = (0..n_sb * 128).map(|_| rng() as u8).collect();
+            let mut sc = Vec::with_capacity(n_sb * 16);
+            for _ in 0..n_sb {
+                let w0 = rng() & 0x3F3F_3F3Fu32;
+                let w1 = rng() & 0x3F3F_3F3Fu32;
+                let w2 = rng() & 0x3F3F_3F3Fu32;
+                let d0 = scale_bits[(rng() % 3) as usize] as u32;
+                let d1 = scale_bits[(rng() % 3) as usize] as u32;
+                let dm = d0 | (d1 << 16);
+                for w in [w0, w1, w2, dm] {
+                    sc.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            (qs, sc)
+        };
+        let mk_q8 = |rng: &mut dyn FnMut() -> u32, rows: usize, cols: usize| -> (Vec<u8>, Vec<u8>) {
+            let qs: Vec<u8> = (0..rows * cols).map(|_| rng() as u8).collect();
+            let sc: Vec<u8> = (0..rows * cols / 32)
+                .flat_map(|_| scale_bits[(rng() % 3) as usize].to_le_bytes())
+                .collect();
+            (qs, sc)
+        };
+
+        let (g_qs, g_sc) = mk_q4k(&mut rnd, moe_ff, d, n_experts);
+        let (u_qs, u_sc) = mk_q4k(&mut rnd, moe_ff, d, n_experts);
+        let (d_qs, d_sc) = mk_q4k(&mut rnd, d, moe_ff, n_experts);
+        let (sh_g_q, sh_g_s) = mk_q8(&mut rnd, moe_ff, d);
+        let (sh_u_q, sh_u_s) = mk_q8(&mut rnd, moe_ff, d);
+        let (sh_d_q, sh_d_s) = mk_q8(&mut rnd, d, moe_ff);
+        let x: Vec<f32> = (0..max_tok * d)
+            .map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0)
+            .collect();
+        let sh_gi: Vec<f32> = (0..d).map(|_| (rnd() % 201) as f32 / 1000.0 - 0.1).collect();
+
+        let up = |b: &[u8], name: &str| {
+            let buf = device.alloc_uninit(b.len(), Some(name)).unwrap();
+            buf.upload_sync(&stream, b).unwrap();
+            buf
+        };
+        let g_p0 = up(&g_qs, "d1_gp0");
+        let g_p1 = up(&g_sc, "d1_gp1");
+        let u_p0 = up(&u_qs, "d1_up0");
+        let u_p1 = up(&u_sc, "d1_up1");
+        let d_p0 = up(&d_qs, "d1_dp0");
+        let d_p1 = up(&d_sc, "d1_dp1");
+        let shg0 = up(&sh_g_q, "d1_shg0");
+        let shg1 = up(&sh_g_s, "d1_shg1");
+        let shu0 = up(&sh_u_q, "d1_shu0");
+        let shu1 = up(&sh_u_s, "d1_shu1");
+        let shd0 = up(&sh_d_q, "d1_shd0");
+        let shd1 = up(&sh_d_s, "d1_shd1");
+        let exp_b: Vec<u8> = exp_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let eid_buf = up(&exp_b, "d1_eid");
+        let ews_buf = up(&as_f32_bytes(&exp_ws), "d1_ews");
+        let x_buf = up(&as_f32_bytes(&x), "d1_mx");
+        let shgi_buf = up(&as_f32_bytes(&sh_gi), "d1_shgi");
+        let init_inter: Vec<f32> = (0..max_tok * ((top_k + 1) * moe_ff + 8))
+            .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let slot_inter = up(&as_f32_bytes(&init_inter), "d1_inter");
+        let moe_out = device.alloc_zeroed(max_tok * d * 4, Some("d1_mout")).unwrap();
+
+        let g_view = CudaQwen4MoeWeightView { qtype: CudaQuantType::Q4_K, p0: g_p0.dev_ptr(), p1: g_p1.dev_ptr(), p2: 0, p3: 0 };
+        let u_view = CudaQwen4MoeWeightView { qtype: CudaQuantType::Q4_K, p0: u_p0.dev_ptr(), p1: u_p1.dev_ptr(), p2: 0, p3: 0 };
+        let d_view = CudaQwen4MoeWeightView { qtype: CudaQuantType::Q4_K, p0: d_p0.dev_ptr(), p1: d_p1.dev_ptr(), p2: 0, p3: 0 };
+
+        for n_tok in [2usize, 3, 4] {
+            if md3_mode != "0" && n_tok > 3 {
+                continue;
+            }
+            let uniq: BTreeSet<i32> = exp_ids[..n_tok * top_k].iter().copied().collect();
+            let n_uniq = uniq.len();
+            let ok = kernels
+                .qwen4_moe_shexp_fused(
+                    &stream, eid_buf.dev_ptr(), ews_buf.dev_ptr(), n_tok as u32, top_k as u32,
+                    n_experts as u32, d as u32, moe_ff as u32, x_buf.dev_ptr(),
+                    g_view, u_view, d_view, shgi_buf.dev_ptr(), CudaQuantType::Q8_0,
+                    (shg0.dev_ptr(), shg1.dev_ptr()), (shu0.dev_ptr(), shu1.dev_ptr()), (shd0.dev_ptr(), shd1.dev_ptr()),
+                    moe_ff as u32, slot_inter.dev_ptr(), moe_out.dev_ptr(),
+                )
+                .unwrap();
+            assert!(ok, "shexp_fused declined n_tok={n_tok}");
+            if !only_suite_b {
+                let got = moe_out.read_f32(&stream, n_tok * d).unwrap();
+                if is_ref {
+                    bits_b.extend(got.iter().map(|v| v.to_bits()));
+                } else if md3_mode != "0" {
+                    let exp = &ref_bits_b[cur_b..cur_b + got.len()];
+                    let mut ulp_diffs = 0usize;
+                    let mut t0_ulp_diffs = 0usize;
+                    let mut max_abs = 0.0f32;
+                    let mut max_rel = 0.0f32;
+                    for (idx, (&g, &eb)) in got.iter().zip(exp.iter()).enumerate() {
+                        let e = f32::from_bits(eb);
+                        if g.to_bits() != eb {
+                            ulp_diffs += 1;
+                            if idx < d {
+                                t0_ulp_diffs += 1;
+                            }
+                        }
+                        let diff = (g - e).abs();
+                        if diff > max_abs {
+                            max_abs = diff;
+                        }
+                        let rel = diff / e.abs().max(1e-6);
+                        if rel > max_rel {
+                            max_rel = rel;
+                        }
+                    }
+                    println!("[SuiteB md3={md3_mode} chk] t={n_tok} max_abs={max_abs:.2e} max_rel={max_rel:.2e} t0_ulp={t0_ulp_diffs}/{d} ulp_diffs={ulp_diffs}/{}", got.len());
+                    if md3_mode == "1" {
+                        verify_bits(&format!("suiteB:md3=1:t={n_tok}"), exp, &got);
+                    } else {
+                        assert_eq!(t0_ulp_diffs, 0, "[suiteB:md3={md3_mode}:t={n_tok}] t0_ulp={t0_ulp_diffs} != 0");
+                        assert!(max_rel <= 1e-5, "[suiteB:md3={md3_mode}:t={n_tok}] max_rel={max_rel:.3e} exceeds 1e-5");
+                    }
+                    cur_b += got.len();
+                } else {
+                    verify_bits(
+                        &format!("suiteB:mv={mv_mode},md2={md2_mode}:t={n_tok}"),
+                        &ref_bits_b[cur_b..cur_b + got.len()],
+                        &got,
+                    );
+                    cur_b += got.len();
+                }
+            }
+            let us = measure_us(&mut || {
+                kernels
+                    .qwen4_moe_shexp_fused(
+                        &stream, eid_buf.dev_ptr(), ews_buf.dev_ptr(), n_tok as u32, top_k as u32,
+                        n_experts as u32, d as u32, moe_ff as u32, x_buf.dev_ptr(),
+                        g_view, u_view, d_view, shgi_buf.dev_ptr(), CudaQuantType::Q8_0,
+                        (shg0.dev_ptr(), shg1.dev_ptr()), (shu0.dev_ptr(), shu1.dev_ptr()), (shd0.dev_ptr(), shd1.dev_ptr()),
+                        moe_ff as u32, slot_inter.dev_ptr(), moe_out.dev_ptr(),
+                    )
+                    .unwrap();
+            });
+            let gu_bytes = (2 * n_uniq * moe_ff * (d / 256) * 144 + 2 * moe_ff * (d / 32) * 34) as f64;
+            let dn_bytes = (n_uniq * d * (moe_ff / 256) * 144 + d * (moe_ff / 32) * 34) as f64;
+            let stage = std::env::var("LOOPY_QWEN4_MOE_BENCH_STAGE").unwrap_or_else(|_| "0".into());
+            let (label, bytes) = match stage.as_str() {
+                "1" => ("gate_up", gu_bytes),
+                "2" => ("down_red", dn_bytes),
+                _ => ("fused", gu_bytes + dn_bytes),
+            };
+            let gbs = bytes / (us * 1e3);
+            println!("[SuiteB mv={mv_mode} md2={md2_mode} md3={md3_mode} {label:8}] t={n_tok} uniq={n_uniq:2} -> {us:6.2} us | {gbs:7.1} eff_GB/s");
+        }
+        if is_ref {
+            write_bits(&ref_b, &bits_b);
+        } else if !only_suite_b && md3_mode == "0" {
+            assert_eq!(cur_b, ref_bits_b.len(), "suiteB len mismatch");
+        }
+    }
+
+    // Suite C: HC Up Collapse Q8_0 (hc=4, d=2048, hc_lr=256)
+    if !only_suite_b && (is_ref || hv_mode != "0" || hv6_mode != "0") {
+        let mut rnd = make_rng(0x51A7_9C3B_0003_u64);
+        let mut bits_c: Vec<u32> = Vec::new();
+        let ref_bits_c = if is_ref { Vec::new() } else { load_bits(&ref_c) };
+        let mut cur_c = 0usize;
+        let (hc, d, hc_lr, lo_stride, max_tok) = (4usize, 2048usize, 256usize, 260usize, 4usize);
+        let qs: Vec<u8> = (0..hc * d * hc_lr).map(|_| rnd() as u8).collect();
+        let sc: Vec<u8> = (0..hc * d * hc_lr / 32)
+            .flat_map(|_| scale_bits[(rnd() % 3) as usize].to_le_bytes())
+            .collect();
+        let lo_inj: Vec<f32> = (0..max_tok * lo_stride)
+            .map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0)
+            .collect();
+        let xn: Vec<f32> = (0..max_tok * hc * d)
+            .map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0)
+            .collect();
+        let w_buf = device.alloc_uninit(qs.len(), None).unwrap();
+        w_buf.upload_sync(&stream, &qs).unwrap();
+        let s_buf = device.alloc_uninit(sc.len(), None).unwrap();
+        s_buf.upload_sync(&stream, &sc).unwrap();
+        let lo_buf = device.alloc_uninit(lo_inj.len() * 4, None).unwrap();
+        lo_buf.upload_sync(&stream, &as_f32_bytes(&lo_inj)).unwrap();
+        let xn_buf = device.alloc_uninit(xn.len() * 4, None).unwrap();
+        xn_buf.upload_sync(&stream, &as_f32_bytes(&xn)).unwrap();
+        let inj_out = device.alloc_zeroed(max_tok * hc * 4, None).unwrap();
+        let cur_out = device.alloc_zeroed(max_tok * d * 4, None).unwrap();
+
+        for n_tok in [2usize, 3, 4] {
+            let ran = kernels
+                .qwen4_hc_up_collapse_q8_0_ntok(
+                    &stream, w_buf.dev_ptr(), s_buf.dev_ptr(), hc as u32, d as u32, hc_lr as u32,
+                    lo_stride as u32, lo_buf.dev_ptr(), n_tok as u32, inj_out.dev_ptr(),
+                    xn_buf.dev_ptr(), cur_out.dev_ptr(),
+                )
+                .unwrap();
+            assert!(ran, "hcup declined n_tok={n_tok}");
+            let got_inj = inj_out.read_f32(&stream, n_tok * hc).unwrap();
+            let got_cur = cur_out.read_f32(&stream, n_tok * d).unwrap();
+            if is_ref {
+                bits_c.extend(got_inj.iter().map(|v| v.to_bits()));
+                bits_c.extend(got_cur.iter().map(|v| v.to_bits()));
+            } else {
+                verify_bits(
+                    &format!("suiteC:hv={hv_mode},hv6={hv6_mode}:inj:t={n_tok}"),
+                    &ref_bits_c[cur_c..cur_c + got_inj.len()],
+                    &got_inj,
+                );
+                cur_c += got_inj.len();
+                verify_bits(
+                    &format!("suiteC:hv={hv_mode},hv6={hv6_mode}:cur:t={n_tok}"),
+                    &ref_bits_c[cur_c..cur_c + got_cur.len()],
+                    &got_cur,
+                );
+                cur_c += got_cur.len();
+            }
+
+            let us = measure_us(&mut || {
+                kernels
+                    .qwen4_hc_up_collapse_q8_0_ntok(
+                        &stream, w_buf.dev_ptr(), s_buf.dev_ptr(), hc as u32, d as u32, hc_lr as u32,
+                        lo_stride as u32, lo_buf.dev_ptr(), n_tok as u32, inj_out.dev_ptr(),
+                        xn_buf.dev_ptr(), cur_out.dev_ptr(),
+                    )
+                    .unwrap();
+            });
+            let bytes = ((hc * d * hc_lr / 32) * 34 + n_tok * (lo_stride + (hc + 1) * d) * 4) as f64;
+            let gbs = bytes / (us * 1e3);
+            println!("[SuiteC hv={hv_mode} hv6={hv6_mode}] {hc}x{d}x{hc_lr} t={n_tok} -> {us:6.2} us | {gbs:7.1} GB/s");
+        }
+        if is_ref {
+            write_bits(&ref_c, &bits_c);
+        } else {
+            assert_eq!(cur_c, ref_bits_c.len(), "suiteC len mismatch");
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_lmh_prune4_bit_exact() {
+    let device = loopy_cuda::CudaDevice::new(0).expect("cuda");
+    let stream = loopy_cuda::CudaStream::new().expect("stream");
+    let kernels = loopy_cuda::CudaKernels::new();
+    let _prev_px = loopy_cuda::CudaKernels::qwen4_set_px_override(7);
+
+    let (n_rows, n_cols) = (248_320usize, 2048usize);
+    let n_blocks = n_cols / 32;
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+
+    let mut w_qs = vec![0u8; n_rows * n_cols];
+    for chunk in w_qs.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&rnd().to_le_bytes());
+    }
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800];
+    let mut w_scales = vec![0u16; n_rows * n_blocks];
+    for s in &mut w_scales {
+        *s = scale_bits[(rnd() % 4) as usize];
+    }
+    // Zero-scale row + deliberate near-tie pair near the end of the vocabulary.
+    for b in 0..n_blocks {
+        w_scales[17 * n_blocks + b] = 0;
+        let a = (n_rows - 101) * n_blocks + b;
+        let c = (n_rows - 100) * n_blocks + b;
+        w_scales[a] = 0x3800; // 0.5
+        w_scales[c] = 0x3800;
+    }
+    let tie_a = (n_rows - 101) * n_cols;
+    let tie_b = (n_rows - 100) * n_cols;
+    w_qs[tie_a..tie_a + n_cols].fill(0x20u8);
+    w_qs[tie_b..tie_b + n_cols].fill(0x20u8);
+    w_qs[tie_b] = 0x21u8; // slightly higher or exact near-tie depending on x sign
+
+    let s_bytes: Vec<u8> = w_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let qs_dev = device.alloc_uninit(w_qs.len(), Some("t_p4_qs")).unwrap();
+    qs_dev.upload_sync(&stream, &w_qs).unwrap();
+    let sc_dev = device.alloc_uninit(s_bytes.len(), Some("t_p4_sc")).unwrap();
+    sc_dev.upload_sync(&stream, &s_bytes).unwrap();
+    let hi_dev = device.alloc_uninit(n_rows * (n_cols / 2), Some("t_p4_hi")).unwrap();
+    let rnorm_dev = device.alloc_uninit(n_rows * 2, Some("t_p4_rn")).unwrap();
+    kernels
+        .qwen4_split_q8_0_bitplane4(
+            &stream,
+            qs_dev.dev_ptr(),
+            sc_dev.dev_ptr(),
+            n_rows as u32,
+            n_cols as u32,
+            hi_dev.dev_ptr(),
+            rnorm_dev.dev_ptr(),
+        )
+        .unwrap();
+
+    // Strong x aligned with row (n_rows - 101) / (n_rows - 100) for near-tie tests, plus random x.
+    let mut x = vec![0.0f32; 4 * n_cols];
+    for j in 0..n_cols {
+        x[j] = if j == 0 { 0.0001 } else { 1.0 }; // makes tie_b beat tie_a by ~0.00005!
+        x[n_cols + j] = if j == 0 { -0.0001 } else { 1.0 }; // makes tie_a beat tie_b!
+        x[2 * n_cols + j] = if j == 0 { 0.0 } else { 1.0 }; // exact tie between tie_a and tie_b -> must pick smaller ID!
+        x[3 * n_cols + j] = ((rnd() % 20001) as f32 / 10000.0) - 1.0;
+    }
+    let x_bytes: Vec<u8> = x.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let x_dev = device.alloc_uninit(x_bytes.len(), Some("t_p4_x")).unwrap();
+    x_dev.upload_sync(&stream, &x_bytes).unwrap();
+
+    let seed_toks_dev = device.alloc_uninit(16, Some("t_p4_seeds")).unwrap();
+    let seeds_bytes: Vec<u8> = [0u32, (n_rows - 101) as u32, 42u32, 7u32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    seed_toks_dev.upload_sync(&stream, &seeds_bytes).unwrap();
+
+    let xnorm_dev = device.alloc_zeroed(64, Some("t_p4_xn")).unwrap();
+    let lb_dev = device.alloc_zeroed(64, Some("t_p4_lb")).unwrap();
+    let pvals_dev = device.alloc_zeroed(4 * 2048 * 4, Some("t_p4_pv")).unwrap();
+    let pidxs_dev = device.alloc_zeroed(4 * 2048 * 4, Some("t_p4_pi")).unwrap();
+    let done_dev = device.alloc_zeroed(16, Some("t_p4_done")).unwrap();
+    let out_ref_dev = device.alloc_zeroed(16, Some("t_p4_oref")).unwrap();
+    let out_p4_dev = device.alloc_zeroed(16, Some("t_p4_op4")).unwrap();
+
+    for &n_tok in &[1usize, 2, 3, 4] {
+        kernels
+            .lm_head_q8_0_argmax_fused(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                n_rows as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                n_tok as u32,
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                out_ref_dev.dev_ptr(),
+                0,
+                false,
+                done_dev.dev_ptr(),
+            )
+            .unwrap();
+        let ref_ids = out_ref_dev.read_u32(&stream, n_tok).unwrap();
+
+        kernels
+            .lm_head_q8_0_argmax_prune4(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                hi_dev.dev_ptr(),
+                rnorm_dev.dev_ptr(),
+                n_rows as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                n_tok as u32,
+                if n_tok > 1 { seed_toks_dev.dev_ptr() } else { 0 },
+                xnorm_dev.dev_ptr(),
+                lb_dev.dev_ptr(),
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                out_p4_dev.dev_ptr(),
+                0,
+                false,
+                done_dev.dev_ptr(),
+            )
+            .unwrap();
+        let p4_ids = out_p4_dev.read_u32(&stream, n_tok).unwrap();
+
+        assert_eq!(p4_ids, ref_ids, "prune4 mismatch for n_tok={n_tok}");
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_moe_d4_parity() {
+    let device = loopy_cuda::CudaDevice::new(0).expect("cuda");
+    let stream = loopy_cuda::CudaStream::new().expect("stream");
+    let kernels = loopy_cuda::CudaKernels::new();
+    let _prev_px = loopy_cuda::CudaKernels::qwen4_set_px_override(7);
+
+    let (n_experts, top_k, d, moe_ff) = (32usize, 8usize, 2048usize, 512usize);
+    let mut seed = 0xD1CE_CAFE_BEEF_1234_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let rand_bytes = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        for c in v.chunks_exact_mut(4) {
+            c.copy_from_slice(&r().to_le_bytes());
+        }
+        v
+    };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800];
+    let rand_f16 = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| scale_bits[(r() % 4) as usize].to_le_bytes())
+            .collect()
+    };
+    let rand_q4k_scdm = |n_blk: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        let mut v = Vec::with_capacity(n_blk * 16);
+        for _ in 0..n_blk {
+            v.extend_from_slice(&(r() & 0x3F3F_3F3F).to_le_bytes());
+            v.extend_from_slice(&(r() & 0x3F3F_3F3F).to_le_bytes());
+            v.extend_from_slice(&r().to_le_bytes());
+            v.extend_from_slice(&scale_bits[(r() % 4) as usize].to_le_bytes());
+            v.extend_from_slice(&scale_bits[(r() % 4) as usize].to_le_bytes());
+        }
+        v
+    };
+
+    // Gate & Up weights: Q4_K [n_experts, moe_ff, d]
+    let gu_nb = d / 256;
+    let gu_rows = n_experts * moe_ff;
+    let g_qs = device.alloc_uninit(gu_rows * gu_nb * 128, Some("m4_gqs")).unwrap();
+    g_qs.upload_sync(&stream, &rand_bytes(g_qs.len(), &mut rnd)).unwrap();
+    let g_sc = device.alloc_uninit(gu_rows * gu_nb * 16, Some("m4_gsc")).unwrap();
+    g_sc.upload_sync(&stream, &rand_q4k_scdm(gu_rows * gu_nb, &mut rnd)).unwrap();
+    let u_qs = device.alloc_uninit(gu_rows * gu_nb * 128, Some("m4_uqs")).unwrap();
+    u_qs.upload_sync(&stream, &rand_bytes(u_qs.len(), &mut rnd)).unwrap();
+    let u_sc = device.alloc_uninit(gu_rows * gu_nb * 16, Some("m4_usc")).unwrap();
+    u_sc.upload_sync(&stream, &rand_q4k_scdm(gu_rows * gu_nb, &mut rnd)).unwrap();
+
+    // Down Q4_K: [n_experts, d, moe_ff]
+    let dn_nb = moe_ff / 256;
+    let dn_rows = n_experts * d;
+    let d4k_qs = device.alloc_uninit(dn_rows * dn_nb * 128, Some("m4_d4qs")).unwrap();
+    d4k_qs.upload_sync(&stream, &rand_bytes(d4k_qs.len(), &mut rnd)).unwrap();
+    let d4k_sc = device.alloc_uninit(dn_rows * dn_nb * 16, Some("m4_d4sc")).unwrap();
+    d4k_sc.upload_sync(&stream, &rand_q4k_scdm(dn_rows * dn_nb, &mut rnd)).unwrap();
+
+    // Down Q6_K: [n_experts, d, moe_ff]
+    let d6k_ql = device.alloc_uninit(dn_rows * dn_nb * 128, Some("m4_d6ql")).unwrap();
+    d6k_ql.upload_sync(&stream, &rand_bytes(d6k_ql.len(), &mut rnd)).unwrap();
+    let d6k_qh = device.alloc_uninit(dn_rows * dn_nb * 64, Some("m4_d6qh")).unwrap();
+    d6k_qh.upload_sync(&stream, &rand_bytes(d6k_qh.len(), &mut rnd)).unwrap();
+    let d6k_sc = device.alloc_uninit(dn_rows * dn_nb * 16, Some("m4_d6sc")).unwrap();
+    d6k_sc.upload_sync(&stream, &rand_bytes(d6k_sc.len(), &mut rnd)).unwrap();
+    let d6k_d = device.alloc_uninit(dn_rows * dn_nb * 2, Some("m4_d6d")).unwrap();
+    d6k_d.upload_sync(&stream, &rand_f16(dn_rows * dn_nb, &mut rnd)).unwrap();
+
+    // Shared expert: Q8_0 [moe_ff, d] / [d, moe_ff]
+    let sh_gu_nb = d / 32;
+    let sh_dn_nb = moe_ff / 32;
+    let sh_g_qs = device.alloc_uninit(moe_ff * sh_gu_nb * 32, Some("m4_sgqs")).unwrap();
+    sh_g_qs.upload_sync(&stream, &rand_bytes(sh_g_qs.len(), &mut rnd)).unwrap();
+    let sh_g_sc = device.alloc_uninit(moe_ff * sh_gu_nb * 2, Some("m4_sgsc")).unwrap();
+    sh_g_sc.upload_sync(&stream, &rand_f16(moe_ff * sh_gu_nb, &mut rnd)).unwrap();
+    let sh_u_qs = device.alloc_uninit(moe_ff * sh_gu_nb * 32, Some("m4_suqs")).unwrap();
+    sh_u_qs.upload_sync(&stream, &rand_bytes(sh_u_qs.len(), &mut rnd)).unwrap();
+    let sh_u_sc = device.alloc_uninit(moe_ff * sh_gu_nb * 2, Some("m4_susc")).unwrap();
+    sh_u_sc.upload_sync(&stream, &rand_f16(moe_ff * sh_gu_nb, &mut rnd)).unwrap();
+    let sh_d_qs = device.alloc_uninit(d * sh_dn_nb * 32, Some("m4_sdqs")).unwrap();
+    sh_d_qs.upload_sync(&stream, &rand_bytes(sh_d_qs.len(), &mut rnd)).unwrap();
+    let sh_d_sc = device.alloc_uninit(d * sh_dn_nb * 2, Some("m4_sdsc")).unwrap();
+    sh_d_sc.upload_sync(&stream, &rand_f16(d * sh_dn_nb, &mut rnd)).unwrap();
+    let sh_gate_inp_f32: Vec<f32> = (0..d).map(|_| ((rnd() % 2001) as f32 / 1000.0) - 1.0).collect();
+    let sh_gate_inp = device.alloc_uninit(d * 4, Some("m4_sginp")).unwrap();
+    sh_gate_inp
+        .upload_sync(&stream, &sh_gate_inp_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    // Inputs, routing with overlap + duplicate slot within token 0.
+    let x_f32: Vec<f32> = (0..4 * d).map(|_| ((rnd() % 2001) as f32 / 1000.0) - 1.0).collect();
+    let x_dev = device.alloc_uninit(x_f32.len() * 4, Some("m4_x")).unwrap();
+    x_dev
+        .upload_sync(&stream, &x_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    let experts_host: [i32; 32] = [
+        3, 5, 7, 3, 11, 13, 17, 19,
+        3, 5, 7, 9, 11, 13, 21, 23,
+        3, 7, 11, 15, 21, 25, 27, 29,
+        5, 9, 15, 19, 23, 27, 30, 31,
+    ];
+    let weights_host: [f32; 32] = [0.125; 32];
+    let exp_dev = device.alloc_uninit(experts_host.len() * 4, Some("m4_exp")).unwrap();
+    exp_dev
+        .upload_sync(&stream, &experts_host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+    let w_dev = device.alloc_uninit(weights_host.len() * 4, Some("m4_w")).unwrap();
+    w_dev
+        .upload_sync(&stream, &weights_host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    let inter_dev = device.alloc_zeroed(4 * ((top_k + 1) * moe_ff + 4) * 4, Some("m4_int")).unwrap();
+    let d4_scratch = device.alloc_zeroed(512 * 1024, Some("m4_d4s")).unwrap();
+    let out_ref_dev = device.alloc_zeroed(4 * d * 4, Some("m4_oref")).unwrap();
+    let out_d4_dev = device.alloc_zeroed(4 * d * 4, Some("m4_od4")).unwrap();
+
+    let gate_view = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: g_qs.dev_ptr(),
+        p1: g_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let up_view = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: u_qs.dev_ptr(),
+        p1: u_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let dn_q4k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: d4k_qs.dev_ptr(),
+        p1: d4k_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let dn_q6k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q6_K,
+        p0: d6k_ql.dev_ptr(),
+        p1: d6k_qh.dev_ptr(),
+        p2: d6k_sc.dev_ptr(),
+        p3: d6k_d.dev_ptr(),
+    };
+
+    let x_small_f32: Vec<f32> = x_f32.iter().map(|&v| v * 0.01).collect();
+    let x_small_dev = device.alloc_uninit(x_small_f32.len() * 4, Some("m4_xs")).unwrap();
+    x_small_dev
+        .upload_sync(
+            &stream,
+            &x_small_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+    let up_q6k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q6_K,
+        p0: d6k_ql.dev_ptr(),
+        p1: d6k_qh.dev_ptr(),
+        p2: d6k_sc.dev_ptr(),
+        p3: d6k_d.dev_ptr(),
+    };
+
+    for (label, up_v, down_view) in [
+        ("Q4_K", up_view, dn_q4k),
+        ("Q6_K", up_view, dn_q6k),
+        ("MixedQ6Up", up_q6k, dn_q6k),
+    ] {
+        for &n_tok in &[2usize, 3, 4] {
+            for (scale_label, x_ptr, abs_tol) in [
+                ("full", x_dev.dev_ptr(), None),
+                ("small", x_small_dev.dev_ptr(), Some(1e-3f32)),
+            ] {
+                let ok_ref = kernels
+                    .qwen4_moe_shexp_fused(
+                        &stream,
+                        exp_dev.dev_ptr(),
+                        w_dev.dev_ptr(),
+                        n_tok as u32,
+                        top_k as u32,
+                        n_experts as u32,
+                        d as u32,
+                        moe_ff as u32,
+                        x_ptr,
+                        gate_view,
+                        up_v,
+                        down_view,
+                        sh_gate_inp.dev_ptr(),
+                        loopy_cuda::CudaQuantType::Q8_0,
+                        (sh_g_qs.dev_ptr(), sh_g_sc.dev_ptr()),
+                        (sh_u_qs.dev_ptr(), sh_u_sc.dev_ptr()),
+                        (sh_d_qs.dev_ptr(), sh_d_sc.dev_ptr()),
+                        moe_ff as u32,
+                        inter_dev.dev_ptr(),
+                        out_ref_dev.dev_ptr(),
+                    )
+                    .unwrap();
+                assert!(ok_ref, "ref failed for {label} {scale_label} t={n_tok}");
+
+                let ok_d4 = kernels
+                    .qwen4_moe_shexp_fused_d4(
+                        &stream,
+                        exp_dev.dev_ptr(),
+                        w_dev.dev_ptr(),
+                        n_tok as u32,
+                        top_k as u32,
+                        n_experts as u32,
+                        d as u32,
+                        moe_ff as u32,
+                        x_ptr,
+                        gate_view,
+                        up_v,
+                        down_view,
+                        sh_gate_inp.dev_ptr(),
+                        loopy_cuda::CudaQuantType::Q8_0,
+                        (sh_g_qs.dev_ptr(), sh_g_sc.dev_ptr()),
+                        (sh_u_qs.dev_ptr(), sh_u_sc.dev_ptr()),
+                        (sh_d_qs.dev_ptr(), sh_d_sc.dev_ptr()),
+                        moe_ff as u32,
+                        inter_dev.dev_ptr(),
+                        out_d4_dev.dev_ptr(),
+                        d4_scratch.dev_ptr(),
+                    )
+                    .unwrap();
+                assert!(ok_d4, "d4 skipped for {label} {scale_label} t={n_tok} (ensure LOOPY_QWEN4_MOE_D4=1)");
+
+                let ref_out = out_ref_dev.read_f32(&stream, n_tok * d).unwrap();
+                let d4_out = out_d4_dev.read_f32(&stream, n_tok * d).unwrap();
+                let mut max_abs = 0.0f32;
+                let mut max_rel = 0.0f32;
+                let mut max_ref_mag = 0.0f32;
+                let mut worst_idx = 0usize;
+                let mut worst_rel_idx = 0usize;
+                for (i, (&a, &b)) in ref_out.iter().zip(d4_out.iter()).enumerate() {
+                    let abs_d = (a - b).abs();
+                    let denom = a.abs().max(b.abs()).max(1.0);
+                    let rel_d = abs_d / denom;
+                    max_ref_mag = max_ref_mag.max(a.abs());
+                    if abs_d > max_abs {
+                        max_abs = abs_d;
+                        worst_idx = i;
+                    }
+                    if rel_d > max_rel {
+                        max_rel = rel_d;
+                        worst_rel_idx = i;
+                    }
+                }
+                let norm_rel = max_abs / max_ref_mag.max(1.0);
+                eprintln!(
+                    "[moe_d4] {label} {scale_label} t={n_tok}: max_abs={max_abs:.6e} norm_rel={norm_rel:.6e} max_rel={max_rel:.6e} max_ref_mag={max_ref_mag:.6e} worst_abs=({worst_idx}, ref={}, d4={}) worst_rel=({worst_rel_idx}, ref={}, d4={})",
+                    ref_out[worst_idx],
+                    d4_out[worst_idx],
+                    ref_out[worst_rel_idx],
+                    d4_out[worst_rel_idx],
+                );
+                assert!(
+                    norm_rel < 1e-5,
+                    "moe_d4 norm_rel mismatch for {label} {scale_label} t={n_tok}: norm_rel={norm_rel} max_abs={max_abs}"
+                );
+                if let Some(tol) = abs_tol {
+                    assert!(
+                        max_abs < tol,
+                        "moe_d4 abs mismatch for {label} {scale_label} t={n_tok}: max_abs={max_abs}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_hc_postnorm_down_parity() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+    let _prev_px = CudaKernels::qwen4_set_px_override(7);
+
+    let (hc, d, hc_lr, max_tok) = (4usize, 2048usize, 256usize, 16usize);
+    let hc_dim = hc * d;
+    let eps = 1e-6f32;
+    let mut seed = 0x51A7_C0DE_9876_u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let mut unit = move || (rnd() % 20001) as f32 / 10000.0 - 1.0;
+    let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400];
+
+    let max_rows = hc_lr + hc;
+    let w_qs: Vec<u8> = (0..max_rows * hc_dim).map(|_| rnd() as u8).collect();
+    let w_scales: Vec<u16> = (0..max_rows * hc_dim / 32)
+        .map(|_| scale_bits[(rnd() % 3) as usize])
+        .collect();
+    let norm_w: Vec<f32> = (0..hc_dim).map(|_| 0.5 + 0.5 * unit()).collect();
+    let res_init: Vec<f32> = (0..max_tok * hc_dim).map(|_| unit()).collect();
+    let block_out: Vec<f32> = (0..max_tok * d).map(|_| unit()).collect();
+    let in_inject: Vec<f32> = (0..max_tok * hc).map(|_| unit()).collect();
+
+    let w_qs_buf = device.alloc_uninit(w_qs.len(), Some("pnd_qs")).unwrap();
+    w_qs_buf.upload_sync(&stream, &w_qs).unwrap();
+    let w_sc_bytes: Vec<u8> = w_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let w_sc_buf = device.alloc_uninit(w_sc_bytes.len(), Some("pnd_sc")).unwrap();
+    w_sc_buf.upload_sync(&stream, &w_sc_bytes).unwrap();
+    let norm_buf = device.alloc_uninit(norm_w.len() * 4, Some("pnd_nw")).unwrap();
+    norm_buf.upload_sync(&stream, &as_bytes(&norm_w)).unwrap();
+    let block_out_buf = device.alloc_uninit(block_out.len() * 4, Some("pnd_bo")).unwrap();
+    block_out_buf.upload_sync(&stream, &as_bytes(&block_out)).unwrap();
+    let inj_buf = device.alloc_uninit(in_inject.len() * 4, Some("pnd_inj")).unwrap();
+    inj_buf.upload_sync(&stream, &as_bytes(&in_inject)).unwrap();
+
+    let res_ref = device.alloc_uninit(max_tok * hc_dim * 4, Some("pnd_rref")).unwrap();
+    let res_in = device.alloc_uninit(max_tok * hc_dim * 4, Some("pnd_rin")).unwrap();
+    let res_out = device.alloc_uninit(max_tok * hc_dim * 4, Some("pnd_rout")).unwrap();
+    let xn_ref = device.alloc_uninit(max_tok * hc_dim * 4, Some("pnd_xref")).unwrap();
+    let xn_fused = device.alloc_uninit(max_tok * hc_dim * 4, Some("pnd_xfus")).unwrap();
+    let out_ref = device.alloc_uninit(max_tok * max_rows * 4, Some("pnd_oref")).unwrap();
+    let out_fused = device.alloc_uninit(max_tok * max_rows * 4, Some("pnd_ofus")).unwrap();
+
+    for &mode in &[1u32, 2u32] {
+        for &n_rows in &[256usize, 260usize] {
+            for &fuse_post in &[false, true] {
+                for &n_tok in &[1usize, 2, 3, 4] {
+                    let res_bytes = as_bytes(&res_init[..n_tok * hc_dim]);
+                    res_ref.upload_sync(&stream, &res_bytes).unwrap();
+                    res_in.upload_sync(&stream, &res_bytes).unwrap();
+                    res_out.zero_async(&stream).unwrap();
+                    xn_ref.zero_async(&stream).unwrap();
+                    xn_fused.zero_async(&stream).unwrap();
+                    out_ref.zero_async(&stream).unwrap();
+                    out_fused.zero_async(&stream).unwrap();
+
+                    if fuse_post {
+                        kernels
+                            .qwen4_hc_post_combine_rmsnorm(
+                                &stream,
+                                res_ref.dev_ptr(),
+                                block_out_buf.dev_ptr(),
+                                inj_buf.dev_ptr(),
+                                norm_buf.dev_ptr(),
+                                n_tok as u32,
+                                hc as u32,
+                                d as u32,
+                                eps,
+                                xn_ref.dev_ptr(),
+                            )
+                            .unwrap();
+                    } else {
+                        kernels
+                            .qwen4_grouped_rmsnorm(
+                                &stream,
+                                res_ref.dev_ptr(),
+                                norm_buf.dev_ptr(),
+                                n_tok as u32,
+                                hc as u32,
+                                d as u32,
+                                eps,
+                                xn_ref.dev_ptr(),
+                            )
+                            .unwrap();
+                    }
+                    kernels
+                        .q8_0_gemm_packed(
+                            &stream,
+                            w_qs_buf.dev_ptr(),
+                            w_sc_buf.dev_ptr(),
+                            n_rows as u32,
+                            hc_dim as u32,
+                            xn_ref.dev_ptr(),
+                            n_tok as u32,
+                            out_ref.dev_ptr(),
+                        )
+                        .unwrap();
+
+                    let ok = kernels
+                        .qwen4_hc_postnorm_down_q8_0(
+                            &stream,
+                            res_in.dev_ptr(),
+                            if fuse_post { res_out.dev_ptr() } else { 0 },
+                            if fuse_post { block_out_buf.dev_ptr() } else { 0 },
+                            if fuse_post { inj_buf.dev_ptr() } else { 0 },
+                            norm_buf.dev_ptr(),
+                            w_qs_buf.dev_ptr(),
+                            w_sc_buf.dev_ptr(),
+                            n_rows as u32,
+                            n_tok as u32,
+                            hc as u32,
+                            d as u32,
+                            eps,
+                            u32::from(fuse_post),
+                            xn_fused.dev_ptr(),
+                            out_fused.dev_ptr(),
+                            mode,
+                        )
+                        .unwrap();
+                    assert!(
+                        ok,
+                        "hc_postnorm_down skipped mode={mode} rows={n_rows} fp={fuse_post} t={n_tok}"
+                    );
+
+                    let check = |a: &[f32], b: &[f32], label: &str| {
+                        let mut max_d = 0.0f32;
+                        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+                            let diff = (x - y).abs();
+                            if diff > max_d {
+                                max_d = diff;
+                            }
+                            assert!(
+                                diff < 1e-4,
+                                "hc_postnorm_down {label} mode={mode} rows={n_rows} fp={fuse_post} t={n_tok}@{i}: ref={x} fused={y} diff={diff}"
+                            );
+                        }
+                        max_d
+                    };
+                    if fuse_post {
+                        let rr = res_ref.read_f32(&stream, n_tok * hc_dim).unwrap();
+                        let rf = res_out.read_f32(&stream, n_tok * hc_dim).unwrap();
+                        check(&rr, &rf, "res_hc_out");
+                    }
+                    let xr = xn_ref.read_f32(&stream, n_tok * hc_dim).unwrap();
+                    let xf = xn_fused.read_f32(&stream, n_tok * hc_dim).unwrap();
+                    let max_xn = check(&xr, &xf, "hc_xn");
+
+                    let or = out_ref.read_f32(&stream, n_tok * n_rows).unwrap();
+                    let of = out_fused.read_f32(&stream, n_tok * n_rows).unwrap();
+                    let max_out = check(&or, &of, "hc_lo_inject");
+                    if n_tok == 4 && n_rows == 260 {
+                        eprintln!(
+                            "[hc_postnorm_down] mode={mode} rows={n_rows} fp={fuse_post} t={n_tok}: max_xn={max_xn:.2e} max_out={max_out:.2e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_draft_head_prune4_parity() {
+    let device = loopy_cuda::CudaDevice::new(0).expect("cuda");
+    let stream = loopy_cuda::CudaStream::new().expect("stream");
+    let kernels = loopy_cuda::CudaKernels::new();
+    let _prev_px = loopy_cuda::CudaKernels::qwen4_set_px_override(7);
+
+    let (n_rows, n_cols) = (16_384usize, 2048usize);
+    let n_blocks = n_cols / 32;
+    let mut seed = 0xD4AF_7B17_E042_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+
+    let mut w_qs = vec![0u8; n_rows * n_cols];
+    for chunk in w_qs.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&rnd().to_le_bytes());
+    }
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400];
+    let mut w_scales = vec![0u16; n_rows * n_blocks];
+    for s in &mut w_scales {
+        *s = scale_bits[(rnd() % 3) as usize];
+    }
+    // Near-tie extra row above n_base + exact-tie pair inside n_base.
+    let n_base = 8192usize;
+    let extra_winner = n_base + 501;
+    for b in 0..n_blocks {
+        w_scales[extra_winner * n_blocks + b] = 0x2C00; // slightly larger scale so it cleanly wins when included
+        w_scales[4090 * n_blocks + b] = 0x2800;
+        w_scales[4091 * n_blocks + b] = 0x2800;
+    }
+    w_qs[extra_winner * n_cols..(extra_winner + 1) * n_cols].fill(0x28u8);
+    w_qs[4090 * n_cols..4091 * n_cols].fill(0x28u8);
+    w_qs[4091 * n_cols..4092 * n_cols].fill(0x28u8);
+
+    let qs_dev = device.alloc_uninit(w_qs.len(), Some("dhp4_qs")).unwrap();
+    qs_dev.upload_sync(&stream, &w_qs).unwrap();
+    let sc_bytes: Vec<u8> = w_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let sc_dev = device.alloc_uninit(sc_bytes.len(), Some("dhp4_sc")).unwrap();
+    sc_dev.upload_sync(&stream, &sc_bytes).unwrap();
+    let hi_dev = device.alloc_uninit(n_rows * (n_cols / 2), Some("dhp4_hi")).unwrap();
+    let rnorm_dev = device.alloc_uninit(n_rows * 2, Some("dhp4_rn")).unwrap();
+    kernels
+        .qwen4_split_q8_0_bitplane4(
+            &stream,
+            qs_dev.dev_ptr(),
+            sc_dev.dev_ptr(),
+            n_rows as u32,
+            n_cols as u32,
+            hi_dev.dev_ptr(),
+            rnorm_dev.dev_ptr(),
+        )
+        .unwrap();
+
+    let mut x = vec![0.0f32; n_cols];
+    for (j, slot) in x.iter_mut().enumerate() {
+        *slot = if j < 64 {
+            0.05
+        } else {
+            ((rnd() % 20001) as f32 / 10000.0 - 1.0) * 0.01
+        };
+    }
+    let x_bytes: Vec<u8> = x.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let x_dev = device.alloc_uninit(x_bytes.len(), Some("dhp4_x")).unwrap();
+    x_dev.upload_sync(&stream, &x_bytes).unwrap();
+
+    let extra_ids_vec: Vec<u32> = (0..128)
+        .map(|i| if i == 17 { extra_winner as u32 } else { (n_base + 10 + i * 7) as u32 })
+        .collect();
+    let extra_bytes: Vec<u8> = extra_ids_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let extra_dev = device.alloc_uninit(extra_bytes.len(), Some("dhp4_ex")).unwrap();
+    extra_dev.upload_sync(&stream, &extra_bytes).unwrap();
+    let n_extra_dev = device.alloc_zeroed(16, Some("dhp4_nex")).unwrap();
+    n_extra_dev
+        .upload_sync(&stream, &(extra_ids_vec.len() as u32).to_le_bytes())
+        .unwrap();
+
+    let xnorm_dev = device.alloc_zeroed(64, Some("dhp4_xn")).unwrap();
+    let lb_dev = device.alloc_zeroed(64, Some("dhp4_lb")).unwrap();
+    let pvals_dev = device.alloc_zeroed(2048 * 4, Some("dhp4_pv")).unwrap();
+    let pidxs_dev = device.alloc_zeroed(2048 * 4, Some("dhp4_pi")).unwrap();
+    let psums_dev = device.alloc_zeroed(2048 * 4, Some("dhp4_ps")).unwrap();
+    let done_dev = device.alloc_zeroed(16, Some("dhp4_done")).unwrap();
+    let out_ref_dev = device.alloc_zeroed(16, Some("dhp4_oref")).unwrap();
+    let out_p4_dev = device.alloc_zeroed(16, Some("dhp4_op4")).unwrap();
+    let probs_ref_dev = device.alloc_zeroed(256, Some("dhp4_pref")).unwrap();
+    let probs_p4_dev = device.alloc_zeroed(256, Some("dhp4_pp4")).unwrap();
+
+    for &(use_extra, expected_tok) in &[(false, 4090u32), (true, extra_winner as u32)] {
+        let ex_ptr = if use_extra { extra_dev.dev_ptr() } else { 0 };
+        let nex_ptr = if use_extra { n_extra_dev.dev_ptr() } else { 0 };
+
+        kernels
+            .qwen4_draft_head_q8_0(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                n_base as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                ex_ptr,
+                nex_ptr,
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                psums_dev.dev_ptr(),
+                out_ref_dev.dev_ptr(),
+                0,
+                probs_ref_dev.dev_ptr(),
+                0,
+            )
+            .unwrap();
+        let ref_tok = out_ref_dev.read_u32(&stream, 1).unwrap()[0];
+        let ref_prob = probs_ref_dev.read_f32(&stream, 1).unwrap()[0];
+
+        let ok = kernels
+            .qwen4_draft_head_prune4(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                hi_dev.dev_ptr(),
+                rnorm_dev.dev_ptr(),
+                n_base as u32,
+                n_rows as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                ex_ptr,
+                nex_ptr,
+                xnorm_dev.dev_ptr(),
+                lb_dev.dev_ptr(),
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                psums_dev.dev_ptr(),
+                done_dev.dev_ptr(),
+                out_p4_dev.dev_ptr(),
+                0,
+                probs_p4_dev.dev_ptr(),
+                0,
+            )
+            .unwrap();
+        assert!(ok, "draft_head_prune4 returned skipped for use_extra={use_extra}");
+        let p4_tok = out_p4_dev.read_u32(&stream, 1).unwrap()[0];
+        let p4_prob = probs_p4_dev.read_f32(&stream, 1).unwrap()[0];
+        let pdiff = (p4_prob - ref_prob).abs();
+        eprintln!(
+            "[draft_head_prune4] use_extra={use_extra}: ref_tok={ref_tok} p4_tok={p4_tok} (expected={expected_tok}) ref_p={ref_prob:.5} p4_p={p4_prob:.5} pdiff={pdiff:.5}"
+        );
+        assert_eq!(ref_tok, expected_tok, "ref_tok mismatch");
+        assert_eq!(p4_tok, ref_tok, "prune4 top1_tok mismatch vs q8_0");
+        assert!(pdiff < 0.05, "prune4 prob delta too large: {pdiff}");
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_ple_gather_batched_parity() {
+    use loopy_core::PleHasher;
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).expect("cuda");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+
+    let mut seed = 0x51E0_CAFE_1234_5679_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+
+    let head_dim = 64usize;
+    let ngram_size = 5usize;
+    let heads_per_ngram = 4usize;
+    let n_heads = (ngram_size - 1) * heads_per_ngram; // 16
+    let n_rows = 256usize;
+    let eos = 2u32;
+    let max_slots = 16usize;
+    let hist_slot_stride = 32usize;
+    let ple_scale = 0.5f32;
+
+    let layer_multipliers = vec![6364136223846793005u64, 3935559000370003845, 2685821657736338717, 1181783497276652981, 7664345821815920749];
+    let head_offsets: Vec<u64> = (0..n_heads).map(|h| (h as u64) * 11 % 128).collect();
+    let head_vocab_sizes: Vec<u64> = (0..n_heads).map(|h| 64 + ((h as u64) * 7 % 64)).collect();
+    let hasher = PleHasher {
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        eos_token_id: eos,
+        layer_multipliers: layer_multipliers.clone(),
+        head_offsets: head_offsets.clone(),
+        head_vocab_sizes: head_vocab_sizes.clone(),
+    };
+
+    let mut params_u64 = Vec::with_capacity(ngram_size + 2 * n_heads);
+    params_u64.extend_from_slice(&layer_multipliers);
+    params_u64.extend_from_slice(&head_offsets);
+    params_u64.extend_from_slice(&head_vocab_sizes);
+    let params_bytes: Vec<u8> = params_u64.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let params_dev = device.alloc_uninit(params_bytes.len(), Some("pleb_params")).unwrap();
+    params_dev.upload_sync(&stream, &params_bytes).unwrap();
+
+    // Distinct prefix histories per slot (lengths 0..7), including internal `eos` and decode-time `eos`.
+    let mut slot_histories: Vec<Vec<u32>> = Vec::with_capacity(max_slots);
+    let mut step_toks: Vec<u32> = Vec::with_capacity(max_slots);
+    for s in 0..max_slots {
+        let pre_len = s % 8;
+        let mut h = Vec::with_capacity(pre_len + 1);
+        for k in 0..pre_len {
+            let tok = if s % 4 == 1 && k + 1 == pre_len / 2 {
+                eos
+            } else {
+                100 + (s as u32) * 37 + (k as u32) * 13
+            };
+            h.push(tok);
+        }
+        let cur = if s == 5 { eos } else { 5000 + (s as u32) * 19 };
+        step_toks.push(cur);
+        slot_histories.push(h);
+    }
+
+    // Q8_0 (ggml_type = 8) with unit 1.0f16 scales to verify PleHasher::hash_position directly,
+    // plus F16 (ggml_type = 1) with arbitrary non-zero F16 bit patterns against 1-slot window gather.
+    let q8_blocks_per_row = head_dim / 32;
+    let q8_row_bytes = q8_blocks_per_row * 34;
+    let mut q8_table = vec![0u8; n_rows * q8_row_bytes];
+    for r in 0..n_rows {
+        for b in 0..q8_blocks_per_row {
+            let off = r * q8_row_bytes + b * 34;
+            q8_table[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes()); // 1.0f
+            for i in 0..32 {
+                q8_table[off + 2 + i] = ((r as i32 * 5 + b as i32 * 17 + i as i32 - 64) as i8) as u8;
+            }
+        }
+    }
+    let q8_table_dev = device.alloc_uninit(q8_table.len(), Some("pleb_q8")).unwrap();
+    q8_table_dev.upload_sync(&stream, &q8_table).unwrap();
+
+    let f16_scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800, 0x3800, 0x3C00, 0xBC00, 0xA400];
+    let f16_row_bytes = head_dim * 2;
+    let f16_table: Vec<u8> = (0..n_rows * head_dim)
+        .flat_map(|_| f16_scale_bits[(rnd() % f16_scale_bits.len() as u32) as usize].to_le_bytes())
+        .collect();
+    let f16_table_dev = device.alloc_uninit(f16_table.len(), Some("pleb_f16")).unwrap();
+    f16_table_dev.upload_sync(&stream, &f16_table).unwrap();
+
+    let hist_bat_dev = device.alloc_zeroed(max_slots * hist_slot_stride * 4, Some("pleb_hist")).unwrap();
+    let hist_ref_dev = device.alloc_zeroed(hist_slot_stride * 4, Some("pleb_href")).unwrap();
+    let tok_single_dev = device.alloc_uninit(16, Some("pleb_ts")).unwrap();
+    let out_single_dev = device.alloc_uninit(n_heads * head_dim * 4, Some("pleb_os")).unwrap();
+    let out_bat_dev = device.alloc_uninit(max_slots * n_heads * head_dim * 4, Some("pleb_ob")).unwrap();
+
+    let slot_order: [u32; 16] = [11, 3, 15, 0, 7, 12, 5, 9, 2, 14, 1, 8, 6, 13, 4, 10];
+    let batch_slots_bytes: Vec<u8> = slot_order.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let batch_pos_vec: Vec<u32> = slot_order.iter().map(|&s| slot_histories[s as usize].len() as u32).collect();
+    let batch_pos_bytes: Vec<u8> = batch_pos_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let batch_toks_vec: Vec<u32> = slot_order.iter().map(|&s| step_toks[s as usize]).collect();
+    let batch_toks_bytes: Vec<u8> = batch_toks_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let bslots_dev = device.alloc_uninit(batch_slots_bytes.len(), Some("pleb_bs")).unwrap();
+    bslots_dev.upload_sync(&stream, &batch_slots_bytes).unwrap();
+    let bpos_dev = device.alloc_uninit(batch_pos_bytes.len(), Some("pleb_bp")).unwrap();
+    bpos_dev.upload_sync(&stream, &batch_pos_bytes).unwrap();
+    let btoks_dev = device.alloc_uninit(batch_toks_bytes.len(), Some("pleb_bt")).unwrap();
+    btoks_dev.upload_sync(&stream, &batch_toks_bytes).unwrap();
+
+    for (label, table_ptr, ggml_type, row_bytes, verify_cpu_q8) in [
+        ("Q8_0", q8_table_dev.dev_ptr(), 8i32, q8_row_bytes as u64, true),
+        ("F16", f16_table_dev.dev_ptr(), 1i32, f16_row_bytes as u64, false),
+    ] {
+        // Upload slot histories into batched `hist_bat_dev` (prefix tokens at indices 0..pre_len).
+        let mut host_hist = vec![0u32; max_slots * hist_slot_stride];
+        for (s, h) in slot_histories.iter().enumerate() {
+            host_hist[s * hist_slot_stride..s * hist_slot_stride + h.len()].copy_from_slice(h);
+        }
+        hist_bat_dev
+            .upload_sync(&stream, &host_hist.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+
+        kernels
+            .qwen4_ple_gather_batched(
+                &stream,
+                table_ptr,
+                ggml_type,
+                row_bytes,
+                n_rows as u64,
+                head_dim as u32,
+                n_heads as u32,
+                heads_per_ngram as u32,
+                ngram_size as u32,
+                eos,
+                params_dev.dev_ptr(),
+                hist_bat_dev.dev_ptr(),
+                hist_slot_stride as u64,
+                bpos_dev.dev_ptr(),
+                bslots_dev.dev_ptr(),
+                btoks_dev.dev_ptr(),
+                max_slots as u32,
+                ple_scale,
+                out_bat_dev.dev_ptr(),
+            )
+            .unwrap();
+        let bat_out = out_bat_dev.read_f32(&stream, max_slots * n_heads * head_dim).unwrap();
+        let updated_hist = hist_bat_dev.read_u32(&stream, max_slots * hist_slot_stride).unwrap();
+
+        for (t, &slot) in slot_order.iter().enumerate() {
+            let s = slot as usize;
+            let pos = slot_histories[s].len();
+            assert_eq!(
+                updated_hist[s * hist_slot_stride + pos],
+                step_toks[s],
+                "{label} slot={s} hist[{pos}] not updated by qwen4_ple_gather_batched"
+            );
+
+            // Reference 1: single-stream `qwen4_ple_gather_window` on standalone `hist_ref_dev`.
+            let mut single_hist = vec![0u32; hist_slot_stride];
+            single_hist[..pos].copy_from_slice(&slot_histories[s]);
+            hist_ref_dev
+                .upload_sync(&stream, &single_hist.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+                .unwrap();
+            tok_single_dev
+                .upload_sync(&stream, &step_toks[s].to_le_bytes())
+                .unwrap();
+            kernels
+                .qwen4_ple_gather_window(
+                    &stream,
+                    table_ptr,
+                    ggml_type,
+                    row_bytes,
+                    n_rows as u64,
+                    head_dim as u32,
+                    n_heads as u32,
+                    heads_per_ngram as u32,
+                    ngram_size as u32,
+                    eos,
+                    params_dev.dev_ptr(),
+                    hist_ref_dev.dev_ptr(),
+                    0,
+                    pos as u32,
+                    1,
+                    ple_scale,
+                    out_single_dev.dev_ptr(),
+                    tok_single_dev.dev_ptr(),
+                )
+                .unwrap();
+            let single_out = out_single_dev.read_f32(&stream, n_heads * head_dim).unwrap();
+            let got_slice = &bat_out[t * n_heads * head_dim..(t + 1) * n_heads * head_dim];
+            let mm: usize = got_slice
+                .iter()
+                .zip(&single_out)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(mm, 0, "{label} t={t} slot={s} pos={pos}: {mm} ULP mismatches vs qwen4_ple_gather_window");
+
+            if verify_cpu_q8 {
+                let mut full_hist = slot_histories[s].clone();
+                full_hist.push(step_toks[s]);
+                let cpu_rows = hasher.hash_rows(&full_hist, pos).unwrap();
+                for h in 0..n_heads {
+                    let row = cpu_rows[h] as usize;
+                    for e in 0..head_dim {
+                        let got = got_slice[h * head_dim + e];
+                        if row >= n_rows {
+                            assert_eq!(got, 0.0, "oob row expected 0.0");
+                        } else {
+                            let b = e / 32;
+                            let j = e % 32;
+                            let q = q8_table[row * q8_row_bytes + b * 34 + 2 + j] as i8 as f32;
+                            let expected = q * ple_scale;
+                            assert_eq!(
+                                got.to_bits(),
+                                expected.to_bits(),
+                                "{label} t={t} slot={s} h={h} e={e}: got={got} expected={expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_moe_batch16_dedup_parity() {
+    let device = loopy_cuda::CudaDevice::new(0).expect("cuda");
+    let stream = loopy_cuda::CudaStream::new().expect("stream");
+    let kernels = loopy_cuda::CudaKernels::new();
+    kernels.qwen4_quant_warmup(&stream).expect("quant warmup");
+    let prev_px = loopy_cuda::CudaKernels::qwen4_set_px_override(7);
+    struct PxGuard(i32);
+    impl Drop for PxGuard {
+        fn drop(&mut self) {
+            loopy_cuda::CudaKernels::qwen4_set_px_override(self.0);
+        }
+    }
+    let _px_guard = PxGuard(prev_px);
+
+    let (n_experts, top_k, d, moe_ff) = (32usize, 8usize, 2048usize, 512usize);
+    let max_tok = 16usize;
+    let mut seed = 0xB16D_ED0B_CAFE_4321_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let rand_bytes = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        for c in v.chunks_exact_mut(4) {
+            c.copy_from_slice(&r().to_le_bytes());
+        }
+        v
+    };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800];
+    let rand_f16 = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| scale_bits[(r() % 4) as usize].to_le_bytes())
+            .collect()
+    };
+    let rand_q4k_scdm = |n_blk: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        let mut v = Vec::with_capacity(n_blk * 16);
+        for _ in 0..n_blk {
+            v.extend_from_slice(&(r() & 0x3F3F_3F3F).to_le_bytes());
+            v.extend_from_slice(&(r() & 0x3F3F_3F3F).to_le_bytes());
+            v.extend_from_slice(&r().to_le_bytes());
+            v.extend_from_slice(&scale_bits[(r() % 4) as usize].to_le_bytes());
+            v.extend_from_slice(&scale_bits[(r() % 4) as usize].to_le_bytes());
+        }
+        v
+    };
+
+    let gu_nb = d / 256;
+    let gu_rows = n_experts * moe_ff;
+    let g_qs = device.alloc_uninit(gu_rows * gu_nb * 128, Some("mb16_gqs")).unwrap();
+    g_qs.upload_sync(&stream, &rand_bytes(g_qs.len(), &mut rnd)).unwrap();
+    let g_sc = device.alloc_uninit(gu_rows * gu_nb * 16, Some("mb16_gsc")).unwrap();
+    g_sc.upload_sync(&stream, &rand_q4k_scdm(gu_rows * gu_nb, &mut rnd)).unwrap();
+    let u_qs = device.alloc_uninit(gu_rows * gu_nb * 128, Some("mb16_uqs")).unwrap();
+    u_qs.upload_sync(&stream, &rand_bytes(u_qs.len(), &mut rnd)).unwrap();
+    let u_sc = device.alloc_uninit(gu_rows * gu_nb * 16, Some("mb16_usc")).unwrap();
+    u_sc.upload_sync(&stream, &rand_q4k_scdm(gu_rows * gu_nb, &mut rnd)).unwrap();
+    let u6k_ql = device.alloc_uninit(gu_rows * gu_nb * 128, Some("mb16_u6ql")).unwrap();
+    u6k_ql.upload_sync(&stream, &rand_bytes(u6k_ql.len(), &mut rnd)).unwrap();
+    let u6k_qh = device.alloc_uninit(gu_rows * gu_nb * 64, Some("mb16_u6qh")).unwrap();
+    u6k_qh.upload_sync(&stream, &rand_bytes(u6k_qh.len(), &mut rnd)).unwrap();
+    let u6k_sc = device.alloc_uninit(gu_rows * gu_nb * 16, Some("mb16_u6sc")).unwrap();
+    u6k_sc.upload_sync(&stream, &rand_bytes(u6k_sc.len(), &mut rnd)).unwrap();
+    let u6k_d = device.alloc_uninit(gu_rows * gu_nb * 2, Some("mb16_u6d")).unwrap();
+    u6k_d.upload_sync(&stream, &rand_f16(gu_rows * gu_nb, &mut rnd)).unwrap();
+
+    let dn_nb = moe_ff / 256;
+    let dn_rows = n_experts * d;
+    let d4k_qs = device.alloc_uninit(dn_rows * dn_nb * 128, Some("mb16_d4qs")).unwrap();
+    d4k_qs.upload_sync(&stream, &rand_bytes(d4k_qs.len(), &mut rnd)).unwrap();
+    let d4k_sc = device.alloc_uninit(dn_rows * dn_nb * 16, Some("mb16_d4sc")).unwrap();
+    d4k_sc.upload_sync(&stream, &rand_q4k_scdm(dn_rows * dn_nb, &mut rnd)).unwrap();
+
+    let d6k_ql = device.alloc_uninit(dn_rows * dn_nb * 128, Some("mb16_d6ql")).unwrap();
+    d6k_ql.upload_sync(&stream, &rand_bytes(d6k_ql.len(), &mut rnd)).unwrap();
+    let d6k_qh = device.alloc_uninit(dn_rows * dn_nb * 64, Some("mb16_d6qh")).unwrap();
+    d6k_qh.upload_sync(&stream, &rand_bytes(d6k_qh.len(), &mut rnd)).unwrap();
+    let d6k_sc = device.alloc_uninit(dn_rows * dn_nb * 16, Some("mb16_d6sc")).unwrap();
+    d6k_sc.upload_sync(&stream, &rand_bytes(d6k_sc.len(), &mut rnd)).unwrap();
+    let d6k_d = device.alloc_uninit(dn_rows * dn_nb * 2, Some("mb16_d6d")).unwrap();
+    d6k_d.upload_sync(&stream, &rand_f16(dn_rows * dn_nb, &mut rnd)).unwrap();
+
+    let sh_gu_nb = d / 32;
+    let sh_dn_nb = moe_ff / 32;
+    let sh_g_qs = device.alloc_uninit(moe_ff * sh_gu_nb * 32, Some("mb16_sgqs")).unwrap();
+    sh_g_qs.upload_sync(&stream, &rand_bytes(sh_g_qs.len(), &mut rnd)).unwrap();
+    let sh_g_sc = device.alloc_uninit(moe_ff * sh_gu_nb * 2, Some("mb16_sgsc")).unwrap();
+    sh_g_sc.upload_sync(&stream, &rand_f16(moe_ff * sh_gu_nb, &mut rnd)).unwrap();
+    let sh_u_qs = device.alloc_uninit(moe_ff * sh_gu_nb * 32, Some("mb16_suqs")).unwrap();
+    sh_u_qs.upload_sync(&stream, &rand_bytes(sh_u_qs.len(), &mut rnd)).unwrap();
+    let sh_u_sc = device.alloc_uninit(moe_ff * sh_gu_nb * 2, Some("mb16_susc")).unwrap();
+    sh_u_sc.upload_sync(&stream, &rand_f16(moe_ff * sh_gu_nb, &mut rnd)).unwrap();
+    let sh_d_qs = device.alloc_uninit(d * sh_dn_nb * 32, Some("mb16_sdqs")).unwrap();
+    sh_d_qs.upload_sync(&stream, &rand_bytes(sh_d_qs.len(), &mut rnd)).unwrap();
+    let sh_d_sc = device.alloc_uninit(d * sh_dn_nb * 2, Some("mb16_sdsc")).unwrap();
+    sh_d_sc.upload_sync(&stream, &rand_f16(d * sh_dn_nb, &mut rnd)).unwrap();
+    let sh_gate_inp_f32: Vec<f32> = (0..d).map(|_| ((rnd() % 2001) as f32 / 1000.0) - 1.0).collect();
+    let sh_gate_inp = device.alloc_uninit(d * 4, Some("mb16_sginp")).unwrap();
+    sh_gate_inp
+        .upload_sync(&stream, &sh_gate_inp_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    let x_f32: Vec<f32> = (0..max_tok * d).map(|_| ((rnd() % 2001) as f32 / 1000.0) - 1.0).collect();
+    let x_dev = device.alloc_uninit(x_f32.len() * 4, Some("mb16_x")).unwrap();
+    x_dev
+        .upload_sync(&stream, &x_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+    let x_small_f32: Vec<f32> = x_f32.iter().map(|&v| v * 0.01).collect();
+    let x_small_dev = device.alloc_uninit(x_small_f32.len() * 4, Some("mb16_xs")).unwrap();
+    x_small_dev
+        .upload_sync(&stream, &x_small_f32.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    // 16 tokens x 8 experts, overlapping heavily + duplicate expert slots inside token 0 and token 9.
+    let mut experts_host = vec![0i32; max_tok * top_k];
+    for t in 0..max_tok {
+        for s in 0..top_k {
+            experts_host[t * top_k + s] = ((t * 3 + s * 5 + 3) % n_experts) as i32;
+        }
+    }
+    experts_host[3] = experts_host[0];
+    experts_host[9 * top_k + 4] = experts_host[9 * top_k + 1];
+    let exp_dev = device.alloc_uninit(experts_host.len() * 4, Some("mb16_exp")).unwrap();
+    exp_dev
+        .upload_sync(&stream, &experts_host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    let weights_host: Vec<f32> = (0..max_tok * top_k).map(|i| 0.04 + ((i % 9) as f32) * 0.025).collect();
+    let w_dev = device.alloc_uninit(weights_host.len() * 4, Some("mb16_w")).unwrap();
+    w_dev
+        .upload_sync(&stream, &weights_host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+
+    let inter_dev = device
+        .alloc_uninit((max_tok * ((top_k + 1) * moe_ff + 1)) * 4, Some("mb16_int"))
+        .unwrap();
+    let slot_out_dev = device
+        .alloc_uninit((max_tok * (top_k + 1) * d) * 4, Some("mb16_sout"))
+        .unwrap();
+    let plan_dev = device.alloc_zeroed(loopy_cuda::QWEN4_MOE_PLAN_BYTES, Some("mb16_plan")).unwrap();
+    let out_ref_dev = device.alloc_zeroed(d * 4, Some("mb16_oref")).unwrap();
+    let out_bat_dev = device.alloc_zeroed(max_tok * d * 4, Some("mb16_obat")).unwrap();
+
+    let gate_view = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: g_qs.dev_ptr(),
+        p1: g_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let up_q4k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: u_qs.dev_ptr(),
+        p1: u_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let up_q6k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q6_K,
+        p0: u6k_ql.dev_ptr(),
+        p1: u6k_qh.dev_ptr(),
+        p2: u6k_sc.dev_ptr(),
+        p3: u6k_d.dev_ptr(),
+    };
+    let dn_q4k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q4_K,
+        p0: d4k_qs.dev_ptr(),
+        p1: d4k_sc.dev_ptr(),
+        p2: 0,
+        p3: 0,
+    };
+    let dn_q6k = loopy_cuda::CudaQwen4MoeWeightView {
+        qtype: loopy_cuda::CudaQuantType::Q6_K,
+        p0: d6k_ql.dev_ptr(),
+        p1: d6k_qh.dev_ptr(),
+        p2: d6k_sc.dev_ptr(),
+        p3: d6k_d.dev_ptr(),
+    };
+
+    for (label, up_view, down_view) in [
+        ("Q4_K/Q4_K/Q4_K", up_q4k, dn_q4k),
+        ("Q4_K/Q4_K/Q6_K", up_q4k, dn_q6k),
+        ("Q4_K/Q6_K/Q4_K", up_q6k, dn_q4k),
+        ("Q4_K/Q6_K/Q6_K", up_q6k, dn_q6k),
+    ] {
+        for &n_tok in &[5usize, 8, 9, 13, 16] {
+            for (scale_label, x_ptr, abs_tol) in [
+                ("full", x_dev.dev_ptr(), None),
+                ("small", x_small_dev.dev_ptr(), Some(1e-3f32)),
+            ] {
+                let mut ref_all = Vec::with_capacity(n_tok * d);
+                for t in 0..n_tok {
+                    let ok_1 = kernels
+                        .qwen4_moe_shexp_fused(
+                            &stream,
+                            exp_dev.dev_ptr() + (t * top_k * 4) as u64,
+                            w_dev.dev_ptr() + (t * top_k * 4) as u64,
+                            1,
+                            top_k as u32,
+                            n_experts as u32,
+                            d as u32,
+                            moe_ff as u32,
+                            x_ptr + (t * d * 4) as u64,
+                            gate_view,
+                            up_view,
+                            down_view,
+                            sh_gate_inp.dev_ptr(),
+                            loopy_cuda::CudaQuantType::Q8_0,
+                            (sh_g_qs.dev_ptr(), sh_g_sc.dev_ptr()),
+                            (sh_u_qs.dev_ptr(), sh_u_sc.dev_ptr()),
+                            (sh_d_qs.dev_ptr(), sh_d_sc.dev_ptr()),
+                            moe_ff as u32,
+                            inter_dev.dev_ptr(),
+                            out_ref_dev.dev_ptr(),
+                        )
+                        .unwrap();
+                    assert!(ok_1, "1tok ref failed for {label} {scale_label} t={t}");
+                    ref_all.extend(out_ref_dev.read_f32(&stream, d).unwrap());
+                }
+
+                let ok_bat = kernels
+                    .qwen4_moe_shexp_fused_batched(
+                        &stream,
+                        exp_dev.dev_ptr(),
+                        w_dev.dev_ptr(),
+                        n_tok as u32,
+                        top_k as u32,
+                        n_experts as u32,
+                        d as u32,
+                        moe_ff as u32,
+                        x_ptr,
+                        gate_view,
+                        up_view,
+                        down_view,
+                        sh_gate_inp.dev_ptr(),
+                        loopy_cuda::CudaQuantType::Q8_0,
+                        (sh_g_qs.dev_ptr(), sh_g_sc.dev_ptr()),
+                        (sh_u_qs.dev_ptr(), sh_u_sc.dev_ptr()),
+                        (sh_d_qs.dev_ptr(), sh_d_sc.dev_ptr()),
+                        moe_ff as u32,
+                        inter_dev.dev_ptr(),
+                        slot_out_dev.dev_ptr(),
+                        out_bat_dev.dev_ptr(),
+                        plan_dev.dev_ptr(),
+                    )
+                    .unwrap();
+                assert!(ok_bat, "batched dedup declined {label} {scale_label} n_tok={n_tok}");
+                let bat_all = out_bat_dev.read_f32(&stream, n_tok * d).unwrap();
+                let mut max_abs = 0.0f32;
+                let mut max_ref_mag = 0.0f32;
+                for (&a, &b) in ref_all.iter().zip(&bat_all) {
+                    max_abs = max_abs.max((a - b).abs());
+                    max_ref_mag = max_ref_mag.max(a.abs());
+                }
+                let norm_rel = max_abs / max_ref_mag.max(1.0);
+                assert!(
+                    norm_rel < 1e-5,
+                    "moe_batch16_dedup {label} {scale_label} n_tok={n_tok}: norm_rel={norm_rel} max_abs={max_abs}"
+                );
+                if let Some(tol) = abs_tol {
+                    let eff_tol = tol * (max_ref_mag / 500.0).max(1.0);
+                    assert!(
+                        max_abs < eff_tol,
+                        "moe_batch16_dedup {label} {scale_label} n_tok={n_tok}: max_abs={max_abs} eff_tol={eff_tol} max_ref_mag={max_ref_mag}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_ldg256_b16_and_prune4_b16_parity() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream, GraphCapture};
+
+    let device = CudaDevice::new(0).expect("cuda");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+    kernels.qwen4_quant_warmup(&stream).expect("quant warmup");
+
+    let prev_exact = CudaKernels::qwen4_set_ntok_exact(true);
+    let prev_px = CudaKernels::qwen4_set_px_override(7);
+    struct FlagsGuard(bool, i32);
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            CudaKernels::qwen4_set_ntok_exact(self.0);
+            CudaKernels::qwen4_set_px_override(self.1);
+        }
+    }
+    let _flags_guard = FlagsGuard(prev_exact, prev_px);
+
+    let mut seed = 0x5090_B16A_CE55_7777_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800];
+
+    // Part A: n_tok=5..16 LDG.E.256 exact-row GEMMs (smallm k=8192 & lowreg_kc) vs 1tok GEMV.
+    for (rows, cols) in [(260usize, 8192usize), (512, 2048), (256, 4096)] {
+        let max_tok = 16usize;
+        let qs: Vec<u8> = (0..rows * cols).map(|_| rnd() as u8).collect();
+        let scales: Vec<u16> = (0..rows * cols / 32)
+            .map(|_| scale_bits[(rnd() % 4) as usize])
+            .collect();
+        let x: Vec<f32> = (0..max_tok * cols)
+            .map(|_| (rnd() % 20001) as f32 / 10000.0 - 1.0)
+            .collect();
+
+        let w_buf = device.alloc_uninit(qs.len(), Some("b16g_w")).unwrap();
+        w_buf.upload_sync(&stream, &qs).unwrap();
+        let s_bytes: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let s_buf = device.alloc_uninit(s_bytes.len(), Some("b16g_s")).unwrap();
+        s_buf.upload_sync(&stream, &s_bytes).unwrap();
+        let x_bytes: Vec<u8> = x.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let x_buf = device.alloc_uninit(x_bytes.len(), Some("b16g_x")).unwrap();
+        x_buf.upload_sync(&stream, &x_bytes).unwrap();
+        let out_buf = device.alloc_uninit(max_tok * rows * 4, Some("b16g_o")).unwrap();
+
+        let mut reference = Vec::with_capacity(max_tok * rows);
+        for t in 0..max_tok {
+            kernels
+                .q8_0_gemm_packed(
+                    &stream,
+                    w_buf.dev_ptr(),
+                    s_buf.dev_ptr(),
+                    rows as u32,
+                    cols as u32,
+                    x_buf.dev_ptr() + (t * cols * 4) as u64,
+                    1,
+                    out_buf.dev_ptr(),
+                )
+                .unwrap();
+            reference.extend(out_buf.read_f32(&stream, rows).unwrap());
+        }
+
+        for n_tok in [5usize, 8, 9, 13, 16] {
+            kernels
+                .q8_0_gemm_packed(
+                    &stream,
+                    w_buf.dev_ptr(),
+                    s_buf.dev_ptr(),
+                    rows as u32,
+                    cols as u32,
+                    x_buf.dev_ptr(),
+                    n_tok as u32,
+                    out_buf.dev_ptr(),
+                )
+                .unwrap();
+            let got = out_buf.read_f32(&stream, n_tok * rows).unwrap();
+            let mm = got
+                .iter()
+                .zip(&reference[..n_tok * rows])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                mm, 0,
+                "ldg256 b16 gemm rows={rows} cols={cols} n_tok={n_tok}: {mm} ULP mismatches vs 1tok"
+            );
+        }
+    }
+
+    // Part B: n_tok=5..16 prune4 bit-exact parity vs lm_head_q8_0_argmax_fused + CUDA graph capture.
+    let (n_rows, n_cols) = (248_320usize, 2048usize);
+    let n_blocks = n_cols / 32;
+    let max_tok = 16usize;
+
+    let mut w_qs = vec![0u8; n_rows * n_cols];
+    for chunk in w_qs.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&rnd().to_le_bytes());
+    }
+    let mut w_scales = vec![0u16; n_rows * n_blocks];
+    for s in &mut w_scales {
+        *s = scale_bits[(rnd() % 4) as usize];
+    }
+    for b in 0..n_blocks {
+        w_scales[17 * n_blocks + b] = 0;
+        w_scales[(n_rows - 101) * n_blocks + b] = 0x3800;
+        w_scales[(n_rows - 100) * n_blocks + b] = 0x3800;
+    }
+    let tie_a = (n_rows - 101) * n_cols;
+    let tie_b = (n_rows - 100) * n_cols;
+    w_qs[tie_a..tie_a + n_cols].fill(0x20u8);
+    w_qs[tie_b..tie_b + n_cols].fill(0x20u8);
+    w_qs[tie_b] = 0x21u8;
+
+    let s_bytes: Vec<u8> = w_scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let qs_dev = device.alloc_uninit(w_qs.len(), Some("b16p4_qs")).unwrap();
+    qs_dev.upload_sync(&stream, &w_qs).unwrap();
+    let sc_dev = device.alloc_uninit(s_bytes.len(), Some("b16p4_sc")).unwrap();
+    sc_dev.upload_sync(&stream, &s_bytes).unwrap();
+    let hi_dev = device.alloc_uninit(n_rows * (n_cols / 2), Some("b16p4_hi")).unwrap();
+    let rnorm_dev = device.alloc_uninit(n_rows * 2, Some("b16p4_rn")).unwrap();
+    kernels
+        .qwen4_split_q8_0_bitplane4(
+            &stream,
+            qs_dev.dev_ptr(),
+            sc_dev.dev_ptr(),
+            n_rows as u32,
+            n_cols as u32,
+            hi_dev.dev_ptr(),
+            rnorm_dev.dev_ptr(),
+        )
+        .unwrap();
+
+    let mut x = vec![0.0f32; max_tok * n_cols];
+    for j in 0..n_cols {
+        x[j] = if j == 0 { 0.0001 } else { 1.0 };
+        x[n_cols + j] = if j == 0 { -0.0001 } else { 1.0 };
+        x[2 * n_cols + j] = if j == 0 { 0.0 } else { 1.0 };
+        for t in 3..max_tok {
+            x[t * n_cols + j] = ((rnd() % 20001) as f32 / 10000.0) - 1.0;
+        }
+    }
+    let x_bytes: Vec<u8> = x.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let x_dev = device.alloc_uninit(x_bytes.len(), Some("b16p4_x")).unwrap();
+    x_dev.upload_sync(&stream, &x_bytes).unwrap();
+
+    let seeds_vec: Vec<u32> = (0..max_tok)
+        .map(|t| match t {
+            1 => (n_rows - 101) as u32,
+            2 => (n_rows - 100) as u32,
+            _ => ((t * 13 + 7) % n_rows) as u32,
+        })
+        .collect();
+    let seeds_bytes: Vec<u8> = seeds_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let seed_toks_dev = device.alloc_uninit(seeds_bytes.len(), Some("b16p4_seeds")).unwrap();
+    seed_toks_dev.upload_sync(&stream, &seeds_bytes).unwrap();
+
+    let xnorm_dev = device.alloc_zeroed(max_tok * 4, Some("b16p4_xn")).unwrap();
+    let lb_dev = device.alloc_zeroed(max_tok * 4, Some("b16p4_lb")).unwrap();
+    let pvals_dev = device.alloc_zeroed(max_tok * 2048 * 4, Some("b16p4_pv")).unwrap();
+    let pidxs_dev = device.alloc_zeroed(max_tok * 2048 * 4, Some("b16p4_pi")).unwrap();
+    let done_dev = device.alloc_zeroed(16, Some("b16p4_done")).unwrap();
+    let out_ref_dev = device.alloc_zeroed(max_tok * 4, Some("b16p4_oref")).unwrap();
+    let out_p4_dev = device.alloc_zeroed(max_tok * 4, Some("b16p4_op4")).unwrap();
+
+    for &n_tok in &[5usize, 8, 9, 13, 16] {
+        kernels
+            .lm_head_q8_0_argmax_fused(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                n_rows as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                n_tok as u32,
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                out_ref_dev.dev_ptr(),
+                0,
+                false,
+                0,
+            )
+            .unwrap();
+        let ref_ids = out_ref_dev.read_u32(&stream, n_tok).unwrap();
+
+        kernels
+            .lm_head_q8_0_argmax_prune4(
+                &stream,
+                qs_dev.dev_ptr(),
+                sc_dev.dev_ptr(),
+                hi_dev.dev_ptr(),
+                rnorm_dev.dev_ptr(),
+                n_rows as u32,
+                n_cols as u32,
+                x_dev.dev_ptr(),
+                n_tok as u32,
+                seed_toks_dev.dev_ptr(),
+                xnorm_dev.dev_ptr(),
+                lb_dev.dev_ptr(),
+                pvals_dev.dev_ptr(),
+                pidxs_dev.dev_ptr(),
+                out_p4_dev.dev_ptr(),
+                0,
+                false,
+                done_dev.dev_ptr(),
+            )
+            .unwrap();
+        let p4_ids = out_p4_dev.read_u32(&stream, n_tok).unwrap();
+        assert_eq!(p4_ids, ref_ids, "prune4 b16 mismatch for n_tok={n_tok}");
+
+        if n_tok == 8 || n_tok == 16 {
+            GraphCapture::begin(&stream).unwrap();
+            kernels
+                .lm_head_q8_0_argmax_prune4(
+                    &stream,
+                    qs_dev.dev_ptr(),
+                    sc_dev.dev_ptr(),
+                    hi_dev.dev_ptr(),
+                    rnorm_dev.dev_ptr(),
+                    n_rows as u32,
+                    n_cols as u32,
+                    x_dev.dev_ptr(),
+                    n_tok as u32,
+                    seed_toks_dev.dev_ptr(),
+                    xnorm_dev.dev_ptr(),
+                    lb_dev.dev_ptr(),
+                    pvals_dev.dev_ptr(),
+                    pidxs_dev.dev_ptr(),
+                    out_p4_dev.dev_ptr(),
+                    0,
+                    false,
+                    done_dev.dev_ptr(),
+                )
+                .unwrap();
+            let gexec = GraphCapture::end_instantiate(&stream).unwrap();
+            for _ in 0..2 {
+                gexec.launch(&stream).unwrap();
+                stream.synchronize().unwrap();
+                let g_ids = out_p4_dev.read_u32(&stream, n_tok).unwrap();
+                assert_eq!(g_ids, ref_ids, "prune4 graph replay mismatch for n_tok={n_tok}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_shexp_prefill_n571_parity() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaQuantType, CudaStream};
+
+    let device = CudaDevice::new(0).expect("cuda");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+    kernels.qwen4_quant_warmup(&stream).expect("quant warmup");
+
+    let n_tok = 571usize;
+    let mut seed = 0x5710_BEEF_CAFE_2026_u64;
+    let mut rnd = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let rand_i8_bytes = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u8> {
+        (0..n).map(|_| ((r() % 25) as i8 - 12) as u8).collect()
+    };
+    let scale_bits = [0x1C00u16, 0x2000, 0x2400, 0x2800];
+    let rand_scales = |n: usize, r: &mut dyn FnMut() -> u32| -> Vec<u16> {
+        (0..n).map(|_| scale_bits[(r() % 4) as usize]).collect()
+    };
+    let dequant_mat = |qs: &[u8], sc: &[u16], rows: usize, cols: usize| -> Vec<f32> {
+        let nb = cols / 32;
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for b in 0..nb {
+                let d_val = half_bits_to_f32(sc[r * nb + b]);
+                let base = (r * nb + b) * 32;
+                for i in 0..32 {
+                    out[base + i] = (qs[base + i] as i8) as f32 * d_val;
+                }
+            }
+        }
+        out
+    };
+    let to_bytes_u16 = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let to_bytes_f32 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+    for (d, shexp_ff) in [(512usize, 256usize), (2048usize, 512usize)] {
+        let g_qs = rand_i8_bytes(shexp_ff * d, &mut rnd);
+        let g_sc = rand_scales(shexp_ff * (d / 32), &mut rnd);
+        let u_qs = rand_i8_bytes(shexp_ff * d, &mut rnd);
+        let u_sc = rand_scales(shexp_ff * (d / 32), &mut rnd);
+        let d_qs = rand_i8_bytes(d * shexp_ff, &mut rnd);
+        let d_sc = rand_scales(d * (shexp_ff / 32), &mut rnd);
+        let gate_inp: Vec<f32> = (0..d)
+            .map(|_| ((rnd() % 2001) as f32 / 1000.0 - 1.0) * 0.1)
+            .collect();
+
+        let g_f32 = dequant_mat(&g_qs, &g_sc, shexp_ff, d);
+        let u_f32 = dequant_mat(&u_qs, &u_sc, shexp_ff, d);
+        let d_f32 = dequant_mat(&d_qs, &d_sc, d, shexp_ff);
+
+        let g_qs_dev = device.alloc_uninit(g_qs.len(), Some("sh571_gqs")).unwrap();
+        g_qs_dev.upload_sync(&stream, &g_qs).unwrap();
+        let g_sc_dev = device.alloc_uninit(g_sc.len() * 2, Some("sh571_gsc")).unwrap();
+        g_sc_dev.upload_sync(&stream, &to_bytes_u16(&g_sc)).unwrap();
+        let u_qs_dev = device.alloc_uninit(u_qs.len(), Some("sh571_uqs")).unwrap();
+        u_qs_dev.upload_sync(&stream, &u_qs).unwrap();
+        let u_sc_dev = device.alloc_uninit(u_sc.len() * 2, Some("sh571_usc")).unwrap();
+        u_sc_dev.upload_sync(&stream, &to_bytes_u16(&u_sc)).unwrap();
+        let d_qs_dev = device.alloc_uninit(d_qs.len(), Some("sh571_dqs")).unwrap();
+        d_qs_dev.upload_sync(&stream, &d_qs).unwrap();
+        let d_sc_dev = device.alloc_uninit(d_sc.len() * 2, Some("sh571_dsc")).unwrap();
+        d_sc_dev.upload_sync(&stream, &to_bytes_u16(&d_sc)).unwrap();
+        let gi_dev = device.alloc_uninit(gate_inp.len() * 4, Some("sh571_gi")).unwrap();
+        gi_dev.upload_sync(&stream, &to_bytes_f32(&gate_inp)).unwrap();
+
+        let x_dev = device.alloc_uninit(n_tok * d * 4, Some("sh571_x")).unwrap();
+        let inter_dev = device.alloc_uninit(n_tok * shexp_ff * 4, Some("sh571_inter")).unwrap();
+        let out_dev = device.alloc_uninit(n_tok * d * 4, Some("sh571_out")).unwrap();
+
+        // Run twice back-to-back with fresh mutable buffers at the same device addresses to catch stale __ldg/L1 reads.
+        for iter in 0..2 {
+            let x: Vec<f32> = (0..n_tok * d)
+                .map(|_| ((rnd() % 2001) as f32 / 1000.0 - 1.0) * 0.5)
+                .collect();
+            let init_out: Vec<f32> = (0..n_tok * d)
+                .map(|_| ((rnd() % 2001) as f32 / 1000.0 - 1.0) * 0.25)
+                .collect();
+            x_dev.upload_sync(&stream, &to_bytes_f32(&x)).unwrap();
+            out_dev.upload_sync(&stream, &to_bytes_f32(&init_out)).unwrap();
+
+            kernels
+                .qwen4_shexp_swiglu_add(
+                    &stream,
+                    x_dev.dev_ptr(),
+                    gi_dev.dev_ptr(),
+                    CudaQuantType::Q8_0,
+                    g_qs_dev.dev_ptr(),
+                    g_sc_dev.dev_ptr(),
+                    u_qs_dev.dev_ptr(),
+                    u_sc_dev.dev_ptr(),
+                    d_qs_dev.dev_ptr(),
+                    d_sc_dev.dev_ptr(),
+                    d as u32,
+                    shexp_ff as u32,
+                    n_tok as u32,
+                    inter_dev.dev_ptr(),
+                    out_dev.dev_ptr(),
+                )
+                .unwrap();
+            stream.synchronize().unwrap();
+            let got_out = out_dev.read_f32(&stream, n_tok * d).unwrap();
+            let got_inter = inter_dev.read_f32(&stream, n_tok * shexp_ff).unwrap();
+
+            let mut ref_inter = vec![0.0f32; n_tok * shexp_ff];
+            let mut ref_out = init_out.clone();
+            for t in 0..n_tok {
+                let xt = &x[t * d..(t + 1) * d];
+                let mut gdot = 0.0f64;
+                for i in 0..d {
+                    gdot += (gate_inp[i] as f64) * (xt[i] as f64);
+                }
+                let sh_gate = (1.0f64 / (1.0f64 + (-gdot).exp())) as f32;
+                for r in 0..shexp_ff {
+                    let mut gs = 0.0f64;
+                    let mut us = 0.0f64;
+                    let row_g = &g_f32[r * d..(r + 1) * d];
+                    let row_u = &u_f32[r * d..(r + 1) * d];
+                    for c in 0..d {
+                        gs += (row_g[c] as f64) * (xt[c] as f64);
+                        us += (row_u[c] as f64) * (xt[c] as f64);
+                    }
+                    let gf = gs as f32;
+                    let silu_g = gf / (1.0f32 + (-gf).exp());
+                    ref_inter[t * shexp_ff + r] = silu_g * (us as f32);
+                }
+                let it = &ref_inter[t * shexp_ff..(t + 1) * shexp_ff];
+                for r in 0..d {
+                    let mut ds = 0.0f64;
+                    let row_d = &d_f32[r * shexp_ff..(r + 1) * shexp_ff];
+                    for c in 0..shexp_ff {
+                        ds += (row_d[c] as f64) * (it[c] as f64);
+                    }
+                    ref_out[t * d + r] += sh_gate * (ds as f32);
+                }
+            }
+
+            let diff_inter = max_abs_diff(&got_inter, &ref_inter);
+            let diff_out = max_abs_diff(&got_out, &ref_out);
+            assert!(
+                diff_inter < 5e-3,
+                "shexp prefill n571 d={d} ff={shexp_ff} iter={iter} inter diff={diff_inter}"
+            );
+            assert!(
+                diff_out < 2e-2,
+                "shexp prefill n571 d={d} ff={shexp_ff} iter={iter} out diff={diff_out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cuda_qwen4_gdn_wy_prefill_parity() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+
+    let (h_k, h_v, dk, dv) = (16usize, 32usize, 128usize, 128usize);
+    let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+
+    for &n_tok in &[64usize, 100usize, 571usize, 2048usize] {
+        let mut seed = 0x9E37_79B9_u64 ^ (n_tok as u64);
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*s >> 33) as u32
+        };
+        let mut unit = |scale: f32| -> f32 {
+            ((next_u32(&mut seed) % 20001) as f32 / 10000.0 - 1.0) * scale
+        };
+
+        let q: Vec<f32> = (0..n_tok * h_k * dk).map(|_| unit(0.2)).collect();
+        let k: Vec<f32> = (0..n_tok * h_k * dk).map(|_| unit(0.15)).collect();
+        let v: Vec<f32> = (0..n_tok * h_v * dv).map(|_| unit(0.5)).collect();
+        let s_init: Vec<f32> = (0..h_v * dv * dk).map(|_| unit(0.25)).collect();
+        let g: Vec<f32> = (0..n_tok * h_v)
+            .map(|_| -0.02 - ((next_u32(&mut seed) % 500) as f32) * 1e-4)
+            .collect();
+        let beta: Vec<f32> = (0..n_tok * h_v)
+            .map(|_| 0.05 + ((next_u32(&mut seed) % 900) as f32) * 1e-3)
+            .collect();
+
+        let q_dev = device.alloc_uninit(q.len() * 4, Some("wy_q")).unwrap();
+        let k_dev = device.alloc_uninit(k.len() * 4, Some("wy_k")).unwrap();
+        let v_dev = device.alloc_uninit(v.len() * 4, Some("wy_v")).unwrap();
+        let g_dev = device.alloc_uninit(g.len() * 4, Some("wy_g")).unwrap();
+        let b_dev = device.alloc_uninit(beta.len() * 4, Some("wy_b")).unwrap();
+        q_dev.upload_sync(&stream, &as_bytes(&q)).unwrap();
+        k_dev.upload_sync(&stream, &as_bytes(&k)).unwrap();
+        v_dev.upload_sync(&stream, &as_bytes(&v)).unwrap();
+        g_dev.upload_sync(&stream, &as_bytes(&g)).unwrap();
+        b_dev.upload_sync(&stream, &as_bytes(&beta)).unwrap();
+
+        let s_wy_dev = device.alloc_uninit(s_init.len() * 4, Some("wy_s")).unwrap();
+        let s_ref_dev = device.alloc_uninit(s_init.len() * 4, Some("wy_s_ref")).unwrap();
+        s_wy_dev.upload_sync(&stream, &as_bytes(&s_init)).unwrap();
+        s_ref_dev.upload_sync(&stream, &as_bytes(&s_init)).unwrap();
+
+        let out_wy_dev = device.alloc_zeroed(n_tok * h_v * dv * 4, Some("wy_out")).unwrap();
+        let out_ref_dev = device.alloc_zeroed(n_tok * h_v * dv * 4, Some("wy_out_ref")).unwrap();
+
+        kernels
+            .qwen4_gdn_wy_prefill(
+                &stream,
+                q_dev.dev_ptr(),
+                k_dev.dev_ptr(),
+                v_dev.dev_ptr(),
+                g_dev.dev_ptr(),
+                b_dev.dev_ptr(),
+                s_wy_dev.dev_ptr(),
+                n_tok as u32,
+                h_k as u32,
+                h_v as u32,
+                dk as u32,
+                dv as u32,
+                out_wy_dev.dev_ptr(),
+            )
+            .unwrap();
+
+        // Force reference chunked recurrence via non-WY sequential chunks of 32 tokens.
+        for t0 in (0..n_tok).step_by(32) {
+            let tc = (n_tok - t0).min(32);
+            kernels
+                .qwen4_gdn_recurrence(
+                    &stream,
+                    q_dev.dev_ptr() + ((t0 * h_k * dk * 4) as u64),
+                    k_dev.dev_ptr() + ((t0 * h_k * dk * 4) as u64),
+                    v_dev.dev_ptr() + ((t0 * h_v * dv * 4) as u64),
+                    g_dev.dev_ptr() + ((t0 * h_v * 4) as u64),
+                    b_dev.dev_ptr() + ((t0 * h_v * 4) as u64),
+                    s_ref_dev.dev_ptr(),
+                    tc as u32,
+                    h_k as u32,
+                    h_v as u32,
+                    dk as u32,
+                    dv as u32,
+                    0,
+                    0,
+                    out_ref_dev.dev_ptr() + ((t0 * h_v * dv * 4) as u64),
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let out_wy = out_wy_dev.read_f32(&stream, n_tok * h_v * dv).unwrap();
+        let out_ref = out_ref_dev.read_f32(&stream, n_tok * h_v * dv).unwrap();
+        let s_wy = s_wy_dev.read_f32(&stream, s_init.len()).unwrap();
+        let s_ref = s_ref_dev.read_f32(&stream, s_init.len()).unwrap();
+
+        let out_diff = max_abs_diff(&out_wy, &out_ref);
+        let state_diff = max_abs_diff(&s_wy, &s_ref);
+        assert!(
+            out_diff < 1e-4,
+            "WY GDN n_tok={n_tok} out max_abs_diff={out_diff}"
+        );
+        assert!(
+            state_diff < 1e-4,
+            "WY GDN n_tok={n_tok} state max_abs_diff={state_diff}"
+        );
+    }
+}
+
+#[test]
+fn test_cuda_flash_attention_prefill_br64_parity() {
+    use loopy_cuda::{pack_f32_to_f16_bytes, CudaDevice, CudaKernels, CudaStream};
+    let device = CudaDevice::new(0).expect("cuda device");
+    let stream = CudaStream::new().expect("stream");
+    let kernels = CudaKernels::new();
+
+    let (n_heads, n_kv, hd) = (16usize, 2usize, 256usize);
+    let attn_scale = 1.0f32 / (hd as f32).sqrt();
+    let as_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+
+    for &n_tok in &[64usize, 100usize, 571usize] {
+        let mut seed = 0x51A7_FA64_u64 ^ (n_tok as u64);
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut unit = |scale: f32| -> f32 { ((rnd() % 20001) as f32 / 10000.0 - 1.0) * scale };
+
+        let q: Vec<f32> = (0..n_tok * n_heads * hd).map(|_| unit(0.5)).collect();
+        let kv_k_f32: Vec<f32> = (0..n_tok * n_kv * hd).map(|_| unit(0.5)).collect();
+        let kv_v_f32: Vec<f32> = (0..n_tok * n_kv * hd).map(|_| unit(0.5)).collect();
+        let kv_k_bytes = pack_f32_to_f16_bytes(&kv_k_f32);
+        let kv_v_bytes = pack_f32_to_f16_bytes(&kv_v_f32);
+        let kv_k_q: Vec<f32> = kv_k_bytes
+            .chunks_exact(2)
+            .map(|c| half_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        let kv_v_q: Vec<f32> = kv_v_bytes
+            .chunks_exact(2)
+            .map(|c| half_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+
+        let q_dev = device.alloc_uninit(q.len() * 4, Some("fa64_q")).unwrap();
+        let k_dev = device.alloc_uninit(kv_k_bytes.len(), Some("fa64_k")).unwrap();
+        let v_dev = device.alloc_uninit(kv_v_bytes.len(), Some("fa64_v")).unwrap();
+        let out_dev = device.alloc_zeroed(n_tok * n_heads * hd * 4, Some("fa64_out")).unwrap();
+        q_dev.upload_sync(&stream, &as_bytes(&q)).unwrap();
+        k_dev.upload_sync(&stream, &kv_k_bytes).unwrap();
+        v_dev.upload_sync(&stream, &kv_v_bytes).unwrap();
+
+        kernels
+            .flash_attention_prefill(
+                &stream,
+                q_dev.dev_ptr(),
+                k_dev.dev_ptr(),
+                v_dev.dev_ptr(),
+                n_tok as u32,
+                0,
+                0,
+                false,
+                n_heads as u32,
+                n_kv as u32,
+                hd as u32,
+                hd as u32,
+                attn_scale,
+                0.0,
+                0,
+                0,
+                0,
+                0,
+                out_dev.dev_ptr(),
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        let got = out_dev.read_f32(&stream, n_tok * n_heads * hd).unwrap();
+
+        // CPU f64 reference against quantized f16 K/V (matching tensor-core inputs).
+        let gqa = n_heads / n_kv;
+        let mut cpu_out = vec![0.0f32; n_tok * n_heads * hd];
+        let mut scores = vec![0.0f64; n_tok];
+        for h in 0..n_heads {
+            let kvh = h / gqa;
+            for qi in 0..n_tok {
+                let q_row = &q[(qi * n_heads + h) * hd..(qi * n_heads + h + 1) * hd];
+                let mut m = f64::NEG_INFINITY;
+                for ti in 0..=qi {
+                    let k_row = &kv_k_q[(ti * n_kv + kvh) * hd..(ti * n_kv + kvh + 1) * hd];
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += (q_row[d] as f64) * (k_row[d] as f64);
+                    }
+                    let s = dot * (attn_scale as f64);
+                    scores[ti] = s;
+                    if s > m {
+                        m = s;
+                    }
+                }
+                let mut denom = 0.0f64;
+                for ti in 0..=qi {
+                    let p = (scores[ti] - m).exp();
+                    scores[ti] = p;
+                    denom += p;
+                }
+                let dst = &mut cpu_out[(qi * n_heads + h) * hd..(qi * n_heads + h + 1) * hd];
+                for d in 0..hd {
+                    let mut acc = 0.0f64;
+                    for ti in 0..=qi {
+                        acc += scores[ti] * (kv_v_q[(ti * n_kv + kvh) * hd + d] as f64);
+                    }
+                    dst[d] = (acc / denom) as f32;
+                }
+            }
+        }
+        let diff = max_abs_diff(&got, &cpu_out);
+        assert!(
+            diff < 1e-3,
+            "FA br64 n_tok={n_tok} max_abs_diff={diff}"
+        );
+    }
 }

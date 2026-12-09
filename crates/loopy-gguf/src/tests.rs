@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use half::f16;
 use crate::{
@@ -8,15 +8,16 @@ use crate::{
     dequantize_row_mxfp4, dequantize_row_nvfp4, dequantize_row_q2_k, dequantize_row_q3_k,
     dequantize_row_q4_0, dequantize_row_q4_1, dequantize_row_q4_k, dequantize_row_q5_0,
     dequantize_row_q6_k, dequantize_row_q8_0, dot_row_f32, f8_e4m3_to_fp32, format_gemma4_chat,
-    format_inkling2_chat, format_inkling2_chat_with_effort, format_qwen4_chat,
-    format_qwen4_chat_with_options, fp32_to_ue4m3, gpt2_byte_to_char, gpt2_bytes_to_unicode,
-    gpt2_char_to_byte, gpt2_unicode_to_bytes, inkling2_effort_from_name, quantize_row,
-    quantize_row_f8_e4m3, quantize_row_iq4_nl, quantize_row_nvfp4, split_inkling2_response,
-    strip_inkling2_thinking, strip_qwen4_thinking, ue4m3_to_fp32_half, ChatFormatOptions,
-    ChatMessage, ChatRole, GgmlType, GgufArray, GgufBuilder, GgufFile, GgufValue, LoopyPack,
-    MiniGemma4AssistantSpec, MiniGemma4MoeSpec, MiniInkling2Spec, MiniQwen4Spec, PackedLayout,
-    Tokenizer,
-    TokenizerKind, INKLING2_DEFAULT_REASONING_EFFORT, KVALUES_IQ4NL, LOOPY_PACK_PAGE_ALIGN,
+    format_gemma4_openai_chat, format_inkling2_chat, format_inkling2_chat_with_effort,
+    format_qwen4_chat, format_qwen4_chat_with_options, format_qwen4_openai_chat, fp32_to_ue4m3,
+    gpt2_byte_to_char, gpt2_bytes_to_unicode, gpt2_char_to_byte, gpt2_unicode_to_bytes,
+    inkling2_effort_from_name, quantize_row, quantize_row_f8_e4m3, quantize_row_iq4_nl,
+    quantize_row_nvfp4, split_inkling2_response, strip_inkling2_thinking, strip_qwen4_thinking,
+    ue4m3_to_fp32_half, ChatFormatOptions, ChatMessage, ChatRole, ChatToolCall, ChatToolDef,
+    GgmlType, GgufArray, GgufBuilder, GgufFile, GgufValue, LoopyPack, MiniGemma4AssistantSpec,
+    MiniGemma4MoeSpec, MiniInkling2Spec, MiniQwen4Spec, OpenAiChatFormatOptions, PackedLayout,
+    ReasoningEffort, RichChatMessage, Tokenizer, TokenizerKind, INKLING2_DEFAULT_REASONING_EFFORT,
+    KVALUES_IQ4NL, LOOPY_PACK_PAGE_ALIGN,
 };
 use crate::iq_grids::{IQ2XXS_GRID, KSIGNS_IQ2XS};
 use crate::tokenizer::{for_each_gpt4o_chunk, for_each_qwen4_chunk};
@@ -507,14 +508,35 @@ fn test_synthetic_moe_and_assistant_gguf_roundtrip() {
     assert!(ids.contains(&106));
 }
 
+fn cached_gemma4_mtp_path() -> Option<PathBuf> {
+    let base = ["LOOPY_MODELS_DIR", "LOOPY_MODEL_DIR"]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".cache").join("loopy").join("models"))
+        })?;
+    [
+        base.join("MTP").join("mtp-gemma-4-26B-A4B-it-Q8_0.gguf"),
+        base.join("mtp-gemma-4-26B-A4B-it-Q8_0.gguf"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+}
+
 #[test]
 fn test_real_gemma4_tokenizer_and_bench_prompts_if_present() {
-    let mtp_path = Path::new("~/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
-    let prompts_path = Path::new("~/dev/open-source/loopy/bench/prompts.json");
-    if !mtp_path.exists() || !prompts_path.exists() {
+    let Some(mtp_path) = cached_gemma4_mtp_path() else {
+        return;
+    };
+    let prompts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/prompts.json");
+    if !prompts_path.exists() {
         return;
     }
-    let gguf = GgufFile::open(mtp_path).unwrap();
+    let gguf = GgufFile::open(&mtp_path).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
     assert_eq!(tok.vocab_size(), 262_144);
     assert_eq!(tok.bos_token_id(), 2);
@@ -1745,4 +1767,117 @@ fn test_inkling2_chat_template_and_strip_thinking() {
     );
     assert_eq!(strip_inkling2_thinking("  plain answer\n"), "  plain answer\n");
     assert_eq!(strip_inkling2_thinking(""), "");
+}
+
+#[test]
+fn test_qwen4_openai_chat_tools_reasoning_and_stream_decoder_preserving() {
+    let tools = vec![ChatToolDef {
+        name: "get_weather".to_string(),
+        description: Some("Get current weather".to_string()),
+        parameters: Some(serde_json::json!({
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"]
+        })),
+        strict: None,
+    }];
+    let msgs = vec![
+        RichChatMessage::simple(ChatRole::System, "You are helpful."),
+        RichChatMessage::simple(ChatRole::User, "Weather in SF and NYC?"),
+        RichChatMessage {
+            role: ChatRole::Assistant,
+            content: String::new(),
+            reasoning_content: Some("Call both tools.".to_string()),
+            tool_calls: vec![
+                ChatToolCall {
+                    id: Some("call_1".to_string()),
+                    name: "get_weather".to_string(),
+                    arguments: r#"{"city":"SF"}"#.to_string(),
+                },
+                ChatToolCall {
+                    id: Some("call_2".to_string()),
+                    name: "get_weather".to_string(),
+                    arguments: r#"{"city":"NYC"}"#.to_string(),
+                },
+            ],
+            tool_call_id: None,
+            name: None,
+        },
+        RichChatMessage {
+            role: ChatRole::Tool,
+            content: "65F".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_2".to_string()),
+            name: None,
+        },
+        RichChatMessage {
+            role: ChatRole::Tool,
+            content: "60F".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_string()),
+            name: None,
+        },
+    ];
+    let opts = OpenAiChatFormatOptions {
+        add_generation_prompt: true,
+        reasoning_effort: ReasoningEffort::Low,
+        preserve_thinking: true,
+        tools,
+        tool_choice_instruction: None,
+        json_instruction: None,
+    };
+    let rendered = format_qwen4_openai_chat(&msgs, &opts);
+    assert!(rendered.starts_with("<|im_start|>system\nReasoning effort is set to low."));
+    assert!(rendered.contains("<tools>\n{\"function\":{\"description\":\"Get current weather\""));
+    assert!(rendered.contains("<function=get_weather>\n<parameter=city>\nSF\n</parameter>\n</function>"));
+    // Contiguous tool results reordered to call_1 before call_2.
+    let p1 = rendered.find("<|im_start|>tool\n60F").unwrap();
+    let p2 = rendered.find("<|im_start|>tool\n65F").unwrap();
+    assert!(p1 < p2);
+    assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
+
+    // Sanity check Gemma4 OpenAI formatter as well.
+    let g4 = format_gemma4_openai_chat(&msgs, &opts);
+    assert!(g4.contains("<|think|>"));
+    assert!(g4.contains("get_weather"));
+
+    let bytes = GgufBuilder::new()
+        .kv_str("general.architecture", "qwen4exp")
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "qwen4")
+        .kv_array(
+            "tokenizer.ggml.tokens",
+            GgufArray::String(
+                [
+                    "<|endoftext|>",
+                    "<|im_start|>",
+                    "<|im_end|>",
+                    "<think>",
+                    "</think>",
+                    "<tool_call>",
+                    "</tool_call>",
+                    "hi",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            ),
+        )
+        .kv_array("tokenizer.ggml.token_type", GgufArray::I32(vec![3, 3, 3, 3, 3, 3, 3, 1]))
+        .kv_array("tokenizer.ggml.merges", GgufArray::String(Vec::new()))
+        .kv_u32("tokenizer.ggml.bos_token_id", 1)
+        .kv_u32("tokenizer.ggml.eos_token_id", 2)
+        .kv_bool("tokenizer.ggml.add_bos_token", false)
+        .build();
+    let gguf = GgufFile::from_bytes(bytes).unwrap();
+    let tok = Tokenizer::from_gguf(&gguf).unwrap();
+    let mut dec = tok.stream_decoder_preserving(&["<think>", "</think>", "<tool_call>", "</tool_call>"]);
+    let mut out = String::new();
+    for id in [3u32, 7, 4, 5, 6, 2] {
+        out.push_str(&dec.push(id));
+    }
+    out.push_str(&dec.finish());
+    assert_eq!(out, "<think>hi</think><tool_call></tool_call>");
 }

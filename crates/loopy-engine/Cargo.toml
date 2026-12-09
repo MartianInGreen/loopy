@@ -3,6 +3,11 @@ name = "loopy-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Single-stream MTP speculative decoding and continuous batching engines for CUDA and Metal."
 
 [dependencies]
 loopy-gguf.workspace = true

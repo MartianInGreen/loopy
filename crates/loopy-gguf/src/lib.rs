@@ -10,11 +10,7 @@ pub mod tokenizer;
 mod unicode_tables;
 
 pub use chat_template::{
-    format_gemma4_chat, format_inkling2_chat, format_inkling2_chat_with_effort,
-    format_qwen4_chat, format_qwen4_chat_with_options, inkling2_effort_from_name,
-    split_inkling2_response, strip_inkling2_thinking, strip_qwen4_thinking, strip_thinking,
-    ChatFormatOptions, ChatMessage, ChatRole, INKLING2_DEFAULT_REASONING_EFFORT,
-    INKLING2_MAX_REASONING_EFFORT,
+    ChatFormatOptions, ChatMessage, ChatRole, ChatToolCall, ChatToolDef, INKLING2_DEFAULT_REASONING_EFFORT, INKLING2_MAX_REASONING_EFFORT, OpenAiChatFormatOptions, ReasoningEffort, RichChatMessage, format_gemma4_chat, format_gemma4_openai_chat, format_inkling2_chat, format_inkling2_chat_with_effort, format_qwen4_chat, format_qwen4_chat_with_options, format_qwen4_openai_chat, inkling2_effort_from_name, split_inkling2_response, strip_inkling2_thinking, strip_qwen4_thinking, strip_thinking,
 };
 pub use error::{GgufError, Result};
 pub use gguf::{GgufArray, GgufFile, GgufValue, TensorInfo, GGUF_DEFAULT_ALIGNMENT};

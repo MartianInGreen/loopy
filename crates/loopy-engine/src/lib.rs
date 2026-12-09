@@ -1,5 +1,6 @@
 pub mod error;
 pub mod profiler;
+pub mod qwen4_spec_policy;
 pub mod speculative;
 
 #[cfg(target_os = "macos")]
@@ -74,8 +75,8 @@ pub use cuda::{
     AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchQwen4Engine, BatchRunStats,
     BatchStepOutput, BatchStreamOutput, BatchedKvCache, CudaQwen4Engine, EngineConfig,
     ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, KvCache, LoadOptions, ModelWeights,
-    PrefillOutput, Qwen4Weights, SamplingMode, DEFAULT_MTP_DRAFT_CONF, DEFAULT_MTP_K_MAX,
-    DEFAULT_SWA_SLACK, MAX_ASSISTANT_DRAFT_LEN, MAX_BATCH_SEQS,
+    PrefillOutput, Qwen4Weights, SamplingMode, UnifiedMtpStepResult, DEFAULT_MTP_DRAFT_CONF,
+    DEFAULT_MTP_K_MAX, DEFAULT_SWA_SLACK, MAX_ASSISTANT_DRAFT_LEN, MAX_BATCH_SEQS,
 };
 
 pub use error::{EngineError, Result};

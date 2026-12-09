@@ -1,5 +1,24 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+fn cached_gemma4_mtp_path() -> Option<PathBuf> {
+    let base = ["LOOPY_MODELS_DIR", "LOOPY_MODEL_DIR"]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".cache").join("loopy").join("models"))
+        })?;
+    [
+        base.join("MTP").join("mtp-gemma-4-26B-A4B-it-Q8_0.gguf"),
+        base.join("mtp-gemma-4-26B-A4B-it-Q8_0.gguf"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+}
 
 use loopy_core::{
     detect_architecture, gelu_tanh, greedy_argmax, rms_norm, rope_neox_inplace, softmax_inplace,
@@ -108,10 +127,8 @@ fn test_gemma_config_variants_and_real_assistant() {
         vec![true, true, true, true, true, false]
     );
 
-    let real_mtp =
-        Path::new("~/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
-    if real_mtp.exists() {
-        let gguf = GgufFile::open(real_mtp).unwrap();
+    if let Some(real_mtp) = cached_gemma4_mtp_path() {
+        let gguf = GgufFile::open(&real_mtp).unwrap();
         let acfg = GemmaConfig::from_gguf(&gguf).unwrap();
         assert_eq!(acfg.variant, GemmaVariant::Gemma4Assistant);
         assert_eq!(acfg.n_layers, 4);
@@ -222,6 +239,7 @@ fn test_sampling_variants() {
         top_p: 1.0,
         min_p: 0.0,
         seed: 123,
+        ..SamplingParams::default()
     });
     for _ in 0..20 {
         let tok = top_k.sample(&logits);
@@ -234,6 +252,7 @@ fn test_sampling_variants() {
         top_p: 0.95,
         min_p: 0.9,
         seed: 99,
+        ..SamplingParams::default()
     });
     for _ in 0..20 {
         let tok = min_p.sample(&logits);
@@ -391,11 +410,10 @@ fn test_draft_shortlist_dynamic_and_scores() {
 
 #[test]
 fn test_draft_shortlist_real_gemma4_gguf_if_present() {
-    let path = Path::new("~/.cache/loopy/models/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
-    if !path.exists() {
+    let Some(path) = cached_gemma4_mtp_path() else {
         return;
-    }
-    let gguf = GgufFile::open(path).unwrap();
+    };
+    let gguf = GgufFile::open(&path).unwrap();
     let tok = Tokenizer::from_gguf(&gguf).unwrap();
     let mut sl = DraftShortlist::from_tokenizer(&tok, DEFAULT_SHORTLIST_SIZE);
     assert_eq!(sl.len(), DEFAULT_SHORTLIST_SIZE);
