@@ -2124,8 +2124,6 @@ inline void ink2_router_plan_body(
     device uint* exp_ids, device float* exp_wts, device Ink2MoePlan* plan,
     constant Ink2RouterPlanParams& p,
     uint2 tgpig, uint tid, uint sgid, uint lane,
-    threadgroup float* probs_tg, threadgroup float* scores_tg,
-    threadgroup float* sg_best_s, threadgroup uint* sg_best_i,
     threadgroup uint* seen, threadgroup uint* is_last)
 {
     // ---- phase 1: logits for 8 experts x NT tokens (ink2_router_logits_body) ----
@@ -2197,69 +2195,65 @@ inline void ink2_router_plan_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (*is_last == 0u) return;
 
-    // ---- phase 2: top-k per token (ink2_router_topk) ----
+    // ---- phase 2: top-k per token ----
+    // One simdgroup does top-k and the plan with no threadgroup barriers. Lane l keeps experts
+    // l, l+32, ... in registers. Picks match ink2_router_topk: highest score, lowest id on ties.
+    if (sgid != 0u) return;
+    constexpr uint NJ = INK2_MOE_PLAN_SLOTS / 32u;
     for (uint t = 0u; t < p.n_tok; ++t) {
         device const float* pr_row = probs + size_t(t) * p.n_exp;
-        for (uint ee = tid; ee < p.n_exp; ee += 128u) {
-            float pr = as_type<float>(atomic_load_explicit((device atomic_uint*)(pr_row + ee), memory_order_relaxed));
-            probs_tg[ee] = pr;
-            scores_tg[ee] = p.has_bias != 0u ? (pr + exp_bias[ee]) : pr;
+        float pv[NJ];
+        float sv[NJ];
+        for (uint j = 0u; j < NJ; ++j) {
+            uint ee = j * 32u + lane;
+            float pr = 0.0f;
+            float sc = -INFINITY;
+            if (ee < p.n_exp) {
+                pr = as_type<float>(atomic_load_explicit((device atomic_uint*)(pr_row + ee), memory_order_relaxed));
+                sc = p.has_bias != 0u ? (pr + exp_bias[ee]) : pr;
+            }
+            pv[j] = pr;
+            sv[j] = sc;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float picked_probs[16];
-        uint  picked_ids[16];
         float sum_p = 0.0f;
+        uint base = t * p.top_k;
+        uint picked_ids[16];
+        float picked_probs[16];
         for (uint k = 0u; k < p.top_k; ++k) {
             float bs = -INFINITY;
             uint bi = 0xFFFFFFFFu;
-            for (uint ee = tid; ee < p.n_exp; ee += 128u) {
-                float sc = scores_tg[ee];
-                if (sc > bs || (sc == bs && ee < bi)) {
-                    bs = sc;
-                    bi = ee;
-                }
+            float bp = 0.0f;
+            for (uint j = 0u; j < NJ; ++j) {
+                uint ee = j * 32u + lane;
+                if (sv[j] > bs) { bs = sv[j]; bi = ee; bp = pv[j]; }
             }
             for (uint off = 16u; off > 0u; off >>= 1) {
                 float os = simd_shuffle_xor(bs, off);
                 uint oi = simd_shuffle_xor(bi, off);
-                if (os > bs || (os == bs && oi < bi)) { bs = os; bi = oi; }
+                float op = simd_shuffle_xor(bp, off);
+                if (os > bs || (os == bs && oi < bi)) { bs = os; bi = oi; bp = op; }
             }
-            if (lane == 0u) {
-                sg_best_s[sgid] = bs;
-                sg_best_i[sgid] = bi;
+            for (uint j = 0u; j < NJ; ++j) {
+                if (j * 32u + lane == bi) sv[j] = -INFINITY;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float gs = -INFINITY;
-                uint gi = 0xFFFFFFFFu;
-                for (uint sgi = 0u; sgi < 4u; ++sgi) {
-                    float cs = sg_best_s[sgi];
-                    uint ci = sg_best_i[sgi];
-                    if (cs > gs || (cs == gs && ci < gi)) { gs = cs; gi = ci; }
-                }
-                picked_ids[k] = gi;
-                picked_probs[k] = probs_tg[gi];
-                sum_p += probs_tg[gi];
-                scores_tg[gi] = -INFINITY;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            picked_ids[k] = bi;
+            picked_probs[k] = bp;
+            sum_p += bp;
         }
-        if (tid == 0u) {
+        if (lane == 0u) {
             float denom = sum_p + p.renorm_eps;
             float mult = (p.w_scale != 0.0f && p.w_scale != 1.0f) ? p.w_scale : 1.0f;
-            uint base = t * p.top_k;
             for (uint k = 0u; k < p.top_k; ++k) {
                 exp_ids[base + k] = picked_ids[k];
                 exp_wts[base + k] = (picked_probs[k] / denom) * mult;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    for (uint ee = lane; ee < p.n_exp; ee += 32u) seen[ee] = 0xFFFFFFFFu;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u) return;
 
     // ---- phase 3: plan (ink2_moe_plan) ----
-    if (tid != 0u) return;
-    for (uint ee = 0u; ee < p.n_exp; ++ee) seen[ee] = 0xFFFFFFFFu;
     uint n_act = 0u;
     for (uint t = 0u; t < p.n_tok; ++t) {
         for (uint k = 0u; k < p.top_k; ++k) {
@@ -2302,18 +2296,14 @@ kernel void ink2_router_plan_fused(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float probs_tg[INK2_MOE_PLAN_SLOTS];
-    threadgroup float scores_tg[INK2_MOE_PLAN_SLOTS];
-    threadgroup float sg_best_s[8];
-    threadgroup uint  sg_best_i[8];
-    threadgroup uint  seen[INK2_MOE_PLAN_SLOTS];
-    threadgroup uint  is_last;
+    threadgroup uint seen[INK2_MOE_PLAN_SLOTS];
+    threadgroup uint is_last;
     if (FC_N_TOK == 1u) {
-        ink2_router_plan_body<1u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+        ink2_router_plan_body<1u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, seen, &is_last);
     } else if (FC_N_TOK == 2u) {
-        ink2_router_plan_body<2u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+        ink2_router_plan_body<2u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, seen, &is_last);
     } else {
-        ink2_router_plan_body<4u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+        ink2_router_plan_body<4u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, seen, &is_last);
     }
 }
 

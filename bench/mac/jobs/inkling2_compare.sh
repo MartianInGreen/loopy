@@ -9,6 +9,7 @@ source bench/mac/gpu_lock.sh
 gpu_lock_acquire
 
 M="$HOME/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf"
+A="$HOME/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf"
 R="bench/results/mac"
 rounds="${1:-5}"
 stem="${2:-$R/comparison_inkling2_mac}"
@@ -25,12 +26,13 @@ python3 -u bench/compare.py \
   --loopy-bin ./target/release/loopy \
   --skip-build \
   --rounds "$rounds" \
-  --specs off \
+  --assistant "$A" \
+  --specs off,mtp \
   --llama-stored-json "$R/llama_inkling2_mac_baseline.json" \
   --llama-stored-batch 8="$R/llama_inkling2_mac_baseline_batch8_ctx4096.json" \
   --batch-sizes 8 \
   --batch-parity-ref single \
-  --precision-reference "$R/inkling2_cpu_ref_short16.json" \
+  --precision-reference "$R/inkling2_f64_reference.json" \
   --out-md "$stem.md" \
   --out-json "$stem.json"
 compare_main_exit=$?
