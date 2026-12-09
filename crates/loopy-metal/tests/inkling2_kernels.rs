@@ -778,7 +778,7 @@ fn router_and_moe_decode_and_prefill() {
         let out_dec = c.zeros(nt_dec * mc.d * 4);
 
         c.run(|b| {
-            c.q.moe_plan(b, &ids_buf, &wts_buf, &plan_buf, nt_dec as u32, ne as u32, tk as u32, mc.ff as u32, mc.d as u32, mc.gu_ty, mc.dn_ty)?;
+            c.q.moe_plan(b, &ids_buf, &wts_buf, &plan_buf, nt_dec as u32, ne as u32, tk as u32, mc.ff as u32, mc.d as u32, mc.gu_ty, mc.dn_ty, false)?;
             b.memory_barrier_buffers();
             c.q.moe_gate_up(b, mc.gu_ty, mc.packed, &gu_buf, &gu_sc_v, &x_buf, &plan_buf, &inter_buf, nt_dec as u32, mc.d as u32, mc.ff as u32, tk as u32, mc.d as u32, gu_stride, gu_dplane, situ_beta, situ_lin_beta)?;
             b.memory_barrier_buffers();
@@ -796,7 +796,7 @@ fn router_and_moe_decode_and_prefill() {
         let ids_1 = c.upload(&ids_dec[..tk]);
         let wts_1 = c.upload(&wts_dec[..tk]);
         c.run(|b| {
-            c.q.moe_plan(b, &ids_1, &wts_1, &plan_buf, 1, ne as u32, tk as u32, mc.ff as u32, mc.d as u32, mc.gu_ty, mc.dn_ty)?;
+            c.q.moe_plan(b, &ids_1, &wts_1, &plan_buf, 1, ne as u32, tk as u32, mc.ff as u32, mc.d as u32, mc.gu_ty, mc.dn_ty, false)?;
             b.memory_barrier_buffers();
             c.q.moe_gate_up(b, mc.gu_ty, mc.packed, &gu_buf, &gu_sc_v, &x_1, &plan_buf, &inter_buf, 1, mc.d as u32, mc.ff as u32, tk as u32, mc.d as u32, gu_stride, gu_dplane, situ_beta, situ_lin_beta)?;
             b.memory_barrier_buffers();

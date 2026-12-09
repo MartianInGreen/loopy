@@ -50,6 +50,7 @@ pub struct CommandBatch<'a> {
     profile_stages: bool,
     concurrent: bool,
     profile: ProfileReport,
+    suppress: std::cell::Cell<bool>,
 }
 
 impl<'a> CommandBatch<'a> {
@@ -110,6 +111,7 @@ impl<'a> CommandBatch<'a> {
             profile_stages,
             concurrent,
             profile: ProfileReport::default(),
+            suppress: std::cell::Cell::new(false),
         })
     }
 
@@ -197,8 +199,17 @@ impl<'a> CommandBatch<'a> {
         }
     }
 
+    /// Timing experiments only: while set, dispatches are dropped (results become garbage).
+    #[inline]
+    pub fn set_suppress(&self, on: bool) {
+        self.suppress.set(on);
+    }
+
     #[inline]
     pub fn dispatch_threadgroups(&self, grid: [u32; 3], threads_per_tg: [u32; 3]) {
+        if self.suppress.get() {
+            return;
+        }
         let g = MTLSize {
             width: grid[0] as usize,
             height: grid[1] as usize,
@@ -220,6 +231,9 @@ impl<'a> CommandBatch<'a> {
         offset: usize,
         threads_per_tg: [u32; 3],
     ) {
+        if self.suppress.get() {
+            return;
+        }
         let t = MTLSize {
             width: threads_per_tg[0] as usize,
             height: threads_per_tg[1] as usize,

@@ -125,6 +125,7 @@ kernel void ink2_mix(
     threadgroup float sg_sums[8];
     threadgroup float sg_sums_q[INK2_MIX_MAX_Q * 8];
     threadgroup float weights[INK2_MIX_MAX_Q * INK2_MIX_MAX_STATES];
+    threadgroup float sg_sums_all[INK2_MIX_MAX_STATES * INK2_MIX_MAX_Q * 8];
     if (t >= p.n_tok) return;
 
     bool aligned4 = ((p.d | p.cur_stride | p.block_t_stride | p.out_t_stride | p.out_q_stride) & 3u) == 0u;
@@ -151,6 +152,56 @@ kernel void ink2_mix(
     float inv_cur = rsqrt(ss / float(p.d) + p.mix_eps);
 
     uint n_states = p.n_blocks + 1u;
+    if (aligned4) {
+    {
+        // All states' query dots in one pass (no barrier per state). Each (state, query)
+        // reduction runs the same lane order, simd_sum and cross-simdgroup sum as the serial loop.
+        device const float4* qbase4 = (device const float4*)queries;
+        uint d4b = p.d >> 2;
+        for (uint k0 = 0u; k0 < n_states; k0 += 4u) {
+            float qdot[4][INK2_MIX_MAX_Q];
+            for (uint kk = 0u; kk < 4u; ++kk)
+                for (uint q = 0u; q < INK2_MIX_MAX_Q; ++q) qdot[kk][q] = 0.0f;
+            device const float4* st4[4];
+            float ksc[4];
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                uint k = min(k0 + kk, n_states - 1u);
+                device const float* st = (k < p.n_blocks)
+                    ? ((device const float*)((device const uchar*)blocks_arena + p.state_offs[k]) + size_t(t) * p.block_t_stride)
+                    : curt;
+                st4[kk] = (device const float4*)st;
+                ksc[kk] = (k < p.n_blocks) ? 1.0f : inv_cur;
+            }
+            for (uint i = tid; i < d4b; i += 256u) {
+                float4 sv[4];
+                for (uint kk = 0u; kk < 4u; ++kk) sv[kk] = st4[kk][i] * ksc[kk];
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float4 qv = qbase4[size_t(q) * d4b + i];
+                    for (uint kk = 0u; kk < 4u; ++kk)
+                        qdot[kk][q] = fma(sv[kk].w, qv.w, fma(sv[kk].z, qv.z, fma(sv[kk].y, qv.y, fma(sv[kk].x, qv.x, qdot[kk][q]))));
+                }
+            }
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                uint k = k0 + kk;
+                if (k >= n_states) break;
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float sg_tot = simd_sum(qdot[kk][q]);
+                    if (lane == 0u) sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + sgid] = sg_tot;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            for (uint k = 0u; k < n_states; ++k) {
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float total = simd_sum((lane < 8u) ? sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + lane] : 0.0f);
+                    if (lane == 0u) weights[q * INK2_MIX_MAX_STATES + k] = total * p.scale;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    } else {
     for (uint k = 0u; k < n_states; ++k) {
         device const float* st = (k < p.n_blocks)
             ? ((device const float*)((device const uchar*)blocks_arena + p.state_offs[k]) + size_t(t) * p.block_t_stride)
@@ -189,6 +240,7 @@ kernel void ink2_mix(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     }
 
     if (tid == 0u) {
@@ -1721,5 +1773,257 @@ kernel void ink2_attn_prefill_mma(
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// 9. Fused decode row tail (`ink2_row_fused`): one threadgroup per token runs
+//    [MoE combine] -> short conv + residual / block push -> [depth mix] -> [RMSNorm]
+//    back to back, separated by device-memory threadgroup barriers instead of
+//    dispatch boundaries. Every phase repeats the arithmetic of the standalone kernel
+//    (`ink2_moe_combine`, `ink2_short_conv_resid`, `ink2_mix`, `ink2_rms_norm`) in the
+//    same order, so outputs match the unfused path bit for bit.
+// ============================================================================
+
+struct Ink2RowFusedParams {
+    uint n_tok;
+    uint dim;
+    // combine: x(t, c) = sum_k partial[(t * top_k + k) * dim + c] * wts[t * top_k + k]
+    uint has_combine;
+    uint top_k;
+    // conv
+    uint conv_k;
+    uint hist_rows;
+    uint hist_stride;
+    uint hist_off;
+    uint pos0;
+    uint x_stride;
+    uint resid_stride;
+    uint out_stride;
+    uint block_stride;
+    float conv_scale;
+    uint mode;
+    uint write_hist;
+    // mix over [blocks..., conv out]
+    uint n_queries;      // 0: no mix
+    uint n_blocks;
+    uint block_t_stride;
+    uint mix_out_t_stride;
+    uint mix_out_q_stride;
+    float mix_scale;
+    float mix_eps;
+    // norm of mix query 0 (with weight)
+    uint has_norm;
+    uint norm_out_stride;
+    float norm_eps;
+    uint _pad[2];
+    uint state_offs[INK2_MIX_MAX_STATES];
+};
+
+inline float ink2_row_x(
+    device const float* x, device const float* wts, constant Ink2RowFusedParams& p, uint t, uint c)
+{
+    if (p.has_combine == 0u) return x[size_t(t) * p.x_stride + c];
+    uint w_base = t * p.top_k;
+    uint p_base = w_base * p.dim + c;
+    float sum = x[p_base] * wts[w_base];
+    for (uint k = 1u; k < p.top_k; ++k) {
+        sum = fma(x[p_base + k * p.dim], wts[w_base + k], sum);
+    }
+    return sum;
+}
+
+kernel void ink2_row_fused(
+    device const float* x [[buffer(0)]],
+    device const float* wts [[buffer(1)]],
+    device const float* conv_w [[buffer(2)]],
+    device const float* resid [[buffer(3)]],
+    device float* hist [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    device float* blocks_arena [[buffer(6)]],
+    device const float* queries [[buffer(7)]],
+    device float* mix_out [[buffer(8)]],
+    device const float* norm_w [[buffer(9)]],
+    device float* norm_out [[buffer(10)]],
+    constant Ink2RowFusedParams& p [[buffer(11)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_sums[8];
+    threadgroup float weights[INK2_MIX_MAX_Q * INK2_MIX_MAX_STATES];
+    threadgroup float sg_sums_all[INK2_MIX_MAX_STATES * INK2_MIX_MAX_Q * 8];
+    if (t >= p.n_tok) return;
+
+    // ---- phase 1: (combine) + short conv + residual / block push (ink2_short_conv_resid) ----
+    uint pos = p.pos0 + t;
+    device float* my_hist = hist;
+    device const float* rt = resid + size_t(t) * p.resid_stride;
+    device float* yt = out + size_t(t) * p.out_stride;
+    // Block push target: state_offs[0] when mode == 2 (the newest block, written here).
+    device float* bt = (device float*)((device uchar*)blocks_arena + p.state_offs[0]) + size_t(t) * p.block_t_stride;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < p.dim; c += 256u) {
+        device const float* wc = conv_w + size_t(c) * p.conv_k;
+        float x0 = ink2_row_x(x, wts, p, t, c);
+        float sum = x0 * wc[p.conv_k - 1u];
+        for (uint lag = 1u; lag < p.conv_k; ++lag) {
+            float xv = 0.0f;
+            if (t >= lag) {
+                xv = ink2_row_x(x, wts, p, t - lag, c);
+            } else if (pos >= lag) {
+                uint hp = (pos - lag) % p.hist_rows;
+                xv = my_hist[size_t(hp) * p.hist_stride + p.hist_off + c];
+            }
+            sum = fma(xv, wc[p.conv_k - 1u - lag], sum);
+        }
+        float cv = (x0 + sum) * p.conv_scale;
+        if (p.mode == 1u) {
+            yt[c] = rt[c] + cv;
+        } else {
+            yt[c] = cv;
+        }
+        if (p.mode == 2u) {
+            float rv = rt[c];
+            ss = fma(rv, rv, ss);
+        }
+    }
+
+    if (p.write_hist != 0u) {
+        uint wh = pos % p.hist_rows;
+        device float* hdst = my_hist + size_t(wh) * p.hist_stride + p.hist_off;
+        for (uint c = tid; c < p.dim; c += 256u) hdst[c] = ink2_row_x(x, wts, p, t, c);
+    }
+
+    if (p.mode == 2u) {
+        ss = ink2o_tg_sum_256(ss, sgid, lane, sg_sums);
+        float inv = rsqrt(ss / float(p.dim) + 1e-6f);
+        for (uint c = tid; c < p.dim; c += 256u) bt[c] = rt[c] * inv;
+    }
+
+    if (p.n_queries == 0u) return;
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- phase 2: depth mix over [blocks..., yt] (ink2_mix, aligned4 path) ----
+    uint d4 = p.dim >> 2;
+    device const float* curt = yt;
+    ss = 0.0f;
+    {
+        device const float4* curt4 = (device const float4*)curt;
+        for (uint i = tid; i < d4; i += 256u) {
+            float4 v = curt4[i];
+            ss = fma(v.w, v.w, fma(v.z, v.z, fma(v.y, v.y, fma(v.x, v.x, ss))));
+        }
+    }
+    ss = ink2o_tg_sum_256(ss, sgid, lane, sg_sums);
+    float inv_cur = rsqrt(ss / float(p.dim) + p.mix_eps);
+
+    uint n_states = p.n_blocks + 1u;
+    {
+        // All states' query dots in one pass (no barrier per state). Each (state, query)
+        // reduction runs the same lane order, simd_sum and cross-simdgroup sum as the serial loop.
+        device const float4* qbase4 = (device const float4*)queries;
+        uint d4b = p.dim >> 2;
+        for (uint k0 = 0u; k0 < n_states; k0 += 4u) {
+            float qdot[4][INK2_MIX_MAX_Q];
+            for (uint kk = 0u; kk < 4u; ++kk)
+                for (uint q = 0u; q < INK2_MIX_MAX_Q; ++q) qdot[kk][q] = 0.0f;
+            device const float4* st4[4];
+            float ksc[4];
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                uint k = min(k0 + kk, n_states - 1u);
+                device const float* st = (k < p.n_blocks)
+                    ? ((device const float*)((device const uchar*)blocks_arena + p.state_offs[k]) + size_t(t) * p.block_t_stride)
+                    : curt;
+                st4[kk] = (device const float4*)st;
+                ksc[kk] = (k < p.n_blocks) ? 1.0f : inv_cur;
+            }
+            for (uint i = tid; i < d4b; i += 256u) {
+                float4 sv[4];
+                for (uint kk = 0u; kk < 4u; ++kk) sv[kk] = st4[kk][i] * ksc[kk];
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float4 qv = qbase4[size_t(q) * d4b + i];
+                    for (uint kk = 0u; kk < 4u; ++kk)
+                        qdot[kk][q] = fma(sv[kk].w, qv.w, fma(sv[kk].z, qv.z, fma(sv[kk].y, qv.y, fma(sv[kk].x, qv.x, qdot[kk][q]))));
+                }
+            }
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                uint k = k0 + kk;
+                if (k >= n_states) break;
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float sg_tot = simd_sum(qdot[kk][q]);
+                    if (lane == 0u) sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + sgid] = sg_tot;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            for (uint k = 0u; k < n_states; ++k) {
+                for (uint q = 0u; q < p.n_queries; ++q) {
+                    float total = simd_sum((lane < 8u) ? sg_sums_all[(k * INK2_MIX_MAX_Q + q) * 8u + lane] : 0.0f);
+                    if (lane == 0u) weights[q * INK2_MIX_MAX_STATES + k] = total * p.mix_scale;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        for (uint q = 0u; q < p.n_queries; ++q) {
+            uint base = q * INK2_MIX_MAX_STATES;
+            float mx = -INFINITY;
+            for (uint k = 0u; k < n_states; ++k) mx = max(mx, weights[base + k]);
+            float sum = 0.0f;
+            for (uint k = 0u; k < n_states; ++k) {
+                float e = exp(weights[base + k] - mx);
+                weights[base + k] = e;
+                sum += e;
+            }
+            float inv = 1.0f / sum;
+            for (uint k = 0u; k < n_states; ++k) weights[base + k] *= inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < d4; i += 256u) {
+        float4 acc[INK2_MIX_MAX_Q];
+        for (uint q = 0u; q < INK2_MIX_MAX_Q; ++q) acc[q] = float4(0.0f);
+        for (uint k = 0u; k < n_states; ++k) {
+            device const float* st = (k < p.n_blocks)
+                ? ((device const float*)((device const uchar*)blocks_arena + p.state_offs[k]) + size_t(t) * p.block_t_stride)
+                : curt;
+            float4 sv = ((device const float4*)st)[i];
+            if (k == p.n_blocks) sv *= inv_cur;
+            for (uint q = 0u; q < p.n_queries; ++q) {
+                acc[q] = fma(weights[q * INK2_MIX_MAX_STATES + k], sv, acc[q]);
+            }
+        }
+        for (uint q = 0u; q < p.n_queries; ++q) {
+            ((device float4*)(mix_out + size_t(q) * p.mix_out_q_stride + size_t(t) * p.mix_out_t_stride))[i] = acc[q];
+        }
+    }
+
+    if (p.has_norm == 0u) return;
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- phase 3: RMSNorm of mix query 0 with weight (ink2_rms_norm, aligned4 path) ----
+    device const float* xr = mix_out + size_t(t) * p.mix_out_t_stride;
+    device float* yr = norm_out + size_t(t) * p.norm_out_stride;
+    float nss = 0.0f;
+    device const float4* xr4 = (device const float4*)xr;
+    for (uint i = tid; i < d4; i += 256u) {
+        float4 v = xr4[i];
+        nss = fma(v.w, v.w, fma(v.z, v.z, fma(v.y, v.y, fma(v.x, v.x, nss))));
+    }
+    nss = ink2o_tg_sum_256(nss, sgid, lane, sg_sums);
+    float ninv = rsqrt(nss / float(p.dim) + p.norm_eps);
+    device float4* yr4 = (device float4*)yr;
+    device const float4* w4 = (device const float4*)norm_w;
+    for (uint i = tid; i < d4; i += 256u) {
+        float4 y = xr4[i] * ninv;
+        y *= w4[i];
+        yr4[i] = y;
     }
 }

@@ -104,6 +104,26 @@ pub struct Ink2GemmParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2RouterPlanParams {
+    pub n_tok: u32,
+    pub d: u32,
+    pub n_exp: u32,
+    pub top_k: u32,
+    pub x_stride: u32,
+    pub has_bias: u32,
+    pub w_scale: f32,
+    pub renorm_eps: f32,
+    pub gu_row_tgs: u32,
+    pub down_row_tgs: u32,
+    pub n_groups: u32,
+    pub _pad: u32,
+}
+
+/// Largest window `router_plan_fused` takes (its last threadgroup runs top-k per token).
+pub const INK2_ROUTER_PLAN_FUSED_MAX_TOK: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Ink2RouterParams {
     pub n_tok: u32,
     pub d: u32,
@@ -273,6 +293,30 @@ pub fn moe_ks(rows: u32, cols: u32, ty: QuantType, min_experts: u32) -> u32 {
     ks
 }
 
+/// Rows per threadgroup of `ink2_moe_down_x4`.
+const INK2_DOWN_X4_ROWS: u32 = 32;
+
+/// Decode MoE down uses `ink2_moe_down_x4` (4 lanes per row, bit-identical to `ink2_moe_down`
+/// when the k-split is 1) for packed NVFP4 / IQ4_NL. `LOOPY_INKLING2_DOWN_X4=0` turns it off.
+fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LOOPY_INKLING2_DOWN_X4").map_or(true, |v| v != "0"));
+    on && packed
+        && matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL)
+        && moe_ks(d, ff, ty, top_k) == 1
+        && ff % 64 == 0
+}
+
+/// Row threadgroups of the decode MoE down kernel `moe_down` picks.
+fn moe_down_row_tgs(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool) -> u32 {
+    if moe_down_x4(d, ff, ty, top_k, packed) {
+        d.div_ceil(INK2_DOWN_X4_ROWS)
+    } else {
+        moe_row_tgs(d, ff, ty, top_k)
+    }
+}
+
+
 pub fn moe_row_tgs(rows: u32, cols: u32, ty: QuantType, min_experts: u32) -> u32 {
     let ks = moe_ks(rows, cols, ty, min_experts);
     let rptg = 2 * (8 / ks);
@@ -369,6 +413,7 @@ pub struct Inkling2QuantKernels {
     pipelines: Arc<PipelineCache>,
     dummy: BufferView,
     router_logits: BufferView,
+    router_sync: BufferView,
 }
 
 impl Inkling2QuantKernels {
@@ -381,10 +426,15 @@ impl Inkling2QuantKernels {
             .device()
             .alloc_shared_zeroed(2048 * INK2_MOE_PLAN_SLOTS * 4, Some("ink2_router_logits"))?
             .full_view();
+        let router_sync = pipelines
+            .device()
+            .alloc_shared_zeroed(64, Some("ink2_router_sync"))?
+            .full_view();
         Ok(Self {
             pipelines,
             dummy,
             router_logits,
+            router_sync,
         })
     }
 
@@ -674,6 +724,75 @@ impl Inkling2QuantKernels {
         Ok(())
     }
 
+    /// `router_select` followed by `moe_plan` in one dispatch for windows of up to
+    /// [`INK2_ROUTER_PLAN_FUSED_MAX_TOK`] tokens, with the same results bit for bit.
+    pub fn router_plan_fused(
+        &self,
+        batch: &CommandBatch<'_>,
+        router_ty: QuantType,
+        router_w: &BufferView,
+        exp_bias: Option<&BufferView>,
+        x: &BufferView,
+        exp_ids: &BufferView,
+        exp_wts: &BufferView,
+        plan: &BufferView,
+        n_tok: u32,
+        d: u32,
+        n_exp: u32,
+        top_k: u32,
+        x_stride: u32,
+        w_scale: f32,
+        renorm_eps: f32,
+        ff: u32,
+        gu_ty: QuantType,
+        dn_ty: QuantType,
+        down_packed: bool,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 || n_tok > INK2_ROUTER_PLAN_FUSED_MAX_TOK {
+            return Err(MetalError::InvalidParams(format!("ink2_router_plan_fused: n_tok {n_tok}")));
+        }
+        if !matches!(router_ty, QuantType::F32 | QuantType::BF16) || n_exp as usize > INK2_MOE_PLAN_SLOTS || top_k > 16 {
+            return Err(MetalError::InvalidParams(format!(
+                "ink2_router_plan_fused: unsupported router {router_ty:?}, n_exp {n_exp}, top_k {top_k}"
+            )));
+        }
+        let nt = n_tok_bucket(n_tok);
+        let grid = [n_exp.div_ceil(8), n_tok.div_ceil(nt), 1];
+        let p = Ink2RouterPlanParams {
+            n_tok,
+            d,
+            n_exp,
+            top_k,
+            x_stride,
+            has_bias: u32::from(exp_bias.is_some()),
+            w_scale,
+            renorm_eps,
+            gu_row_tgs: moe_row_tgs(ff, d, gu_ty, top_k),
+            down_row_tgs: moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed),
+            n_groups: grid[0] * grid[1],
+            _pad: 0,
+        };
+        let pso = self.pso("ink2_router_plan_fused", router_ty, nt, false)?;
+        dispatch(
+            batch,
+            &pso,
+            &[
+                router_w,
+                x,
+                exp_bias.unwrap_or(&self.dummy),
+                &self.router_logits,
+                &self.router_sync,
+                exp_ids,
+                exp_wts,
+                plan,
+            ],
+            &p,
+            grid,
+            TPG_128,
+        );
+        Ok(())
+    }
+
     pub fn moe_plan(
         &self,
         batch: &CommandBatch<'_>,
@@ -687,9 +806,10 @@ impl Inkling2QuantKernels {
         d: u32,
         gu_ty: QuantType,
         dn_ty: QuantType,
+        down_packed: bool,
     ) -> Result<(), MetalError> {
         let gu_row_tgs = moe_row_tgs(ff, d, gu_ty, top_k);
-        let down_row_tgs = moe_row_tgs(d, ff, dn_ty, top_k);
+        let down_row_tgs = moe_down_row_tgs(d, ff, dn_ty, top_k, down_packed);
         let pso = self.pso("ink2_moe_plan", QuantType::F32, 1, false)?;
         let p = Ink2MoePlanParams {
             n_tok,
@@ -833,7 +953,8 @@ impl Inkling2QuantKernels {
             expert_stride
         };
         let ks = moe_ks(d, ff, ty, top_k);
-        let pso = self.pso("ink2_moe_down", ty, n_tok_bucket(n_tok).min(4), packed)?;
+        let name = if moe_down_x4(d, ff, ty, top_k, packed) { "ink2_moe_down_x4" } else { "ink2_moe_down" };
+        let pso = self.pso(name, ty, n_tok_bucket(n_tok).min(4), packed)?;
         let p = Ink2MoeParams {
             n_tok,
             d,

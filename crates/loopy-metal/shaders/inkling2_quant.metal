@@ -2098,6 +2098,225 @@ kernel void ink2_moe_plan(
     plan->down_dispatch = { max(1u, n_act), p.down_row_tgs, 1u, 0u };
 }
 
+// Fused decode router (`ink2_router_plan_fused`): router logits (as `ink2_router_logits`),
+// then the last threadgroup to finish runs top-k for every token (as `ink2_router_topk`) and
+// builds the MoE plan (as `ink2_moe_plan`). Probabilities cross threadgroups through relaxed
+// atomics and an arrival counter in `sync`, which the last threadgroup resets to 0.
+struct Ink2RouterPlanParams {
+    uint n_tok;
+    uint d;
+    uint n_exp;
+    uint top_k;
+    uint x_stride;
+    uint has_bias;
+    float w_scale;
+    float renorm_eps;
+    uint gu_row_tgs;
+    uint down_row_tgs;
+    uint n_groups;
+    uint _pad;
+};
+
+template <uint NT>
+inline void ink2_router_plan_body(
+    device const uchar* router_w, device const float* x, device const float* exp_bias,
+    device float* probs, device atomic_uint* sync,
+    device uint* exp_ids, device float* exp_wts, device Ink2MoePlan* plan,
+    constant Ink2RouterPlanParams& p,
+    uint2 tgpig, uint tid, uint sgid, uint lane,
+    threadgroup float* probs_tg, threadgroup float* scores_tg,
+    threadgroup float* sg_best_s, threadgroup uint* sg_best_i,
+    threadgroup uint* seen, threadgroup uint* is_last)
+{
+    // ---- phase 1: logits for 8 experts x NT tokens (ink2_router_logits_body) ----
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint e = tgpig.x * 8u + hid;
+    uint t0 = tgpig.y * NT;
+    if (e < p.n_exp && t0 < p.n_tok) {
+        uint nt = min(NT, p.n_tok - t0);
+        uint x_off[NT];
+        for (uint pt = 0u; pt < NT; ++pt) x_off[pt] = min(t0 + pt, p.n_tok - 1u) * p.x_stride;
+        float acc[NT];
+        for (uint pt = 0u; pt < NT; ++pt) acc[pt] = 0.0f;
+        if (FC_QUANT_TYPE == INK2_QT_BF16) {
+            device const ushort* row = (device const ushort*)router_w + size_t(e) * p.d;
+            if ((p.d & 63u) == 0u) {
+                for (uint k = sub * 4u; k < p.d; k += 64u) {
+                    ushort4 uv = *(device const ushort4*)(row + k);
+                    float4 wv = float4(bf16_to_float(uv.x), bf16_to_float(uv.y), bf16_to_float(uv.z), bf16_to_float(uv.w));
+                    for (uint pt = 0u; pt < NT; ++pt) {
+                        float4 xv = *(device const float4*)(x + x_off[pt] + k);
+                        acc[pt] = ink2_dot4_acc(wv, xv, acc[pt]);
+                    }
+                }
+            } else {
+                for (uint k = sub; k < p.d; k += 16u) {
+                    float wf = bf16_to_float(row[k]);
+                    for (uint pt = 0u; pt < NT; ++pt) {
+                        acc[pt] = fma(wf, x[x_off[pt] + k], acc[pt]);
+                    }
+                }
+            }
+        } else {
+            device const float* row = (device const float*)router_w + size_t(e) * p.d;
+            if ((p.d & 63u) == 0u) {
+                for (uint k = sub * 4u; k < p.d; k += 64u) {
+                    float4 wv = *(device const float4*)(row + k);
+                    for (uint pt = 0u; pt < NT; ++pt) {
+                        float4 xv = *(device const float4*)(x + x_off[pt] + k);
+                        acc[pt] = ink2_dot4_acc(wv, xv, acc[pt]);
+                    }
+                }
+            } else {
+                for (uint k = sub; k < p.d; k += 16u) {
+                    float wf = row[k];
+                    for (uint pt = 0u; pt < NT; ++pt) {
+                        acc[pt] = fma(wf, x[x_off[pt] + k], acc[pt]);
+                    }
+                }
+            }
+        }
+        for (uint pt = 0u; pt < NT; ++pt) {
+            if (pt < nt) {
+                float red = ink2_red16(acc[pt]);
+                if (sub == 0u) {
+                    atomic_store_explicit((device atomic_uint*)(probs + size_t(t0 + pt) * p.n_exp + e),
+                                          as_type<uint>(ink2_sigmoid(red)), memory_order_relaxed);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        uint prev = atomic_fetch_add_explicit(sync, 1u, memory_order_relaxed);
+        uint last = (prev == p.n_groups - 1u) ? 1u : 0u;
+        if (last != 0u) atomic_store_explicit(sync, 0u, memory_order_relaxed);
+        *is_last = last;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (*is_last == 0u) return;
+
+    // ---- phase 2: top-k per token (ink2_router_topk) ----
+    for (uint t = 0u; t < p.n_tok; ++t) {
+        device const float* pr_row = probs + size_t(t) * p.n_exp;
+        for (uint ee = tid; ee < p.n_exp; ee += 128u) {
+            float pr = as_type<float>(atomic_load_explicit((device atomic_uint*)(pr_row + ee), memory_order_relaxed));
+            probs_tg[ee] = pr;
+            scores_tg[ee] = p.has_bias != 0u ? (pr + exp_bias[ee]) : pr;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float picked_probs[16];
+        uint  picked_ids[16];
+        float sum_p = 0.0f;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            float bs = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint ee = tid; ee < p.n_exp; ee += 128u) {
+                float sc = scores_tg[ee];
+                if (sc > bs || (sc == bs && ee < bi)) {
+                    bs = sc;
+                    bi = ee;
+                }
+            }
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                float os = simd_shuffle_xor(bs, off);
+                uint oi = simd_shuffle_xor(bi, off);
+                if (os > bs || (os == bs && oi < bi)) { bs = os; bi = oi; }
+            }
+            if (lane == 0u) {
+                sg_best_s[sgid] = bs;
+                sg_best_i[sgid] = bi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float gs = -INFINITY;
+                uint gi = 0xFFFFFFFFu;
+                for (uint sgi = 0u; sgi < 4u; ++sgi) {
+                    float cs = sg_best_s[sgi];
+                    uint ci = sg_best_i[sgi];
+                    if (cs > gs || (cs == gs && ci < gi)) { gs = cs; gi = ci; }
+                }
+                picked_ids[k] = gi;
+                picked_probs[k] = probs_tg[gi];
+                sum_p += probs_tg[gi];
+                scores_tg[gi] = -INFINITY;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            float denom = sum_p + p.renorm_eps;
+            float mult = (p.w_scale != 0.0f && p.w_scale != 1.0f) ? p.w_scale : 1.0f;
+            uint base = t * p.top_k;
+            for (uint k = 0u; k < p.top_k; ++k) {
+                exp_ids[base + k] = picked_ids[k];
+                exp_wts[base + k] = (picked_probs[k] / denom) * mult;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // ---- phase 3: plan (ink2_moe_plan) ----
+    if (tid != 0u) return;
+    for (uint ee = 0u; ee < p.n_exp; ++ee) seen[ee] = 0xFFFFFFFFu;
+    uint n_act = 0u;
+    for (uint t = 0u; t < p.n_tok; ++t) {
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint eid = exp_ids[t * p.top_k + k];
+            float wt = exp_wts[t * p.top_k + k];
+            uint slot = seen[eid];
+            if (slot == 0xFFFFFFFFu) {
+                slot = n_act++;
+                seen[eid] = slot;
+                plan->active_expert_ids[slot] = eid;
+                plan->expert_tok_counts[slot] = 0u;
+            }
+            uint cnt = plan->expert_tok_counts[slot];
+            uint off = slot * INK2_MOE_PLAN_MAX_TOK + cnt;
+            plan->expert_tok_indices[off] = t;
+            plan->expert_tok_kslot[off] = k;
+            plan->expert_tok_weights[off] = wt;
+            plan->expert_tok_counts[slot] = cnt + 1u;
+        }
+    }
+    plan->num_active = n_act;
+    plan->n_tok = p.n_tok;
+    plan->top_k = p.top_k;
+    plan->gu_dispatch = { max(1u, n_act), p.gu_row_tgs, 1u, 0u };
+    plan->down_dispatch = { max(1u, n_act), p.down_row_tgs, 1u, 0u };
+}
+
+kernel void ink2_router_plan_fused(
+    device const uchar* router_w [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* exp_bias [[buffer(2)]],
+    device float* probs [[buffer(3)]],
+    device atomic_uint* sync [[buffer(4)]],
+    device uint* exp_ids [[buffer(5)]],
+    device float* exp_wts [[buffer(6)]],
+    device Ink2MoePlan* plan [[buffer(7)]],
+    constant Ink2RouterPlanParams& p [[buffer(8)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float probs_tg[INK2_MOE_PLAN_SLOTS];
+    threadgroup float scores_tg[INK2_MOE_PLAN_SLOTS];
+    threadgroup float sg_best_s[8];
+    threadgroup uint  sg_best_i[8];
+    threadgroup uint  seen[INK2_MOE_PLAN_SLOTS];
+    threadgroup uint  is_last;
+    if (FC_N_TOK == 1u) {
+        ink2_router_plan_body<1u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+    } else if (FC_N_TOK == 2u) {
+        ink2_router_plan_body<2u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+    } else {
+        ink2_router_plan_body<4u>(router_w, x, exp_bias, probs, sync, exp_ids, exp_wts, plan, p, tgpig, tid, sgid, lane, probs_tg, scores_tg, sg_best_s, sg_best_i, seen, &is_last);
+    }
+}
+
 struct Ink2MoeTile {
     uint expert_id;
     uint pair_off;
@@ -2612,6 +2831,197 @@ kernel void ink2_moe_down(
     else ink2_moe_down_body<Q, 4u>(down_exps, down_scale, moe_inter, plan, moe_partial, p, grid, part, tgpig, sgid, lane);
     INK2_SWITCH_ALL_QT(FC_QUANT_TYPE, INK2_MDN)
 #undef INK2_MDN
+}
+
+
+// ============================================================================
+// 7b. Decode MoE down with 4 lanes per row (packed NVFP4 / IQ4_NL, ks == 1)
+// ============================================================================
+// NVFP4: ink2_moe_down (ks == 1) gives each row 16 lanes; lane sub = s*4 + sg owns bytes 2sg, 2sg+1
+// of sub-block s in every block, then reduces with xor 8,4 (across s) and 2,1 (across sg). Here
+// real lane s holds the four sg chains as separate accumulators (one 8-byte weight load and four
+// float4 activation loads per block instead of sixteen small loads), runs each chain in the same
+// order and rebuilds the same tree: lane xor 2,1 for s, then (sg0 + sg2) + (sg1 + sg3) in-lane.
+template <uint NT>
+inline void ink2_moe_down_body_x4_nvfp4(
+    device const uchar* down_exps, device const float* down_scale,
+    device const float* moe_inter, device const Ink2MoePlan* plan,
+    device float* moe_partial, constant Ink2MoeParams& p,
+    uint2 tgpig, uint sgid, uint lane)
+{
+    uint slot = tgpig.x;
+    if (slot >= plan->num_active) return;
+    uint eid = plan->active_expert_ids[slot];
+    uint cnt = plan->expert_tok_counts[slot];
+    if (cnt == 0u) return;
+    uint s = lane & 3u;
+    uint row0 = tgpig.y * 32u + ((sgid * 32u + lane) >> 2);
+    if (row0 >= p.d) return;
+    device const uchar* w_exp = down_exps + size_t(eid) * p.expert_stride;
+    uint nblk = p.ff >> 6;
+    device const uchar* qrow = w_exp + size_t(row0) * (nblk * 32u) + s * 8u;
+    device const uchar* drow = w_exp + p.d_plane_stride + size_t(row0) * (nblk * 4u) + s;
+    for (uint p0 = 0u; p0 < cnt; p0 += NT) {
+        uint chunk = min(NT, cnt - p0);
+        uint slot_off[NT];
+        uint tok_id[NT];
+        uint kslot_id[NT];
+        for (uint pt = 0u; pt < NT; ++pt) {
+            if (pt < chunk) {
+                uint off = slot * INK2_MOE_PLAN_MAX_TOK + p0 + pt;
+                tok_id[pt] = plan->expert_tok_indices[off];
+                kslot_id[pt] = plan->expert_tok_kslot[off];
+                slot_off[pt] = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.ff;
+            } else {
+                slot_off[pt] = 0u;
+                tok_id[pt] = 0u;
+                kslot_id[pt] = 0u;
+            }
+        }
+        float acc[4][NT];
+        for (uint g = 0u; g < 4u; ++g) for (uint pt = 0u; pt < NT; ++pt) acc[g][pt] = 0.0f;
+        for (uint b = 0u; b < nblk; ++b) {
+            float d0 = ink2_ue4m3_to_f32(drow[b * 4u]);
+            uint2 q8 = *(device const uint2*)(qrow + b * 32u);
+            uint qw[4] = { q8.x & 0xFFFFu, q8.x >> 16, q8.y & 0xFFFFu, q8.y >> 16 };
+            uint kb = b << 6;
+            for (uint pt = 0u; pt < NT; ++pt) {
+                device const float* xt = moe_inter + slot_off[pt] + kb + s * 16u;
+                float4 a0 = *(device const float4*)(xt), a1 = *(device const float4*)(xt + 4u);
+                float4 b0 = *(device const float4*)(xt + 8u), b1 = *(device const float4*)(xt + 12u);
+                float2 x0g[4] = { a0.xy, a0.zw, a1.xy, a1.zw };
+                float2 x1g[4] = { b0.xy, b0.zw, b1.xy, b1.zw };
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint qb0 = qw[g];
+                    float2 w00 = float2(float(ink2_kvalues_mxfp4[qb0 & 0x0Fu]), float(ink2_kvalues_mxfp4[(qb0 >> 8) & 0x0Fu]));
+                    float2 w01 = float2(float(ink2_kvalues_mxfp4[(qb0 >> 4) & 0x0Fu]), float(ink2_kvalues_mxfp4[qb0 >> 12]));
+                    float2 x0 = x0g[g], x1 = x1g[g];
+                    acc[g][pt] = fma(d0, fma(w01.y, x1.y, fma(w01.x, x1.x, fma(w00.y, x0.y, w00.x * x0.x))), acc[g][pt]);
+                }
+            }
+        }
+        float res[NT];
+        for (uint pt = 0u; pt < NT; ++pt) {
+            float v[4];
+            for (uint g = 0u; g < 4u; ++g) {
+                float t = acc[g][pt];
+                t += simd_shuffle_xor(t, 2u);
+                t += simd_shuffle_xor(t, 1u);
+                v[g] = t;
+            }
+            res[pt] = (v[0] + v[2]) + (v[1] + v[3]);
+        }
+        if (s == 0u) {
+            float sv = ink2_exp_scale_val(down_scale, p.scale_mode, eid, row0, p.d);
+            for (uint pt = 0u; pt < chunk; ++pt) {
+                uint dst = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.d + row0;
+                moe_partial[dst] = res[pt] * sv;
+            }
+        }
+    }
+}
+
+// IQ4_NL: the 16-lane kernel's lane sub owns byte sub of each 16-byte block row. Real lane h holds
+// subs 4h..4h+3 and rebuilds xor 8,4 (lane xor 2,1) then 2,1 (in-lane) the same way.
+template <uint NT>
+inline void ink2_moe_down_body_x4_iq4nl(
+    device const uchar* down_exps, device const float* down_scale,
+    device const float* moe_inter, device const Ink2MoePlan* plan,
+    device float* moe_partial, constant Ink2MoeParams& p,
+    uint2 tgpig, uint sgid, uint lane)
+{
+    uint slot = tgpig.x;
+    if (slot >= plan->num_active) return;
+    uint eid = plan->active_expert_ids[slot];
+    uint cnt = plan->expert_tok_counts[slot];
+    if (cnt == 0u) return;
+    uint h = lane & 3u;
+    uint row0 = tgpig.y * 32u + ((sgid * 32u + lane) >> 2);
+    if (row0 >= p.d) return;
+    device const uchar* w_exp = down_exps + size_t(eid) * p.expert_stride;
+    uint nblk = p.ff >> 5;
+    device const uchar* qrow = w_exp + size_t(row0) * (nblk * 16u) + h * 4u;
+    device const uchar* drow = w_exp + p.d_plane_stride + size_t(row0) * (nblk * 2u);
+    for (uint p0 = 0u; p0 < cnt; p0 += NT) {
+        uint chunk = min(NT, cnt - p0);
+        uint slot_off[NT];
+        uint tok_id[NT];
+        uint kslot_id[NT];
+        for (uint pt = 0u; pt < NT; ++pt) {
+            if (pt < chunk) {
+                uint off = slot * INK2_MOE_PLAN_MAX_TOK + p0 + pt;
+                tok_id[pt] = plan->expert_tok_indices[off];
+                kslot_id[pt] = plan->expert_tok_kslot[off];
+                slot_off[pt] = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.ff;
+            } else {
+                slot_off[pt] = 0u;
+                tok_id[pt] = 0u;
+                kslot_id[pt] = 0u;
+            }
+        }
+        float acc[4][NT];
+        for (uint g = 0u; g < 4u; ++g) for (uint pt = 0u; pt < NT; ++pt) acc[g][pt] = 0.0f;
+        for (uint b = 0u; b < nblk; ++b) {
+            uint q4 = *(device const uint*)(qrow + b * 16u);
+            float dd = ink2_f16(drow + b * 2u);
+            uint kb = b << 5;
+            for (uint pt = 0u; pt < NT; ++pt) {
+                device const float* xt = moe_inter + slot_off[pt] + kb + h * 4u;
+                float4 x0 = *(device const float4*)(xt);
+                float4 x1 = *(device const float4*)(xt + 16u);
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint qb0 = (q4 >> (8u * g)) & 0xFFu;
+                    float w0lo = float(ink2_kvalues_iq4nl[qb0 & 0x0Fu]), w0hi = float(ink2_kvalues_iq4nl[qb0 >> 4]);
+                    acc[g][pt] = fma(dd, fma(w0hi, x1[g], w0lo * x0[g]), acc[g][pt]);
+                }
+            }
+        }
+        float res[NT];
+        for (uint pt = 0u; pt < NT; ++pt) {
+            float v[4];
+            for (uint g = 0u; g < 4u; ++g) {
+                float t = acc[g][pt];
+                t += simd_shuffle_xor(t, 2u);
+                t += simd_shuffle_xor(t, 1u);
+                v[g] = t;
+            }
+            res[pt] = (v[0] + v[2]) + (v[1] + v[3]);
+        }
+        if (h == 0u) {
+            float sv = ink2_exp_scale_val(down_scale, p.scale_mode, eid, row0, p.d);
+            for (uint pt = 0u; pt < chunk; ++pt) {
+                uint dst = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.d + row0;
+                moe_partial[dst] = res[pt] * sv;
+            }
+        }
+    }
+}
+
+// 32 rows per threadgroup (8 rows per simdgroup). Bit-identical to ink2_moe_down with ks == 1.
+kernel void ink2_moe_down_x4(
+    device const uchar* down_exps [[buffer(0)]],
+    device const float* down_scale [[buffer(1)]],
+    device const float* moe_inter [[buffer(2)]],
+    device const Ink2MoePlan* plan [[buffer(3)]],
+    device float* moe_partial [[buffer(4)]],
+    constant Ink2MoeParams& p [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint slot = tgpig.x;
+    if (slot >= plan->num_active) return;
+    uint cnt = plan->expert_tok_counts[slot];
+#define INK2_DX4(BODY)                                                                        \
+    if (FC_N_TOK == 1u || cnt <= 1u) BODY<1u>(down_exps, down_scale, moe_inter, plan, moe_partial, p, tgpig, sgid, lane); \
+    else if (FC_N_TOK == 2u || cnt == 2u) BODY<2u>(down_exps, down_scale, moe_inter, plan, moe_partial, p, tgpig, sgid, lane); \
+    else BODY<4u>(down_exps, down_scale, moe_inter, plan, moe_partial, p, tgpig, sgid, lane);
+    if (FC_QUANT_TYPE == INK2_QT_NVFP4) {
+        INK2_DX4(ink2_moe_down_body_x4_nvfp4)
+    } else {
+        INK2_DX4(ink2_moe_down_body_x4_iq4nl)
+    }
+#undef INK2_DX4
 }
 
 struct Ink2MoeCombineParams {

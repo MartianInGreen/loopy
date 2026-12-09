@@ -117,6 +117,71 @@ pub struct Ink2ConcatRmsParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2RowFusedParams {
+    pub n_tok: u32,
+    pub dim: u32,
+    pub has_combine: u32,
+    pub top_k: u32,
+    pub conv_k: u32,
+    pub hist_rows: u32,
+    pub hist_stride: u32,
+    pub hist_off: u32,
+    pub pos0: u32,
+    pub x_stride: u32,
+    pub resid_stride: u32,
+    pub out_stride: u32,
+    pub block_stride: u32,
+    pub conv_scale: f32,
+    pub mode: u32,
+    pub write_hist: u32,
+    pub n_queries: u32,
+    pub n_blocks: u32,
+    pub block_t_stride: u32,
+    pub mix_out_t_stride: u32,
+    pub mix_out_q_stride: u32,
+    pub mix_scale: f32,
+    pub mix_eps: f32,
+    pub has_norm: u32,
+    pub norm_out_stride: u32,
+    pub norm_eps: f32,
+    pub _pad: [u32; 2],
+    pub state_offs: [u32; INK2_MIX_MAX_STATES],
+}
+
+/// Inputs of the conv phase of [`Inkling2OpsKernels::row_fused`].
+pub struct RowFusedConv<'v> {
+    /// Conv input rows, or MoE partials (`top_k` rows of `dim` per token) when `combine_wts` is set.
+    pub x: &'v BufferView,
+    pub combine_wts: Option<&'v BufferView>,
+    pub top_k: u32,
+    pub conv_w: &'v BufferView,
+    pub resid: &'v BufferView,
+    pub hist: &'v BufferView,
+    pub out: &'v BufferView,
+    pub conv_k: u32,
+    pub hist_rows: u32,
+    pub hist_stride: u32,
+    pub hist_off: u32,
+    pub pos0: u32,
+    pub scale: f32,
+    pub mode: ConvMode,
+}
+
+/// Mix (and optional norm of query 0) phase of [`Inkling2OpsKernels::row_fused`].
+pub struct RowFusedMix<'v> {
+    pub blocks_arena: &'v BufferView,
+    /// Newest block first. With `ConvMode::StartsBlock` the first entry is the block this
+    /// dispatch pushes.
+    pub block_byte_offs: &'v [u32],
+    pub queries: &'v BufferView,
+    pub n_queries: u32,
+    pub out: &'v BufferView,
+    pub out_q_stride: u32,
+    pub norm: Option<(&'v BufferView, &'v BufferView, f32)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Ink2ConvParams {
     pub n_tok: u32,
     pub dim: u32,
@@ -673,6 +738,103 @@ impl Inkling2OpsKernels {
             batch.memory_barrier_buffers();
             self.hist_update(batch, x, hist, n_tok, dim, hist_rows, hist_stride, hist_off, pos0, x_stride)?;
         }
+        Ok(())
+    }
+
+    /// Whether `row_fused` can run a window of `n_tok` tokens (its conv history write is inline).
+    pub fn row_fused_fits(n_tok: u32, hist_rows: u32, conv_k: u32) -> bool {
+        n_tok > 0 && n_tok <= hist_rows.saturating_sub(conv_k - 1)
+    }
+
+    /// One threadgroup per token: [MoE combine] -> short conv + residual / block push ->
+    /// [depth mix -> [RMSNorm]]. Matches the standalone kernels bit for bit. Rows are
+    /// contiguous with stride `dim`; block rows use `block_t_stride = dim`.
+    pub fn row_fused(
+        &self,
+        batch: &CommandBatch<'_>,
+        conv: &RowFusedConv<'_>,
+        mix: Option<&RowFusedMix<'_>>,
+        n_tok: u32,
+        dim: u32,
+    ) -> Result<(), MetalError> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if !Self::row_fused_fits(n_tok, conv.hist_rows, conv.conv_k) || dim % 4 != 0 {
+            return Err(MetalError::InvalidParams(format!(
+                "ink2_row_fused: window {n_tok} does not fit hist_rows {} (conv_k {}) or dim {dim} % 4",
+                conv.hist_rows, conv.conv_k
+            )));
+        }
+        let mut offs = [0u32; INK2_MIX_MAX_STATES];
+        let (n_blocks, n_queries) = match mix {
+            Some(m) => {
+                if m.block_byte_offs.len() + 1 > INK2_MIX_MAX_STATES || m.n_queries as usize > INK2_MIX_MAX_Q {
+                    return Err(MetalError::InvalidParams("ink2_row_fused: mix too large".into()));
+                }
+                for (dst, &src) in offs.iter_mut().zip(m.block_byte_offs) {
+                    *dst = src;
+                }
+                (m.block_byte_offs.len() as u32, m.n_queries)
+            }
+            None => (0, 0),
+        };
+        if conv.mode == ConvMode::StartsBlock && (mix.is_none() || n_blocks == 0) {
+            return Err(MetalError::InvalidParams("ink2_row_fused: block push needs the mix block list".into()));
+        }
+        let norm = mix.and_then(|m| m.norm);
+        let pso = self.pso("ink2_row_fused", QuantType::F32, 1)?;
+        let p = Ink2RowFusedParams {
+            n_tok,
+            dim,
+            has_combine: u32::from(conv.combine_wts.is_some()),
+            top_k: conv.top_k,
+            conv_k: conv.conv_k,
+            hist_rows: conv.hist_rows,
+            hist_stride: conv.hist_stride,
+            hist_off: conv.hist_off,
+            pos0: conv.pos0,
+            x_stride: dim,
+            resid_stride: dim,
+            out_stride: dim,
+            block_stride: dim,
+            conv_scale: conv.scale,
+            mode: conv.mode as u32,
+            write_hist: 1,
+            n_queries,
+            n_blocks,
+            block_t_stride: dim,
+            mix_out_t_stride: dim,
+            mix_out_q_stride: mix.map_or(0, |m| m.out_q_stride),
+            mix_scale: 1.0 / (dim as f32).sqrt(),
+            mix_eps: 1e-6,
+            has_norm: u32::from(norm.is_some()),
+            norm_out_stride: dim,
+            norm_eps: norm.map_or(1e-6, |n| n.2),
+            _pad: [0; 2],
+            state_offs: offs,
+        };
+        let d = &self.dummy;
+        dispatch(
+            batch,
+            &pso,
+            &[
+                conv.x,
+                conv.combine_wts.unwrap_or(d),
+                conv.conv_w,
+                conv.resid,
+                conv.hist,
+                conv.out,
+                mix.map_or(d, |m| m.blocks_arena),
+                mix.map_or(d, |m| m.queries),
+                mix.map_or(d, |m| m.out),
+                norm.map_or(d, |n| n.0),
+                norm.map_or(d, |n| n.1),
+            ],
+            &p,
+            [n_tok, 1, 1],
+            TPG_256,
+        );
         Ok(())
     }
 

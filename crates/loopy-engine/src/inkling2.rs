@@ -17,11 +17,11 @@ use loopy_core::{
     INKLING2_CTRL_FFN, INKLING2_ROUTER_NORM_EPS,
 };
 use loopy_metal::inkling2_ops::{
-    ink2_attn_partial_floats, ConvMode, Inkling2OpsKernels, INK2_ATTN_SPLIT_KEYS, INK2_MAX_CONV,
+    ink2_attn_partial_floats, ConvMode, Inkling2OpsKernels, RowFusedConv, RowFusedMix, INK2_ATTN_SPLIT_KEYS, INK2_MAX_CONV,
     INK2_MAX_GQA, INK2_MIX_MAX_STATES,
 };
 use loopy_metal::inkling2_quant::{
-    Ink2Mat, Inkling2QuantKernels, INK2_LM_ROWS_PER_TG, INK2_MOE_PLAN_BYTES,
+    Ink2Mat, Inkling2QuantKernels, INK2_LM_ROWS_PER_TG, INK2_ROUTER_PLAN_FUSED_MAX_TOK, INK2_MOE_PLAN_BYTES,
     INK2_MOE_PLAN_SLOTS, INK2_MOE_PREFILL_PLAN_BYTES, INK2_MOE_TILE_BYTES,
 };
 use loopy_metal::{
@@ -406,6 +406,8 @@ pub struct MetalInkling2Engine {
     prefill_chunk: usize,
     extra_conv_hist: usize,
     moe_gv_max: u32,
+    row_fuse: bool,
+    router_fuse: bool,
     seqs: Vec<SeqState>,
     s: Inkling2Scratch,
     dspark: Option<MetalDSparkDrafter>,
@@ -504,6 +506,8 @@ impl MetalInkling2Engine {
             prefill_chunk: chunk,
             extra_conv_hist,
             moe_gv_max,
+            row_fuse: std::env::var("LOOPY_INKLING2_ROW_FUSE").map_or(true, |v| v.trim() != "0"),
+            router_fuse: std::env::var("LOOPY_INKLING2_ROUTER_FUSE").map_or(true, |v| v.trim() != "0"),
             seqs,
             s,
             dspark: None,
@@ -1043,6 +1047,7 @@ impl MetalInkling2Engine {
         let g_slice = |local_i: usize| ctrl_g.slice(local_i * cap_tok * rank * 4, n_tok * rank * 4);
         let out_slice = |local_i: usize| out.slice(local_i * out_c_stride as usize * 4, n_tok * d * 4);
 
+        stage_gate(cmd, "ctrl_down");
         if n_tok > INKLING2_METAL_MAX_WINDOW {
             let concat = self.s.ctrl_concat.as_ref().expect("loop ctrl_concat scratch");
             let mut disp = 0u32;
@@ -1123,6 +1128,7 @@ impl MetalInkling2Engine {
             }
         }
 
+        stage_gate(cmd, "ctrl_apply");
         let g_ty = lp.ctrl_gain[c0].ty;
         let g_tr = lp.ctrl_gain[c0].transposed;
         let can_fuse_apply = n_ctrls > 1
@@ -1217,6 +1223,7 @@ impl MetalInkling2Engine {
         lw: &Inkling2LayerWeights,
         x: &BufferView,
         n_tok: usize,
+        skip_combine: bool,
     ) -> Result<()> {
         let cfg = self.cfg();
         let d = cfg.hidden_size as u32;
@@ -1224,6 +1231,33 @@ impl MetalInkling2Engine {
         let n_exp = cfg.n_experts as u32;
         let top_k = cfg.n_experts_used as u32;
 
+        if n_tok as u32 <= INK2_ROUTER_PLAN_FUSED_MAX_TOK && self.router_fuse {
+            stage_gate(cmd, "moe_router");
+            self.q.router_plan_fused(
+                cmd,
+                lw.router.ty,
+                &lw.router.view,
+                lw.exp_probs_b.as_ref(),
+                x,
+                &self.s.exp_ids,
+                &self.s.exp_wts,
+                &self.s.moe_plan_dec,
+                n_tok as u32,
+                d,
+                n_exp,
+                top_k,
+                d,
+                cfg.expert_weights_scale,
+                INKLING2_ROUTER_NORM_EPS,
+                ff,
+                lw.gate_up.ty,
+                lw.down.ty,
+                lw.down.packed,
+            )?;
+            self.step(cmd, 1, "moe_router")?;
+            return self.enc_moe_experts(cmd, lw, x, n_tok, skip_combine);
+        }
+        stage_gate(cmd, "moe_router");
         self.q.router_select(
             cmd,
             lw.router.ty,
@@ -1295,6 +1329,7 @@ impl MetalInkling2Engine {
             )?;
             self.step(cmd, 5, "moe_prefill")?;
         } else {
+            stage_gate(cmd, "moe_plan");
             self.q.moe_plan(
                 cmd,
                 &self.s.exp_ids,
@@ -1307,57 +1342,81 @@ impl MetalInkling2Engine {
                 d,
                 lw.gate_up.ty,
                 lw.down.ty,
+                lw.down.packed,
             )?;
             self.step(cmd, 1, "moe_plan")?;
-            self.q.moe_gate_up(
-                cmd,
-                lw.gate_up.ty,
-                lw.gate_up.packed,
-                &lw.gate_up.view,
-                &lw.gate_up.scale,
-                x,
-                &self.s.moe_plan_dec,
-                &self.s.moe_inter,
-                n_tok as u32,
-                d,
-                ff,
-                top_k,
-                d,
-                lw.gate_up.expert_stride,
-                lw.gate_up.d_plane_stride,
-                cfg.situ_beta,
-                cfg.situ_linear_beta,
-            )?;
-            self.step(cmd, 1, "moe_gate_up")?;
-            self.q.moe_down(
-                cmd,
-                lw.down.ty,
-                lw.down.packed,
-                &lw.down.view,
-                &lw.down.scale,
-                &self.s.moe_inter,
-                &self.s.moe_plan_dec,
-                &self.s.moe_partial,
-                n_tok as u32,
-                d,
-                ff,
-                top_k,
-                lw.down.expert_stride,
-                lw.down.d_plane_stride,
-            )?;
-            self.step(cmd, 1, "moe_down")?;
-            self.q.moe_combine(
-                cmd,
-                &self.s.moe_partial,
-                &self.s.exp_wts,
-                &self.s.moe_out,
-                n_tok as u32,
-                d,
-                top_k,
-                d,
-            )?;
-            self.step(cmd, 1, "moe_combine")?;
+            return self.enc_moe_experts(cmd, lw, x, n_tok, skip_combine);
         }
+        Ok(())
+    }
+
+    /// Decode-window expert stages after the plan: gate/up, down and (unless fused away) combine.
+    fn enc_moe_experts(
+        &self,
+        cmd: &mut CommandBatch<'_>,
+        lw: &Inkling2LayerWeights,
+        x: &BufferView,
+        n_tok: usize,
+        skip_combine: bool,
+    ) -> Result<()> {
+        let cfg = self.cfg();
+        let d = cfg.hidden_size as u32;
+        let ff = cfg.expert_ff_dim as u32;
+        let top_k = cfg.n_experts_used as u32;
+        stage_gate(cmd, "moe_gate_up");
+        self.q.moe_gate_up(
+            cmd,
+            lw.gate_up.ty,
+            lw.gate_up.packed,
+            &lw.gate_up.view,
+            &lw.gate_up.scale,
+            x,
+            &self.s.moe_plan_dec,
+            &self.s.moe_inter,
+            n_tok as u32,
+            d,
+            ff,
+            top_k,
+            d,
+            lw.gate_up.expert_stride,
+            lw.gate_up.d_plane_stride,
+            cfg.situ_beta,
+            cfg.situ_linear_beta,
+        )?;
+        self.step(cmd, 1, "moe_gate_up")?;
+        stage_gate(cmd, "moe_down");
+        self.q.moe_down(
+            cmd,
+            lw.down.ty,
+            lw.down.packed,
+            &lw.down.view,
+            &lw.down.scale,
+            &self.s.moe_inter,
+            &self.s.moe_plan_dec,
+            &self.s.moe_partial,
+            n_tok as u32,
+            d,
+            ff,
+            top_k,
+            lw.down.expert_stride,
+            lw.down.d_plane_stride,
+        )?;
+        self.step(cmd, 1, "moe_down")?;
+        if skip_combine {
+            return Ok(());
+        }
+        stage_gate(cmd, "moe_combine");
+        self.q.moe_combine(
+            cmd,
+            &self.s.moe_partial,
+            &self.s.exp_wts,
+            &self.s.moe_out,
+            n_tok as u32,
+            d,
+            top_k,
+            d,
+        )?;
+        self.step(cmd, 1, "moe_combine")?;
         Ok(())
     }
 
@@ -1396,6 +1455,27 @@ impl MetalInkling2Engine {
         let mut bank_slots: Vec<usize> = Vec::new();
         let mut prelude_blocks = 0usize;
 
+        // Decode windows of one sequence fuse the single-threadgroup row kernels around each
+        // visit (`ink2_row_fused`): the attention tail (post conv + FFN mix + FFN norm) and the
+        // FFN tail (MoE combine + post conv), which is deferred into the next visit so it also
+        // runs that visit's attention mix and norm. `LOOPY_INKLING2_ROW_FUSE=0` disables it.
+        let fuse_rows = self.row_fuse
+            && !is_prefill
+            && segs.len() == 1
+            && segs[0].r0 == 0
+            && Inkling2OpsKernels::row_fused_fits(
+                n_tok as u32,
+                self.seqs[segs[0].seq].hist_rows as u32,
+                conv_k,
+            );
+        struct PendingTail {
+            conv_w: BufferView,
+            resid: BufferView,
+            out: BufferView,
+            slot: usize,
+        }
+        let mut pending_tail: Option<PendingTail> = None;
+
         for (vi, v) in self.weights.schedule().iter().enumerate() {
             let lw = &self.weights.layers[v.phys];
             let mut is_loop_reset_visit = false;
@@ -1420,6 +1500,64 @@ impl MetalInkling2Engine {
                 &cur.view
             };
 
+            let mut attn_mix_done = false;
+            let mut attn_norm_done = false;
+            if let Some(pt) = pending_tail.take() {
+                let sg = &segs[0];
+                let sq = &self.seqs[sg.seq];
+                let taps_here = capture_taps
+                    && self
+                        .dspark
+                        .as_ref()
+                        .is_some_and(|ds| ds.config().target_layers.contains(&vi));
+                let conv = RowFusedConv {
+                    x: &self.s.moe_partial,
+                    combine_wts: Some(&self.s.exp_wts),
+                    top_k: cfg.n_experts_used as u32,
+                    conv_w: &pt.conv_w,
+                    resid: &pt.resid,
+                    hist: &sq.conv[pt.slot],
+                    out: &pt.out,
+                    conv_k,
+                    hist_rows: sq.hist_rows as u32,
+                    hist_stride,
+                    hist_off: offs[3] as u32,
+                    pos0: sg.pos as u32,
+                    scale: cfg.conv_out_scale(false),
+                    mode: ConvMode::AddResid,
+                };
+                match lw.attn_res_query.as_ref() {
+                    Some(res_q) if !is_loop_reset_visit && !taps_here => {
+                        stage_gate(cmd, "ffn_tail_mix");
+                        let boffs = self.block_offs(&block_slots, 0);
+                        let n0v = self.s.normed.slice(0, n_tok * d * 4);
+                        let with_norm = lw.is_swa && !v.has_messages;
+                        let norm = if with_norm {
+                            Some((lw.attn_norm.as_ref().expect("swa attn_norm"), &n0v, cfg.rms_norm_eps))
+                        } else {
+                            None
+                        };
+                        let mix = RowFusedMix {
+                            blocks_arena: &self.s.blocks_arena,
+                            block_byte_offs: &boffs,
+                            queries: res_q,
+                            n_queries: cfg.attn_res_queries(v.phys) as u32,
+                            out: &self.s.mixed,
+                            out_q_stride: mix_slab_stride,
+                            norm,
+                        };
+                        self.o.row_fused(cmd, &conv, Some(&mix), n_tok as u32, d as u32)?;
+                        attn_mix_done = true;
+                        attn_norm_done = with_norm;
+                    }
+                    _ => {
+                        stage_gate(cmd, "ffn_tail");
+                        self.o.row_fused(cmd, &conv, None, n_tok as u32, d as u32)?;
+                        self.step(cmd, 1, "ffn_tail")?;
+                    }
+                }
+            }
+
             if capture_taps {
                 if let Some((ds, taps_buf)) = self.dspark.as_ref().zip(self.dspark_taps.as_ref()) {
                     let feat_stride = cap_tok * d;
@@ -1442,9 +1580,10 @@ impl MetalInkling2Engine {
                 }
             }
 
+            stage_gate(cmd, "attn_mix");
             // 1. Attention residual mix (+ loop messages when v.has_messages).
-            let mut mix_disp = 0u32;
-            if let Some(ref res_q) = lw.attn_res_query {
+            let mut mix_disp = u32::from(attn_mix_done);
+            if let Some(res_q) = lw.attn_res_query.as_ref().filter(|_| !attn_mix_done) {
                 let boffs = self.block_offs(&block_slots, 0);
                 let nq = cfg.attn_res_queries(v.phys) as u32;
                 self.o.mix(
@@ -1522,12 +1661,15 @@ impl MetalInkling2Engine {
                     n_tok,
                 )?;
                 (n0.clone(), n1.clone(), n2.clone(), false)
+            } else if lw.is_swa && attn_norm_done {
+                (n0.clone(), n0.clone(), n0.clone(), true)
             } else if lw.is_swa {
                 let raw0 = if lw.attn_res_query.is_some() {
                     self.s.mixed.slice(0, n_tok * d * 4)
                 } else {
                     inp_sa.clone()
                 };
+                stage_gate(cmd, "attn_norm");
                 let w = lw.attn_norm.as_ref().expect("swa attn_norm");
                 self.o.rms_norm(
                     cmd,
@@ -1559,6 +1701,7 @@ impl MetalInkling2Engine {
                 } else {
                     inp_sa.clone()
                 };
+                stage_gate(cmd, "attn_norm");
                 self.o.rms_norm(cmd, &r0, Some(&nw.slice(0, d * 4)), &n0, d as u32, n_tok as u32, d as u32, d as u32, cfg.rms_norm_eps)?;
                 self.o.rms_norm(cmd, &r1, Some(&nw.slice(d * 4, d * 4)), &n1, d as u32, n_tok as u32, d as u32, d as u32, cfg.rms_norm_eps)?;
                 self.o.rms_norm(cmd, &r2, Some(&nw.slice(2 * d * 4, d * 4)), &n2, d as u32, n_tok as u32, d as u32, d as u32, cfg.rms_norm_eps)?;
@@ -1566,6 +1709,7 @@ impl MetalInkling2Engine {
                 (n0.clone(), n1.clone(), n2.clone(), false)
             };
 
+            stage_gate(cmd, "qkv_proj");
             // 3. QKV, gate, rel, sink, dynamic conv projections.
             let proj_disp = if shared_qkv {
                 let mut list = vec![
@@ -1608,6 +1752,7 @@ impl MetalInkling2Engine {
             };
             self.step(cmd, proj_disp, "qkv_proj")?;
 
+            stage_gate(cmd, "attn_prep");
             // 4. Attention prep (clips, dynamic short conv, KV append).
             let slot = v.slot;
             let k_scale = cfg.conv_out_scale(!lw.is_swa);
@@ -1663,6 +1808,7 @@ impl MetalInkling2Engine {
             }
             self.step(cmd, segs.len() as u32, "attn_prep")?;
 
+            stage_gate(cmd, "attention");
             // 5. Attention + sigmoid output gate.
             let part_row_bytes = self.s.max_attn_splits * nh * (hd + 2) * 4;
             let mut attn_disp = 0u32;
@@ -1755,6 +1901,7 @@ impl MetalInkling2Engine {
             }
             self.step(cmd, attn_disp, "attention")?;
 
+            stage_gate(cmd, "attn_wo");
             // 6. Output projection.
             let o_disp = self.enc_proj(
                 cmd,
@@ -1765,6 +1912,7 @@ impl MetalInkling2Engine {
             )?;
             self.step(cmd, o_disp, "attn_wo")?;
 
+            stage_gate(cmd, "attn_post_conv");
             // 7. Post-attention short conv + residual / new block push.
             let post_scale = cfg.conv_out_scale(false);
             let new_blk_slot = if v.starts_block {
@@ -1784,125 +1932,219 @@ impl MetalInkling2Engine {
             } else {
                 ConvMode::AddResid
             };
-            for sg in segs {
+            if fuse_rows {
+                stage_gate(cmd, "attn_tail");
+                let sg = &segs[0];
                 let sq = &self.seqs[sg.seq];
-                let rx = self.s.attn_proj.slice(sg.r0 * d * 4, sg.len * d * 4);
-                let rr = inp_sa.slice(sg.r0 * d * 4, sg.len * d * 4);
-                let ro = alt.view.slice(sg.r0 * d * 4, sg.len * d * 4);
-                let bo = new_blk_slot.map(|si| {
-                    self.s.blocks_arena.slice((si * cap_tok + sg.r0) * d * 4, sg.len * d * 4)
-                });
-                self.o.short_conv_resid(
-                    cmd,
-                    &rx,
-                    &lw.attn_post_conv,
-                    Some(&rr),
-                    &sq.conv[slot],
-                    &ro,
-                    bo.as_ref(),
-                    None,
-                    sg.len as u32,
-                    d as u32,
+                if let Some(si) = new_blk_slot {
+                    block_slots.push(si);
+                }
+                let boffs = self.block_offs(&block_slots, 0);
+                let rx = self.s.attn_proj.slice(0, n_tok * d * 4);
+                let rr = inp_sa.slice(0, n_tok * d * 4);
+                let ro = alt.view.slice(0, n_tok * d * 4);
+                let conv = RowFusedConv {
+                    x: &rx,
+                    combine_wts: None,
+                    top_k: 0,
+                    conv_w: &lw.attn_post_conv,
+                    resid: &rr,
+                    hist: &sq.conv[slot],
+                    out: &ro,
                     conv_k,
-                    sq.hist_rows as u32,
+                    hist_rows: sq.hist_rows as u32,
                     hist_stride,
-                    offs[2] as u32,
-                    sg.pos as u32,
-                    d as u32,
-                    d as u32,
-                    d as u32,
-                    d as u32,
-                    post_scale,
+                    hist_off: offs[2] as u32,
+                    pos0: sg.pos as u32,
+                    scale: post_scale,
                     mode,
-                )?;
-            }
-            if let Some(si) = new_blk_slot {
-                block_slots.push(si);
-            }
-            self.step(cmd, segs.len() as u32, "attn_post_conv")?;
-
-            // 8. FFN mix + optional controller + FFN RMSNorm.
-            let boffs = self.block_offs(&block_slots, 0);
-            self.o.mix(
-                cmd,
-                &self.s.blocks_arena,
-                &boffs,
-                &alt.view,
-                &lw.ffn_res_query,
-                &self.s.mixed,
-                n_tok as u32,
-                d as u32,
-                1,
-                block_t_stride,
-                d as u32,
-                d as u32,
-                mix_slab_stride,
-            )?;
-            self.step(cmd, 1, "ffn_mix")?;
-
-            let mix0 = self.s.mixed.slice(0, n_tok * d * 4);
-            if v.has_messages {
-                self.enc_controllers(
-                    cmd,
-                    v.phys - cfg.loop_start,
-                    INKLING2_CTRL_FFN..(INKLING2_CTRL_FFN + 1),
-                    &mix0,
-                    0,
-                    &lw.ffn_norm,
-                    0,
-                    &n0,
-                    0,
-                    n_tok,
-                )?;
+                };
+                let with_norm = !v.has_messages;
+                let norm = if with_norm { Some((&lw.ffn_norm, &n0, cfg.rms_norm_eps)) } else { None };
+                let mix = RowFusedMix {
+                    blocks_arena: &self.s.blocks_arena,
+                    block_byte_offs: &boffs,
+                    queries: &lw.ffn_res_query,
+                    n_queries: 1,
+                    out: &self.s.mixed,
+                    out_q_stride: mix_slab_stride,
+                    norm,
+                };
+                self.o.row_fused(cmd, &conv, Some(&mix), n_tok as u32, d as u32)?;
+                self.step(cmd, 1, "attn_tail")?;
+                if v.has_messages {
+                    let mix0 = self.s.mixed.slice(0, n_tok * d * 4);
+                    self.enc_controllers(
+                        cmd,
+                        v.phys - cfg.loop_start,
+                        INKLING2_CTRL_FFN..(INKLING2_CTRL_FFN + 1),
+                        &mix0,
+                        0,
+                        &lw.ffn_norm,
+                        0,
+                        &n0,
+                        0,
+                        n_tok,
+                    )?;
+                }
             } else {
-                self.o.rms_norm(
+                for sg in segs {
+                    let sq = &self.seqs[sg.seq];
+                    let rx = self.s.attn_proj.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    let rr = inp_sa.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    let ro = alt.view.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    let bo = new_blk_slot.map(|si| {
+                        self.s.blocks_arena.slice((si * cap_tok + sg.r0) * d * 4, sg.len * d * 4)
+                    });
+                    self.o.short_conv_resid(
+                        cmd,
+                        &rx,
+                        &lw.attn_post_conv,
+                        Some(&rr),
+                        &sq.conv[slot],
+                        &ro,
+                        bo.as_ref(),
+                        None,
+                        sg.len as u32,
+                        d as u32,
+                        conv_k,
+                        sq.hist_rows as u32,
+                        hist_stride,
+                        offs[2] as u32,
+                        sg.pos as u32,
+                        d as u32,
+                        d as u32,
+                        d as u32,
+                        d as u32,
+                        post_scale,
+                        mode,
+                    )?;
+                }
+                if let Some(si) = new_blk_slot {
+                    block_slots.push(si);
+                }
+                self.step(cmd, segs.len() as u32, "attn_post_conv")?;
+
+                stage_gate(cmd, "ffn_mix");
+                // 8. FFN mix + optional controller + FFN RMSNorm.
+                let boffs = self.block_offs(&block_slots, 0);
+                self.o.mix(
                     cmd,
-                    &mix0,
-                    Some(&lw.ffn_norm),
-                    &n0,
-                    d as u32,
+                    &self.s.blocks_arena,
+                    &boffs,
+                    &alt.view,
+                    &lw.ffn_res_query,
+                    &self.s.mixed,
                     n_tok as u32,
                     d as u32,
+                    1,
+                    block_t_stride,
                     d as u32,
-                    cfg.rms_norm_eps,
+                    d as u32,
+                    mix_slab_stride,
                 )?;
-                self.step(cmd, 1, "ffn_norm")?;
+                self.step(cmd, 1, "ffn_mix")?;
+
+                stage_gate(cmd, "ffn_norm");
+                let mix0 = self.s.mixed.slice(0, n_tok * d * 4);
+                if v.has_messages {
+                    self.enc_controllers(
+                        cmd,
+                        v.phys - cfg.loop_start,
+                        INKLING2_CTRL_FFN..(INKLING2_CTRL_FFN + 1),
+                        &mix0,
+                        0,
+                        &lw.ffn_norm,
+                        0,
+                        &n0,
+                        0,
+                        n_tok,
+                    )?;
+                } else {
+                    self.o.rms_norm(
+                        cmd,
+                        &mix0,
+                        Some(&lw.ffn_norm),
+                        &n0,
+                        d as u32,
+                        n_tok as u32,
+                        d as u32,
+                        d as u32,
+                        cfg.rms_norm_eps,
+                    )?;
+                    self.step(cmd, 1, "ffn_norm")?;
+                }
             }
 
             // 9. Routed MoE.
-            self.enc_moe(cmd, lw, &n0, n_tok)?;
+            self.enc_moe(cmd, lw, &n0, n_tok, fuse_rows)?;
 
-            // 10. Post-FFN short conv + residual into `cur`.
-            for sg in segs {
-                let sq = &self.seqs[sg.seq];
-                let rx = self.s.moe_out.slice(sg.r0 * d * 4, sg.len * d * 4);
-                let rr = alt.view.slice(sg.r0 * d * 4, sg.len * d * 4);
-                let ro = cur.view.slice(sg.r0 * d * 4, sg.len * d * 4);
-                self.o.short_conv_resid(
-                    cmd,
-                    &rx,
-                    &lw.ffn_post_conv,
-                    Some(&rr),
-                    &sq.conv[slot],
-                    &ro,
-                    None,
-                    None,
-                    sg.len as u32,
-                    d as u32,
-                    conv_k,
-                    sq.hist_rows as u32,
-                    hist_stride,
-                    offs[3] as u32,
-                    sg.pos as u32,
-                    d as u32,
-                    d as u32,
-                    d as u32,
-                    0,
-                    post_scale,
-                    ConvMode::AddResid,
-                )?;
+            stage_gate(cmd, "ffn_post_conv");
+            if fuse_rows {
+                // 10. Deferred: MoE combine + post-FFN conv run fused at the next visit (or below).
+                pending_tail = Some(PendingTail {
+                    conv_w: lw.ffn_post_conv.clone(),
+                    resid: alt.view.slice(0, n_tok * d * 4),
+                    out: cur.view.slice(0, n_tok * d * 4),
+                    slot,
+                });
+            } else {
+                // 10. Post-FFN short conv + residual into `cur`.
+                for sg in segs {
+                    let sq = &self.seqs[sg.seq];
+                    let rx = self.s.moe_out.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    let rr = alt.view.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    let ro = cur.view.slice(sg.r0 * d * 4, sg.len * d * 4);
+                    self.o.short_conv_resid(
+                        cmd,
+                        &rx,
+                        &lw.ffn_post_conv,
+                        Some(&rr),
+                        &sq.conv[slot],
+                        &ro,
+                        None,
+                        None,
+                        sg.len as u32,
+                        d as u32,
+                        conv_k,
+                        sq.hist_rows as u32,
+                        hist_stride,
+                        offs[3] as u32,
+                        sg.pos as u32,
+                        d as u32,
+                        d as u32,
+                        d as u32,
+                        0,
+                        post_scale,
+                        ConvMode::AddResid,
+                    )?;
+                }
+                self.step(cmd, segs.len() as u32, "ffn_post_conv")?;
             }
-            self.step(cmd, segs.len() as u32, "ffn_post_conv")?;
+        }
+
+        if let Some(pt) = pending_tail.take() {
+            let sg = &segs[0];
+            let sq = &self.seqs[sg.seq];
+            stage_gate(cmd, "ffn_tail");
+            let conv = RowFusedConv {
+                x: &self.s.moe_partial,
+                combine_wts: Some(&self.s.exp_wts),
+                top_k: cfg.n_experts_used as u32,
+                conv_w: &pt.conv_w,
+                resid: &pt.resid,
+                hist: &sq.conv[pt.slot],
+                out: &pt.out,
+                conv_k,
+                hist_rows: sq.hist_rows as u32,
+                hist_stride,
+                hist_off: offs[3] as u32,
+                pos0: sg.pos as u32,
+                scale: cfg.conv_out_scale(false),
+                mode: ConvMode::AddResid,
+            };
+            self.o.row_fused(cmd, &conv, None, n_tok as u32, d as u32)?;
+            self.step(cmd, 1, "ffn_tail")?;
         }
 
         Ok((block_slots, cur.view))
@@ -2700,12 +2942,42 @@ fn record_step(
     stage: &str,
 ) -> Result<()> {
     dispatches.set(dispatches.get() + n_disp);
+    cmd.set_suppress(false);
     if profiling {
         cmd.end_stage(stage)?;
-    } else {
+    } else if !timing_knobs().no_barrier {
         cmd.memory_barrier_buffers();
     }
     Ok(())
+}
+
+/// Timing-only experiment knobs; both make results wrong.
+/// `LOOPY_INKLING2_TIMING_NOBAR=1` drops the barrier between stages.
+/// `LOOPY_INKLING2_TIMING_SKIP=moe_down,attention` drops the dispatches of the named stages.
+struct TimingKnobs {
+    no_barrier: bool,
+    skip: Vec<String>,
+}
+
+fn timing_knobs() -> &'static TimingKnobs {
+    static K: std::sync::OnceLock<TimingKnobs> = std::sync::OnceLock::new();
+    K.get_or_init(|| TimingKnobs {
+        no_barrier: env_flag("LOOPY_INKLING2_TIMING_NOBAR"),
+        skip: std::env::var("LOOPY_INKLING2_TIMING_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    })
+}
+
+/// Marks the start of a named stage for `LOOPY_INKLING2_TIMING_SKIP`.
+fn stage_gate(cmd: &CommandBatch<'_>, stage: &str) {
+    let k = timing_knobs();
+    if !k.skip.is_empty() && k.skip.iter().any(|t| t == stage) {
+        cmd.set_suppress(true);
+    }
 }
 
 fn argmax(v: &[f32]) -> u32 {
