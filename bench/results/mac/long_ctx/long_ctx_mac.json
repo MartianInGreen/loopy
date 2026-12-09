@@ -8,8 +8,8 @@
    "mode": "off",
    "prompt_id": "ctx_12k",
    "prompt_tokens": 12330,
-   "prefill_ms": 43381.1,
-   "decode_tok_s": 26.9,
+   "prefill_ms": 43001.8,
+   "decode_tok_s": 31.29,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -142,15 +142,16 @@
     82
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 26.9
   },
   {
    "model": "inkling2",
    "mode": "off",
    "prompt_id": "ctx_24k",
    "prompt_tokens": 25175,
-   "prefill_ms": 94973.2,
-   "decode_tok_s": 23.67,
+   "prefill_ms": 94964.4,
+   "decode_tok_s": 29.51,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -283,15 +284,16 @@
     153522
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 23.67
   },
   {
    "model": "inkling2",
    "mode": "off",
    "prompt_id": "ctx_55k",
    "prompt_tokens": 57199,
-   "prefill_ms": 255757.8,
-   "decode_tok_s": 18.19,
+   "prefill_ms": 255559.7,
+   "decode_tok_s": 25.51,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -424,15 +426,16 @@
     153739
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 18.19
   },
   {
    "model": "inkling2",
    "mode": "dspark",
    "prompt_id": "ctx_12k",
    "prompt_tokens": 12330,
-   "prefill_ms": 43133.5,
-   "decode_tok_s": 31.15,
+   "prefill_ms": 43106.6,
+   "decode_tok_s": 37.93,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -565,15 +568,16 @@
     82
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 31.15
   },
   {
    "model": "inkling2",
    "mode": "dspark",
    "prompt_id": "ctx_24k",
    "prompt_tokens": 25175,
-   "prefill_ms": 95188.3,
-   "decode_tok_s": 26.68,
+   "prefill_ms": 95107.8,
+   "decode_tok_s": 35.91,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -706,15 +710,16 @@
     153522
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 26.68
   },
   {
    "model": "inkling2",
    "mode": "dspark",
    "prompt_id": "ctx_55k",
    "prompt_tokens": 57199,
-   "prefill_ms": 256417.4,
-   "decode_tok_s": 19.07,
+   "prefill_ms": 256135.5,
+   "decode_tok_s": 30.11,
    "generated_tokens": 128,
    "token_ids": [
     200001,
@@ -847,7 +852,8 @@
     153739
    ],
    "qwen4_kv_cap": null,
-   "prefill_chunk": null
+   "prefill_chunk": null,
+   "decode_tok_s_before_075063a": 19.07
   },
   {
    "model": "qwen4",

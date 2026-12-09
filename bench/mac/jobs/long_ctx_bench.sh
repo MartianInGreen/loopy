@@ -3,6 +3,7 @@
 # plain and with MTP, on prompts of about 12K, 24K and 55K tokens built by long_ctx_prompts.py.
 # QWEN_KV_CAP sets the Qwen4 context size (default 28672). On the 16 GB VM 46080 fits with MTP;
 # 59392 fits only plain decode with LOOPY_QWEN4_PREFILL_CHUNK=1024. 81920 runs out of GPU memory.
+# LONG_CTX_MODELS picks the models (default "inkling2 qwen4").
 # Usage: long_ctx_bench.sh [out_dir] [targets...]
 set -uo pipefail
 source "$HOME/.cargo/env"
@@ -36,9 +37,14 @@ except Exception as e:
     print("  parse failed:", e)
 PY
 }
-run inkling2_off   "$INK"  off --prompts-json "$out/long_ctx_inkling2.json"
-run inkling2_dspark "$INK" mtp --assistant "$ASSIST" --prompts-json "$out/long_ctx_inkling2.json"
-LOOPY_QWEN4_KV_CAP=${QWEN_KV_CAP:-28672} LOOPY_BENCH_WARM=1 run qwen4_off "$QWEN" off --prompts-json "$out/long_ctx_qwen4.json"
-LOOPY_QWEN4_KV_CAP=${QWEN_KV_CAP:-28672} LOOPY_BENCH_WARM=1 run qwen4_mtp "$QWEN" mtp --prompts-json "$out/long_ctx_qwen4.json"
+models="${LONG_CTX_MODELS:-inkling2 qwen4}"
+if [[ " $models " == *" inkling2 "* ]]; then
+  run inkling2_off   "$INK"  off --prompts-json "$out/long_ctx_inkling2.json"
+  run inkling2_dspark "$INK" mtp --assistant "$ASSIST" --prompts-json "$out/long_ctx_inkling2.json"
+fi
+if [[ " $models " == *" qwen4 "* ]]; then
+  LOOPY_QWEN4_KV_CAP=${QWEN_KV_CAP:-28672} LOOPY_BENCH_WARM=1 run qwen4_off "$QWEN" off --prompts-json "$out/long_ctx_qwen4.json"
+  LOOPY_QWEN4_KV_CAP=${QWEN_KV_CAP:-28672} LOOPY_BENCH_WARM=1 run qwen4_mtp "$QWEN" mtp --prompts-json "$out/long_ctx_qwen4.json"
+fi
 echo "end $(date)  swap=$(sysctl -n vm.swapusage)"
 echo LONG_CTX_DONE
