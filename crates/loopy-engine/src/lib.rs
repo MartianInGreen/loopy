@@ -12,6 +12,8 @@ pub mod gemma4;
 #[cfg(target_os = "macos")]
 pub mod kv_cache;
 #[cfg(target_os = "macos")]
+pub mod kv_offload;
+#[cfg(target_os = "macos")]
 pub mod weights;
 #[cfg(target_os = "macos")]
 pub mod inkling2;
@@ -55,6 +57,8 @@ pub use inkling2_batch::BatchInkling2Engine;
 pub use inkling2_dspark::{DSparkWeights, MetalDSparkDrafter};
 #[cfg(target_os = "macos")]
 pub use inkling2_weights::Inkling2Weights;
+#[cfg(target_os = "macos")]
+pub use kv_offload::{KvOffloadStats, KvOffloadTarget};
 #[cfg(target_os = "macos")]
 pub use qwen4::MetalQwen4Engine;
 #[cfg(target_os = "macos")]

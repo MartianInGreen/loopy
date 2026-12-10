@@ -428,6 +428,7 @@ dependencies = [
  "loopy-cuda",
  "loopy-gguf",
  "loopy-metal",
+ "memmap2",
  "serde",
  "serde_json",
  "thiserror",

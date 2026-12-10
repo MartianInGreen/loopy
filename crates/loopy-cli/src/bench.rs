@@ -78,6 +78,10 @@ pub struct BenchArgs {
     #[arg(long)]
     pub fp16_acc: bool,
 
+    /// Qwen4 single-stream context size in tokens, prompt plus output (default 8192).
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
+
     /// Run parallel batched throughput benchmarks for one or more batch sizes (e.g. --batch 8 or --batch 4,8,16).
     #[arg(long, alias = "parallel", value_delimiter = ',')]
     pub batch: Vec<usize>,
@@ -712,6 +716,7 @@ fn execute_qwen4_bench(
             &args.model,
             args.fp16_acc,
             args.profile,
+            args.ctx_size,
             &args.runtime_opts,
         )?;
         model_load_ms = rt.model_load_ms;

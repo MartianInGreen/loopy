@@ -37,6 +37,22 @@ pub struct RuntimeOpts {
     /// Dynamic shortlist vocabulary size for fast MTP drafting (0 disables shortlist).
     #[arg(long, default_value_t = DEFAULT_SHORTLIST_SIZE)]
     pub draft_shortlist: usize,
+
+    /// Keep Qwen4's attention K/V cache out of GPU memory (Metal, single stream). With no value
+    /// the cache lives in pageable host memory; with a directory it lives in a temporary file
+    /// there. Decode is slower, and a long context no longer has to fit beside the weights.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "memory")]
+    pub kv_offload: Option<String>,
+}
+
+impl RuntimeOpts {
+    /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
+    pub fn reject_kv_offload(&self, engine: &str) -> anyhow::Result<()> {
+        if self.kv_offload.is_some() {
+            anyhow::bail!("--kv-offload is for single-stream Qwen4 on Metal, not {engine}");
+        }
+        Ok(())
+    }
 }
 
 impl Default for RuntimeOpts {
@@ -45,6 +61,7 @@ impl Default for RuntimeOpts {
             no_pack: false,
             draft_conf: DEFAULT_MTP_DRAFT_CONF,
             draft_shortlist: DEFAULT_SHORTLIST_SIZE,
+            kv_offload: None,
         }
     }
 }
@@ -94,6 +111,7 @@ impl LoadedRuntime {
         profile: bool,
         opts: &RuntimeOpts,
     ) -> anyhow::Result<Self> {
+        opts.reject_kv_offload("Gemma 4")?;
         let t0 = Instant::now();
         let lw = open_weights(model_path, opts.no_pack)?;
         let device = lw.weights.device().clone();
@@ -182,20 +200,32 @@ pub struct LoadedQwen4Runtime {
 }
 
 impl LoadedQwen4Runtime {
-    pub fn load(model_path: &Path, fp16_acc: bool, profile: bool, opts: &RuntimeOpts) -> anyhow::Result<Self> {
+    /// `ctx_size` is the single-stream context in positions. `None` reads `LOOPY_QWEN4_KV_CAP`
+    /// and falls back to 8192.
+    pub fn load(
+        model_path: &Path,
+        fp16_acc: bool,
+        profile: bool,
+        ctx_size: Option<usize>,
+        opts: &RuntimeOpts,
+    ) -> anyhow::Result<Self> {
         let t0 = Instant::now();
         let device = Device::system_default()?;
         let weights = Arc::new(Qwen4Weights::load_from_gguf(device, model_path)?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
-        // `LOOPY_QWEN4_KV_CAP` sets the single-stream context size (default 8192 positions).
-        let kv_cap = std::env::var("LOOPY_QWEN4_KV_CAP")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let kv_cap = ctx_size
+            .or_else(|| std::env::var("LOOPY_QWEN4_KV_CAP").ok().and_then(|v| v.trim().parse::<usize>().ok()))
             .unwrap_or(EngineConfig::default().initial_full_kv_capacity);
+        #[cfg(not(target_os = "macos"))]
+        if opts.kv_offload.is_some() {
+            anyhow::bail!("--kv-offload needs the Metal engine (macOS)");
+        }
         let engine_cfg = EngineConfig {
             fp16_acc,
             profile,
             initial_full_kv_capacity: kv_cap,
+            #[cfg(target_os = "macos")]
+            kv_offload: opts.kv_offload.as_deref().and_then(loopy_engine::KvOffloadTarget::parse),
             ..EngineConfig::default()
         };
         let engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
@@ -249,6 +279,7 @@ impl LoadedInkling2Runtime {
         profile: bool,
         opts: &RuntimeOpts,
     ) -> anyhow::Result<Self> {
+        opts.reject_kv_offload("Inkling 2 (its attention reads the whole cache every token)")?;
         let t0 = Instant::now();
         let device = Device::system_default()?;
         let weights = if opts.no_pack {

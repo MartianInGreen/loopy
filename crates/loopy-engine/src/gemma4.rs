@@ -34,6 +34,8 @@ pub struct EngineConfig {
     pub swa_slack: usize,
     pub max_batch_tokens: usize,
     pub default_chunk_size: usize,
+    /// Keep attention K/V rows in a host store instead of GPU memory (single-stream Qwen4 only).
+    pub kv_offload: Option<crate::kv_offload::KvOffloadTarget>,
 }
 
 impl Default for EngineConfig {
@@ -47,6 +49,7 @@ impl Default for EngineConfig {
             swa_slack: DEFAULT_SWA_SLACK,
             max_batch_tokens: 512,
             default_chunk_size: 256,
+            kv_offload: None,
         }
     }
 }

@@ -95,6 +95,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub dump_tokens_json: Option<PathBuf>,
 
+    /// Qwen4 context size in tokens, prompt plus output (default 8192).
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
+
     #[command(flatten)]
     pub runtime_opts: RuntimeOpts,
 }
@@ -287,6 +291,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
         &args.model,
         args.fp16_acc,
         args.profile,
+        args.ctx_size,
         &args.runtime_opts,
     )?;
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(

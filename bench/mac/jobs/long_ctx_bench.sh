@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Decode speed at long context on the Mac mini: Inkling 2 Mini plain and with DSpark, Qwen4 IQ2_XS
 # plain and with MTP, on prompts of about 12K, 24K and 55K tokens built by long_ctx_prompts.py.
-# QWEN_KV_CAP sets the Qwen4 context size (default 28672). On the 16 GB VM 46080 fits with MTP;
-# 59392 fits only plain decode with LOOPY_QWEN4_PREFILL_CHUNK=1024. 81920 runs out of GPU memory.
+# QWEN_KV_CAP sets the Qwen4 context size (default 28672). On the 16 GB VM 59392 fits with MTP
+# and 75776 fits plain decode; 88064 runs out of GPU memory. Past that, LOOPY_QWEN4_KV_OFFLOAD
+# (or --kv-offload) keeps the K/V rows out of GPU memory: see qwen4_offload_check.sh.
 # LONG_CTX_MODELS picks the models (default "inkling2 qwen4").
 # Usage: long_ctx_bench.sh [out_dir] [targets...]
 set -uo pipefail

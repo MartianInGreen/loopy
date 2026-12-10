@@ -1223,6 +1223,16 @@ fn qsa_prep_matches_cpu_and_is_token_invariant() {
     let kp: Vec<f32> = read(&st.k_pool, cap / 4 * 128);
     bits_eq("k_pool windows vs single", &kp, &read::<f32>(&st1.k_pool, cap / 4 * 128));
 
+    // `k_raw` as a ring of 12 rows (the widest window is 8, plus a block): positions wrap
+    // around it twice, and the pooled keys must not change.
+    let ring = QsaState { k_raw: c.zeros(12 * 128 * 4), ..QsaState::new(&c, cap) };
+    let mut start = 0usize;
+    for &t in &[1usize, 2, 5, 7, 8] {
+        qsa_prep_call(&c, &ring, &nb, &invf, &qg[start * 8192..(start + t) * 8192], &k[start * 512..(start + t) * 512], &v[start * 512..(start + t) * 512], &ik[start * 128..(start + t) * 128], start, t, cap);
+        start += t;
+    }
+    bits_eq("k_pool with a k_raw ring", &kp, &read::<f32>(&ring.k_pool, cap / 4 * 128));
+
     // Against the CPU.
     let vc: Vec<u16> = read(&st.vc, 2 * cap * 256);
     let kr: Vec<f32> = read(&st.k_raw, cap * 128);
@@ -1826,6 +1836,50 @@ fn qsa_fused_matches_unfused_bits() {
             }
         }
     }
+}
+
+/// A sparse call dispatches at most the splits a token's keys can fill. The splits it no longer
+/// dispatches had no keys, so the output keeps its bits.
+#[test]
+fn qsa_attn_split_cap_keeps_bits() {
+    let mut c = ctx();
+    let mut rng = Lcg::new(41);
+    let cap = 4096usize;
+    let shape = qsa_shape(cap as u32);
+    let (start, n_tok) = (3001usize, 3usize);
+    let (st, _, _) = random_kv(&c, &mut rng, cap, start + n_tok);
+    let stride = shape.sel_stride();
+    let mut sel = vec![0u32; n_tok * stride];
+    for t in 0..n_tok {
+        let l = start + t + 1;
+        let blocks = l / 4;
+        // 512 of the complete blocks, ascending, leaving out every fourth.
+        let mut ids: Vec<u32> = (0..blocks as u32).filter(|b| b % 4 != (t as u32) % 4).collect();
+        ids.truncate(512);
+        assert_eq!(ids.len(), 512);
+        let row = &mut sel[t * stride..(t + 1) * stride];
+        row[0] = 512;
+        row[1] = (blocks * 4) as u32;
+        row[2] = (l - blocks * 4) as u32;
+        row[4..4 + 512].copy_from_slice(&ids);
+    }
+    let selb = c.up(&sel);
+    let q = c.up(&rng.gauss(n_tok * 4096, 1.0));
+    let qg = c.up(&rng.gauss(n_tok * 8192, 1.5));
+    let mut outs = Vec::new();
+    for cap_on in [false, true] {
+        c.ops.attn_split_cap = cap_on;
+        let splits = c.ops.attn_call_splits(&shape, start as u32, n_tok as u32, true, Q4O_ATTN_SPLIT_KEYS) as usize;
+        assert_eq!(splits, if cap_on { 17 } else { 24 });
+        let part = c.zeros(q4o_attn_partial_floats(n_tok, splits, 16) * 4);
+        let out = c.zeros(n_tok * 4096 * 4);
+        c.run(|cmd| {
+            c.ops.qsa_attn(cmd, &QsaAttnBufs { qsa_q: &q, qsa_qg: &qg, k_cache: &st.kc, v_cache: &st.vc, sel: &selb, part: &part, attn_out: &out }, &shape, start as u32, n_tok as u32, true, Q4O_ATTN_SPLIT_KEYS)
+        });
+        outs.push(read::<f32>(&out, n_tok * 4096));
+    }
+    assert!(outs[0].iter().any(|x| *x != 0.0));
+    bits_eq("split cap on vs off", &outs[1], &outs[0]);
 }
 
 // ---------------------------------------------------------------------------

@@ -379,6 +379,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
     if arch == ModelArch::Inkling2 {
         anyhow::bail!(crate::common::INKLING2_METAL_WIP_MSG);
     }
+    args.runtime_opts.reject_kv_offload("the server")?;
     let metrics = Arc::new(ServerMetrics::new());
 
     let (tokenizer, backend, max_batch, spec_name): (Arc<Tokenizer>, ServeBackend, usize, String) =

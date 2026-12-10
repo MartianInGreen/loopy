@@ -311,6 +311,34 @@ impl<'a> CommandBatch<'a> {
         Ok(())
     }
 
+    /// Commits what is encoded so far, waits for the GPU and starts a new command buffer, so the
+    /// CPU can read or write buffers in the middle of a batch. The caller sees one batch.
+    /// `spin` polls the status for up to 5 ms before sleeping, which skips the wake-up delay of
+    /// `waitUntilCompleted` when the wait is short.
+    pub fn sync_point(&mut self, label: &str, spin: bool) -> Result<(), MetalError> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        if let Some(cb) = self.cb.take() {
+            cb.commit();
+            if spin {
+                let t0 = Instant::now();
+                while cb.status().0 < MTLCommandBufferStatus::Completed.0 && t0.elapsed().as_micros() < 5000 {
+                    std::hint::spin_loop();
+                }
+            }
+            cb.waitUntilCompleted();
+            Self::check_cb_status(&cb)?;
+        }
+        let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
+        if let Some(extra) = self.extra_residency {
+            cb.useResidencySet(extra.raw());
+        }
+        self.cb = Some(cb);
+        self.enc = Some(enc);
+        Ok(())
+    }
+
     fn check_cb_status(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), MetalError> {
         let st = cb.status();
         if st != MTLCommandBufferStatus::Completed {

@@ -221,7 +221,8 @@ pub struct Q4oQsaPrepParams {
     pub kpool: u32,
     pub eps: f32,
     pub kv_only: u32,
-    pub _pad: [u32; 2],
+    pub raw_rows: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -353,7 +354,7 @@ pub struct QsaPrepBufs<'a> {
     /// f16 `[n_kv][cap][256]`.
     pub k_cache: &'a BufferView,
     pub v_cache: &'a BufferView,
-    /// f32 `[cap][128]`.
+    /// f32 `[rows][128]`, a ring over positions (`rows >= min(cap, n_tok + kpool)`).
     pub k_raw: &'a BufferView,
     /// f32 `[cap / 4][128]`.
     pub k_pool: &'a BufferView,
@@ -463,6 +464,10 @@ pub struct Qwen4OpsKernels {
     /// Use 3-kernel chunkwise-parallel WY GDN (`LOOPY_Q4O_GDN_CHUNK=1`, default off after A/B
     /// favored single-kernel register-resident `q4o_gdn` on M4).
     pub gdn_chunk: bool,
+    /// Stop the split count of a sparse attention call at the most keys a token can have
+    /// (`LOOPY_Q4O_ATTN_SPLIT_CAP=0` dispatches a split per `split_keys` positions of context,
+    /// as before; the extra splits have no keys and the result is the same).
+    pub attn_split_cap: bool,
 }
 
 fn check_len(op: &str, what: &str, view: &BufferView, bytes: usize) -> Result<(), MetalError> {
@@ -497,7 +502,18 @@ impl Qwen4OpsKernels {
         let attn_fuse_prep = std::env::var("LOOPY_Q4O_ATTN_FUSE_PREP").is_ok_and(|v| v.trim() == "1");
         let attn_pf_mma = std::env::var("LOOPY_Q4O_ATTN_PF_MMA").is_ok_and(|v| v.trim() == "1");
         let gdn_chunk = std::env::var("LOOPY_Q4O_GDN_CHUNK").is_ok_and(|v| v.trim() == "1");
-        Self { cache, attn_lpk, attn_unroll, attn_fuse_merge, attn_fuse_prep, attn_pf_mma, gdn_chunk }
+        let attn_split_cap = std::env::var("LOOPY_Q4O_ATTN_SPLIT_CAP").map_or(true, |v| v.trim() != "0");
+        Self { cache, attn_lpk, attn_unroll, attn_fuse_merge, attn_fuse_prep, attn_pf_mma, gdn_chunk, attn_split_cap }
+    }
+
+    /// Splits an attention call dispatches. With a selection no token has `sparse_min_len` keys
+    /// or more: a sparse token has at most `top_blocks` blocks plus a tail shorter than a block,
+    /// and a dense token of the same call is shorter than `sparse_min_len`. So the count stops
+    /// growing with the context.
+    pub fn attn_call_splits(&self, shape: &QsaShape, start_pos: u32, n_tok: u32, use_sel: bool, split_keys: u32) -> u32 {
+        let keys = start_pos + n_tok;
+        let keys = if use_sel && self.attn_split_cap { keys.min(shape.sparse_min_len() - 1) } else { keys };
+        keys.div_ceil(split_keys)
     }
 
     pub fn cache(&self) -> &Arc<PipelineCache> {
@@ -1153,13 +1169,18 @@ impl Qwen4OpsKernels {
             )));
         }
         let kv_bytes = (shape.n_kv * shape.cap * hd) as usize * 2;
+        let raw_rows = ((b.k_raw.len / (Q4O_IDX_HEAD_DIM * 4)) as u32).max(1);
         check_len("qsa_prep", "k_cache", b.k_cache, kv_bytes)?;
         check_len("qsa_prep", "v_cache", b.v_cache, kv_bytes)?;
         if !kv_only {
             check_len("qsa_prep", "qsa_q", b.qsa_q, (n_tok * shape.n_heads * hd) as usize * 4)?;
         }
         if has_indexer {
-            check_len("qsa_prep", "k_raw", b.k_raw, shape.cap as usize * Q4O_IDX_HEAD_DIM * 4)?;
+            // `k_raw` is a ring over positions. It must hold this call's rows plus the block
+            // that straddles `start_pos`, unless it covers every position.
+            if raw_rows < shape.cap.min(n_tok + shape.kpool) {
+                return Err(invalid(format!("qsa_prep: k_raw holds {raw_rows} rows, needs {}", shape.cap.min(n_tok + shape.kpool))));
+            }
             check_len(
                 "qsa_prep",
                 "k_pool",
@@ -1182,7 +1203,8 @@ impl Qwen4OpsKernels {
             kpool: shape.kpool,
             eps: shape.eps,
             kv_only: kv_only as u32,
-            _pad: [0; 2],
+            raw_rows,
+            _pad: 0,
         };
         let pso = self.pso("q4o_qsa_prep")?;
         cmd.set_pipeline(&pso);
@@ -1234,7 +1256,7 @@ impl Qwen4OpsKernels {
             return Err(invalid("qsa_attn: kernel assumes 8 query heads per kv head".into()));
         }
         let hd = Q4O_QSA_HEAD_DIM as u32;
-        let max_splits = q4o_attn_max_splits(start_pos, n_tok, split_keys);
+        let max_splits = self.attn_call_splits(shape, start_pos, n_tok, use_sel, split_keys);
         if max_splits > 1 {
             check_len(
                 "qsa_attn",
@@ -1317,7 +1339,7 @@ impl Qwen4OpsKernels {
         if n_tok == 0 {
             return Ok(0);
         }
-        let max_splits = q4o_attn_max_splits(start_pos, n_tok, split_keys);
+        let max_splits = self.attn_call_splits(shape, start_pos, n_tok, use_sel, split_keys);
         let do_merge = fuse_merge && max_splits > 1;
         if !self.attn_lpk || (!fuse_prep && !do_merge) {
             self.qsa_attn(cmd, &b.a, shape, start_pos, n_tok, use_sel, split_keys)?;

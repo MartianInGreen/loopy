@@ -97,6 +97,18 @@ Same GGUF and built-in MTP head for both engines, 5 interleaved rounds. Tables i
 
 loopy matches its f64 CPU reference on 128/128 tokens for `short_qa`, `code_refactor` and `long_context`.
 
+`--ctx-size` sets the context for `run` and `bench` (default 8192). On this VM the K/V cache fits in GPU memory up to about 59K tokens with MTP and 75K for plain decode. Past that, `--kv-offload [DIR]` keeps the cache in a memory-mapped file and copies in only the key blocks sparse attention selects. The output tokens are the same. Decode in tok/s, plain and with MTP, from [qwen4_kv_offload_mac.json](bench/results/mac/long_ctx/qwen4_kv_offload_mac.json):
+
+| Context | In GPU memory | `--kv-offload` |
+| ---: | ---: | ---: |
+| 12.5K | `49.4` / `60.4` | `40.8` / `53.2` |
+| 25K | `48.1` / `59.7` | `37.0` / `50.0` |
+| 52.8K | `47.9` / `61.8` | `35.5` / `47.0` |
+| 85.2K | out of memory | `25.8` / `27.8` |
+| 153K | out of memory | `10.1` plain |
+
+At 153K the 4.1 GiB store no longer fits in RAM beside the weights, so the SSD sets the pace: prefill drops to 60 tok/s.
+
 ### Inkling 2 Mini UD-IQ3_XXS on the same Mac mini
 
 ![Inkling 2 Mini on a Mac mini](bench/results/mac/loopy_inkling2_mac_final.png)

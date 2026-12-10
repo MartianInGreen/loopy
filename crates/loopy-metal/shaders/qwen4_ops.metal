@@ -1485,7 +1485,8 @@ kernel void q4o_gdn_chunk_norm_out(
 
 // ---------------------------------------------------------------------------
 // QSA prep: split [q|gate], RMSNorm q and k, RoPE at start_pos + t, f16 K/V append, k_raw store
-// and k_pool for completed 4-token blocks. Grid (n_heads + n_kv + 1, n_tok), 256 threads.
+// and k_pool for completed 4-token blocks. k_raw is a ring of raw_rows positions: a block's
+// pooled key only reads the raw rows of its own block, at most kpool - 1 rows before start_pos. Grid (n_heads + n_kv + 1, n_tok), 256 threads.
 // ---------------------------------------------------------------------------
 
 #define Q4O_QSA_HD 256u
@@ -1506,7 +1507,7 @@ struct Q4oQsaPrepParams {
     uint kpool;         // 4
     float eps;
     uint kv_only;
-    uint _pad1;
+    uint raw_rows;      // rows of k_raw, a ring over positions
     uint _pad2;
 };
 
@@ -1570,7 +1571,7 @@ kernel void q4o_qsa_prep(
         return;
     }
     if (tid < Q4O_IDX_HD) {
-        k_raw[ulong(pos) * Q4O_IDX_HD + tid] = idx_k[t * p.idx_k_stride + tid];
+        k_raw[ulong(pos % p.raw_rows) * Q4O_IDX_HD + tid] = idx_k[t * p.idx_k_stride + tid];
     }
     if ((pos + 1u) % p.kpool != 0u) {
         return;
@@ -1582,7 +1583,7 @@ kernel void q4o_qsa_prep(
         for (uint m = 0u; m < p.kpool; ++m) {
             uint q = first + m;
             float r = q >= p.start_pos ? idx_k[(q - p.start_pos) * p.idx_k_stride + tid]
-                                       : k_raw[ulong(q) * Q4O_IDX_HD + tid];
+                                       : k_raw[ulong(q % p.raw_rows) * Q4O_IDX_HD + tid];
             mean += r;
         }
         mean = mean * (1.0f / float(p.kpool));
