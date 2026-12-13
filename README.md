@@ -12,7 +12,7 @@ Every GGUF row compares `loopy` against `llama.cpp` on the same file across inte
 | Qwen4-35B-A3B | `IQ2_XS` | Mac mini M4 Pro, Metal | `73.8 tok/s` MTP, `1.63x` | `566.6 tok/s` `pp512`, `1.80x` | `118.6 tok/s` B=8, `1.50x`; `120.9 tok/s` B=16 |
 | Inkling 2 Mini | `NVFP4` | RTX 5090, CUDA | `244.6 tok/s` DSpark, `1.94x`; `265.7 tok/s` with `--repack all` | `15,980 tok/s` `pp2048`, `2.36x` | `919.6 tok/s` B=16, `2.76x`; `2,652.5 tok/s` B=64 |
 | Inkling 2 Mini | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `39.8 tok/s` DSpark, `2.82x` | `350.3 tok/s` `pp512`, `1.35x` | `75.9 tok/s` B=8; `87.3 tok/s` B=16 |
-| Inkling 2 Mini Base | `3-bit` MLX | Mac mini M4 Pro, Metal + MLX | `53.6 tok/s` plain (`2.66x`); `57.6` to `70.9 tok/s` DSpark (`2.86x` to `3.52x`) | `360.6 tok/s` `pp512`, `1.27x` | `109.9 tok/s` B=8 (`5.46x`); `128.9 tok/s` B=16 (`6.40x`) |
+| Inkling 2 Mini Base | `3-bit` MLX | Mac mini M4 Pro, Metal + MLX | `58.1 tok/s` plain (`2.89x`); `60.2` to `102.8 tok/s` DSpark (`2.99x` to `5.11x`) | `363.6 tok/s` `pp512`, `1.28x` | `136.6 tok/s` B=8 (`6.80x`); `149.1 tok/s` B=16 (`7.42x`) |
 | Gemma 4 26B-A4B | `Q4_0` | RTX 5090, CUDA | `368.1 tok/s` `tg128`, `1.17x`; `362.7 tok/s` auto mean | `10,322 tok/s` `pp2048`, `0.66x` | `1,217 tok/s` B=16, `2.05x` |
 | Gemma 4 26B-A4B | `Q4_0` / `Q2_K` | Apple M1 Max, Metal | `81.1 tok/s` `tg128`, `1.16x`, `0.55 GB` host RSS | `506.7 tok/s` `pp2048`, `0.65x` | `147.9 tok/s` B=8, `1.58x` |
 | Gemma 4 26B-A4B | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `82.8 tok/s` MTP, `1.36x`; `64.7 tok/s` `tg128`, `1.16x` | `711.2 tok/s` `pp512`, `1.06x` | n/a |
@@ -176,13 +176,14 @@ DSpark output equals plain loopy output on 2560/2560 tokens. Against the f64 CPU
 
 | Metric | Fast MLX (`--attn-bits 6`) | Stock `mlx_lm` | Speedup | Peak wired |
 | --- | ---: | ---: | ---: | ---: |
-| Plain decode, short | `53.6 tok/s` | `20.1 tok/s` | `2.66x` | `11.88 GiB` |
-| Speculative decode, prose (512 ctx) | `57.6 tok/s` | `20.1 tok/s` | `2.86x` | `11.95 GiB` |
-| Speculative decode, Python code | `68.8 tok/s` | `20.1 tok/s` | `3.42x` | `12.01 GiB` |
-| Speculative decode, RAG copy | `70.9 tok/s` | `20.1 tok/s` | `3.52x` | `11.95 GiB` |
-| `pp512` prefill (`step=256`) | `360.6 tok/s` | `285 tok/s` | `1.27x` | `11.65 GiB` |
-| `batch8` distinct prompts | `109.9 tok/s` | n/a | `5.46x` | `12.07 GiB` |
-| `batch16` distinct prompts | `128.9 tok/s` | n/a | `6.40x` | `12.55 GiB` |
+| Plain decode, short | `58.1 tok/s` | `20.1 tok/s` | `2.89x` | `11.89 GiB` |
+| Speculative decode, prose (512 ctx) | `60.2 tok/s` | `20.1 tok/s` | `2.99x` | `11.92 GiB` |
+| Speculative decode, factual | `66.2 tok/s` | `20.1 tok/s` | `3.29x` | `12.09 GiB` |
+| Speculative decode, Python code | `75.8 tok/s` | `20.1 tok/s` | `3.77x` | `12.00 GiB` |
+| Speculative decode, RAG copy | `102.8 tok/s` | `20.1 tok/s` | `5.11x` | `11.93 GiB` |
+| `pp512` prefill (`step=256`) | `363.6 tok/s` | `285 tok/s` | `1.28x` | `11.66 GiB` |
+| `batch8` distinct prompts | `136.6 tok/s` | n/a | `6.80x` | `12.07 GiB` |
+| `batch16` distinct prompts | `149.1 tok/s` | n/a | `7.42x` | `12.54 GiB` |
 
 On 8,188 tokens of `eval/neutral` against the original checkpoint (`PPL = 4.9170`), the fast runner scores `KL = 0.04096` (`PPL = 5.0307`, `92.01%` top-1) at 8-bit attention and `KL = 0.04159` (`PPL = 5.0312`, `91.98%` top-1) at 6-bit attention, compared to `KL = 0.04070` (`PPL = 5.0260`, `92.20%` top-1) for stock `mlx_lm`.
 

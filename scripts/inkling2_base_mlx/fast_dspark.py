@@ -254,6 +254,7 @@ class FastDSparkDrafter:
             *([self.w2_bias] if self.w2_bias is not None else []),
         )
         self._compiled_markov = mx.compile(self._markov_step_impl)
+        self._compiled_markov_sub = mx.compile(self._markov_step_shortlist_impl)
         self._compiled_post = [mx.compile(self._make_post_fn(lw)) for lw in self.layers]
         self._compiled_pre = [mx.compile(self._make_pre_fn(lw)) for lw in self.layers]
         self._compiled_inject: dict[int, Any] = {}
@@ -356,29 +357,43 @@ class FastDSparkDrafter:
 
     def _block_hidden_and_base(self, state: DSparkState, anchor_tok: int, k: int) -> tuple[mx.array, mx.array]:
         """Run 3-layer DSpark backbone on [anchor, mask_0..mask_{k-1}] + 1 batched target lm_head call.
+        Uses in-place slice_update at offset `state.n_ctx` (zero KV copy!).
         Returns (h_draft (k, D) bf16, base_logits (k, V) bf16)."""
         n = state.n_ctx
         L = k + 1
+        pos_n = mx.array([n], dtype=mx.int32)
         raw_emb = self.target.embed_tokens(mx.array([[anchor_tok]], dtype=mx.int32))  # (1, 1, D) bf16
         a = mx.fast.rms_norm(raw_emb, self.token_embd_norm, self.eps)
         x = mx.concatenate([a, self.mask_embd[:k][None, :, :]], axis=1)  # (1, L, D) bf16
         if self.embedding_scale != 0.0:
             x = (x.astype(mx.float32) * self.embedding_scale).astype(mx.bfloat16)
 
+        ck_in, cv_in = state.ctx_k, state.ctx_v
+        state.ctx_k, state.ctx_v = [], []
+        new_ck, new_cv = [], []
+
         for il in range(self.n_layers):
             q, kb, vb = self._compiled_pre[il](x)
             q = mx.fast.rope(q, dims=self.rope_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=n)
             kb = mx.fast.rope(kb, dims=self.rope_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=n)
 
-            # Non-causal attention over [visible ctx_k, block_k]
+            # Write draft block [n : n+L] in-place (n_ctx stays unchanged so next inject_taps overwrites it!)
+            ck_il = mx.slice_update(ck_in[il], kb, pos_n, axes=(2,))
+            cv_il = mx.slice_update(cv_in[il], vb, pos_n, axes=(2,))
+            new_ck.append(ck_il)
+            new_cv.append(cv_il)
+
             if self.layer_is_swa[il] and self.sliding_window > 0 and n >= self.sliding_window:
                 c_start = n - self.sliding_window + 1
             else:
                 c_start = 0
-            k_all = mx.concatenate([state.ctx_k[il][:, :, c_start:n, :], kb], axis=2)
-            v_all = mx.concatenate([state.ctx_v[il][:, :, c_start:n, :], vb], axis=2)
+            k_all = ck_il[:, :, c_start : n + L, :]
+            v_all = cv_il[:, :, c_start : n + L, :]
             ao = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.attn_scale)
             x = self._compiled_post[il](x, ao)
+
+        del ck_in, cv_in
+        state.ctx_k, state.ctx_v = new_ck, new_cv
 
         h_draft = mx.fast.rms_norm(x[:, 1:, :], self.output_norm, self.eps)[0]  # (k, D) bf16
         # Batch target lm_head ONCE across all k draft slots!
@@ -387,6 +402,44 @@ class FastDSparkDrafter:
             transpose=True, group_size=self.target.head_gs, bits=self.target.head_bits,
         )[..., : self.vocab_size]  # (k, V) bf16
         return h_draft, base_lg
+
+    def _markov_step_shortlist_impl(
+        self,
+        s: mx.array,         # (1, R) f32
+        prev_tok: mx.array,  # (1,) int32
+        h_j: mx.array,       # (1, D) bf16
+        f_rnn: mx.array,     # (1, D) bf16
+        base_sub: mx.array,  # (1, S) bf16
+        cand_ids: mx.array,  # (S,) int32
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        R = self.markov_rank
+        w1p = self._w1_row(prev_tok)  # (1, R) bf16
+        joint = mx.concatenate([s.astype(mx.bfloat16), w1p, h_j, f_rnn], axis=-1)
+        j = mx.quantized_matmul(
+            joint, self.jp_w, self.jp_s, self.jp_b,
+            transpose=True, group_size=self.gs, bits=self.bits,
+        ).astype(mx.float32) + self.jp_bias
+        gate = mx.sigmoid(j[:, :R])
+        cand = mx.tanh(j[:, R : 2 * R])
+        s_new = cand + gate * (s - cand)
+        m_act = mx.tanh(j[:, 2 * R : 3 * R]).astype(mx.bfloat16)
+        w2_w_s = self.w2_w[cand_ids]
+        w2_s_s = self.w2_s[cand_ids]
+        w2_b_s = self.w2_b[cand_ids]
+        delta = mx.quantized_matmul(
+            m_act, w2_w_s, w2_s_s, w2_b_s,
+            transpose=True, group_size=self.gs, bits=self.markov_bits,
+        ).astype(mx.float32)
+        col = base_sub.astype(mx.float32) + delta
+        if self.w2_bias is not None:
+            col = col + self.w2_bias[cand_ids]
+        if self.softcap > 0.0:
+            col = mx.tanh(col * (1.0 / self.softcap)) * self.softcap
+        loc = mx.argmax(col, axis=-1).astype(mx.int32)  # (1,)
+        tok = cand_ids[loc]  # (1,)
+        mx_v = mx.max(col, axis=-1, keepdims=True)
+        conf = mx.exp(mx_v[:, 0] - mx.logsumexp(col, axis=-1))  # (1,)
+        return s_new, tok, conf
 
     def _markov_step_impl(
         self,
@@ -430,9 +483,10 @@ class FastDSparkDrafter:
         gate: float = 0.0,
         min_draft: int = 1,
         use_dp: bool = True,
-        cost_table: tuple[float, ...] = (18.8, 29.5, 36.5, 42.5, 49.0, 55.5, 62.0, 68.5),
-        draft_ms: float = 3.5,
+        cost_table: tuple[float, ...] = (17.2, 24.5, 30.5, 36.0, 41.5, 47.0, 52.5, 58.0),
+        draft_ms: float = 3.0,
         conf_power: float = 1.65,
+        shortlist: int = 0,
     ) -> tuple[list[int], list[float]]:
         """Draft up to `k` tokens in ONE GPU graph (zero mid-loop syncs!), then pick optimal length."""
         k = min(k, self.max_draft)
@@ -443,10 +497,21 @@ class FastDSparkDrafter:
 
         toks_arr = []
         confs_arr = []
-        for j in range(k):
-            s, prev, conf = self._compiled_markov(s, prev, h_draft[j : j + 1], f_rnn, base_lg[j : j + 1])
-            toks_arr.append(prev)
-            confs_arr.append(conf)
+        if 0 < shortlist < self.vocab_size:
+            # Top-S shortlist from base_lg avoids reading all 131K rows of markov_w2 k times!
+            cands = mx.argpartition(-base_lg, kth=shortlist, axis=-1)[:, :shortlist].astype(mx.int32)  # (k, S)
+            base_sub = mx.take_along_axis(base_lg, cands, axis=-1)  # (k, S)
+            for j in range(k):
+                s, prev, conf = self._compiled_markov_sub(
+                    s, prev, h_draft[j : j + 1], f_rnn, base_sub[j : j + 1], cands[j],
+                )
+                toks_arr.append(prev)
+                confs_arr.append(conf)
+        else:
+            for j in range(k):
+                s, prev, conf = self._compiled_markov(s, prev, h_draft[j : j + 1], f_rnn, base_lg[j : j + 1])
+                toks_arr.append(prev)
+                confs_arr.append(conf)
         all_t = mx.concatenate(toks_arr, axis=0)
         all_c = mx.concatenate(confs_arr, axis=0)
         mx.eval(all_t, all_c)
@@ -539,6 +604,9 @@ def generate_speculative(
     use_suffix: bool = True,
     suffix_ngram: int = 4,
     max_ctx: int | None = None,
+    shortlist: int = 0,
+    cost_table: tuple[float, ...] | None = None,
+    draft_ms: float = 3.0,
 ) -> tuple[list[int], dict[str, Any]]:
     cap = max_ctx or max(2048, len(prompt_tokens) + max_tokens + max_draft + 32)
     cache = target.make_cache(batch_size=1, max_ctx=cap)
@@ -595,13 +663,17 @@ def generate_speculative(
                 skip_dspark -= 1
             else:
                 td0 = time.perf_counter()
-                drafts, _ = drafter.draft(
-                    dstate, anchor, k=k_lim, gate0=gate0, gate=gate, min_draft=min_draft,
+                draft_kw: dict[str, Any] = dict(
+                    k=k_lim, gate0=gate0, gate=gate, min_draft=min_draft,
+                    shortlist=shortlist, draft_ms=draft_ms,
                 )
+                if cost_table is not None:
+                    draft_kw["cost_table"] = cost_table
+                drafts, _ = drafter.draft(dstate, anchor, **draft_kw)
                 draft_s += time.perf_counter() - td0
                 if not drafts:
                     zero_streak += 1
-                    skip_dspark = min(zero_streak, 2)
+                    skip_dspark = min((1 << zero_streak) - 1, 6)
 
         if not drafts:
             # Plain L=1 target step (also injects tap if drafter is active!)
@@ -613,9 +685,8 @@ def generate_speculative(
             )
             if need_taps:
                 drafter.inject_taps(dstate, tp)
-                mx.eval(pred, *dstate.ctx_k, *dstate.ctx_v, dstate.last_f_rnn)
-            else:
-                mx.eval(pred)
+                mx.async_eval(*dstate.ctx_k, *dstate.ctx_v, dstate.last_f_rnn)
+            mx.eval(pred)
             verify_s += time.perf_counter() - tv0
             n_plain_steps += 1
             anchor = int(pred[0, 0].item())
@@ -648,7 +719,7 @@ def generate_speculative(
             zero_streak = 0
         elif not used_suffix:
             zero_streak += 1
-            skip_dspark = min(zero_streak, 2)
+            skip_dspark = min((1 << zero_streak) - 1, 6)
         next_tok = pred_list[acc]
         committed_new = drafts[:acc] + [next_tok]
         n_commit = acc + 1  # number of input slots in block_in that are now committed in target cache!
@@ -657,11 +728,11 @@ def generate_speculative(
         target.commit_verify_conv(cache, chists, n_commit, start_offset)
         del chists
 
-        # Inject accepted target taps into DSpark cache
+        # Inject accepted target taps into DSpark cache asynchronously (zero CPU stall!)
         if drafter is not None and len(out_ids) + len(committed_new) < max_tokens:
             ti0 = time.perf_counter()
             drafter.inject_taps(dstate, tp[:, :, :n_commit, :])
-            mx.eval(*dstate.ctx_k, *dstate.ctx_v, dstate.last_f_rnn)
+            mx.async_eval(*dstate.ctx_k, *dstate.ctx_v, dstate.last_f_rnn)
             inject_s += time.perf_counter() - ti0
 
         out_ids.extend(committed_new)
@@ -704,8 +775,10 @@ def main() -> None:
     ap.add_argument("--model", default=os.path.expanduser("~/mlx-models/Inkling-2-Mini-Base-3bit-mlx"))
     ap.add_argument("--dspark", default=os.path.expanduser("~/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf"))
     ap.add_argument("--attn-bits", type=int, default=None)
+    ap.add_argument("--lm-head-bits", type=int, default=None)
     ap.add_argument("--dspark-bits", type=int, default=4)
     ap.add_argument("--markov-bits", type=int, default=4)
+    ap.add_argument("--shortlist", type=int, default=0)
     ap.add_argument("--max-draft", type=int, default=7)
     ap.add_argument("--gate0", type=float, default=0.55)
     ap.add_argument("--gate", type=float, default=0.50)
@@ -713,7 +786,7 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=128)
     args = ap.parse_args()
 
-    eng = FastInkling2Model(args.model, attn_bits=args.attn_bits, compile_decode=True)
+    eng = FastInkling2Model(args.model, attn_bits=args.attn_bits, lm_head_bits=args.lm_head_bits, compile_decode=True)
     print(f"Target loaded in {eng.load_s:.2f}s | active={mx.get_active_memory()/1e9:.3f} GB | wired={_wired_gib():.2f} GiB", flush=True)
     dsp = FastDSparkDrafter(args.dspark, eng, bits=args.dspark_bits, markov_bits=args.markov_bits)
     print(f"DSpark loaded in {dsp.load_s:.2f}s | active={mx.get_active_memory()/1e9:.3f} GB | wired={_wired_gib():.2f} GiB", flush=True)
@@ -736,22 +809,32 @@ def main() -> None:
         ("rag_copy", rag_prompt),
     ]
 
-    # Pre-compile all decode/verify shapes L=1..max_draft+1 once so no JIT latency hits timed runs!
+    # Pre-compile all decode/verify shapes L=1..max_draft+1 AND measure true cost_table on this box!
     c_warm = eng.make_cache(batch_size=1, max_ctx=2048)
+    # Use realistic distinct tokens for cost measurement so expert overlap reflects real prose
+    meas_costs: list[float] = []
     for L_w in range(1, args.max_draft + 2):
-        c_warm.offset = 16
-        tok_w = mx.zeros((1, L_w), dtype=mx.int32)
+        tok_w = mx.array([ids[1000 : 1000 + L_w].tolist()], dtype=mx.int32)
+        for rep in range(4):
+            c_warm.offset = 64
+            t_m0 = time.perf_counter()
+            if L_w == 1:
+                o, tp, _ = eng.decode_step(tok_w, c_warm, return_taps=True, greedy_only=True, record_conv_hist=False)
+                mx.eval(o, tp)
+            else:
+                o, tp, ch = eng.decode_step(tok_w, c_warm, return_taps=True, greedy_only=True, record_conv_hist=True)
+                mx.eval(o, tp)
+            dt_m = (time.perf_counter() - t_m0) * 1e3
+            if rep == 3:
+                meas_costs.append(dt_m)
         if L_w == 1:
+            c_warm.offset = 64
             o, _, _ = eng.decode_step(tok_w, c_warm, return_taps=False, greedy_only=True, record_conv_hist=False)
             mx.eval(o)
-            c_warm.offset = 16
-            o, tp, _ = eng.decode_step(tok_w, c_warm, return_taps=True, greedy_only=True, record_conv_hist=False)
-            mx.eval(o, tp)
-        else:
-            o, tp, ch = eng.decode_step(tok_w, c_warm, return_taps=True, greedy_only=True, record_conv_hist=True)
-            mx.eval(o, tp)
     del c_warm
     mx.clear_cache()
+    cost_table = tuple(round(c, 2) for c in meas_costs)
+    print(f"Calibrated cost_table (L=1..{args.max_draft+1} ms): {cost_table}", flush=True)
 
     for name, p in prompts:
         # Plain reference (for exact greedy parity check!)
@@ -760,15 +843,17 @@ def main() -> None:
 
         # Warmup speculative
         generate_speculative(
-            eng, dsp, p, max_tokens=16, max_draft=args.max_draft,
+            eng, dsp, p, max_tokens=16, max_draft=args.max_draft, prefill_step=256,
             gate0=args.gate0, gate=args.gate, use_suffix=not args.no_suffix,
+            shortlist=args.shortlist, cost_table=cost_table,
         )
         mx.clear_cache()
 
         # Timed speculative
         spec_toks, st_sp = generate_speculative(
-            eng, dsp, p, max_tokens=args.max_tokens, max_draft=args.max_draft,
+            eng, dsp, p, max_tokens=args.max_tokens, max_draft=args.max_draft, prefill_step=256,
             gate0=args.gate0, gate=args.gate, use_suffix=not args.no_suffix,
+            shortlist=args.shortlist, cost_table=cost_table,
         )
         match = (spec_toks == ref_toks)
         mismatch_at = next((i for i, (a, b) in enumerate(zip(spec_toks, ref_toks)) if a != b), -1)

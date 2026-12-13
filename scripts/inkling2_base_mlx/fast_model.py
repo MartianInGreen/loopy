@@ -522,7 +522,7 @@ class FastInkling2Model:
             top_k=l.top_k, multiplier=1.0, score_eps=_ROUTER_SCORE_EPS, route_scale=l.route_scale,
         )
         M_tot = B * L
-        if (not is_prefill) and 2 <= M_tot <= 16 and l.gu_bits == 3 and l.gu_gs == 128 and l.dn_bits == 3 and l.dn_gs == 128:
+        if (not is_prefill) and 1 <= M_tot <= 16 and l.gu_bits == 3 and l.gu_gs == 128 and l.dn_bits == 3 and l.dn_gs == 128:
             moe_out = fused_moe_unique_3bit(
                 mlp_in_n, exp_idx, exp_w,
                 l.gu_w, l.gu_s, l.gu_b,

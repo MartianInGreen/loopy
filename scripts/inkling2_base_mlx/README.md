@@ -184,27 +184,27 @@ On top of that fix, `fast_kernels.py`, `fast_model.py`, and `fast_dspark.py` red
 
 - **Fused attention projections and optional 6-bit attention.** Concatenates `q/r/gate/sink` (plus `k/v` on sliding-window layers) into one quantized matmul and skips the 340 MB vision tower for text runs. Re-quantizing attention projections to 6 bits (`group_size=64`, `bfloat16` scales) saves 182 MB of RAM and 342 MB of active reads per token for `+0.0006` KL (`+0.0005` PPL).
 - **Per-row int8 message gates.** Compresses the 24 looped `MessageGate` blocks from fp32/bf16 (170 MB active, 6.59 ms) to int8 with a 2-stage Metal kernel for decode (`0.51 ms`) and tiled `mx.matmul` for prefill.
-- **Custom Metal kernels for convs, GQA split-K decode attention, small-M QMM, and expert-coalesced 3-bit MoE.** Replaces 192 short convs (`4.20 ms -> 1.84 ms`), groups 3 Q heads per KV head with 4-way split-K and bitmask ring indexing, reads each weight row once for `M = 2..8` attention projections, and groups tokens by unique active expert on GPU so shared experts in speculative verify and multi-user batching are read once from DRAM.
-- **Static preallocated KV/conv caches with refcount-1 `mx.slice_update` donation and `mx.compile`.** Eliminates per-step KV copies (`2.91 ms -> 0.92 ms`) and skips `lm_head` on intermediate prefill chunks.
-- **Native 4-bit MLX DSpark + n-gram suffix speculative decoding.** Loads `dspark-Inkling-2-Mini-Q8_0.gguf` into MLX at 4 bits (~208 MB extra RAM), compiles the 3-layer drafter and Markov RNN, and picks the draft length per step with an expected-throughput DP rule (`argmax_m E[toks(m)] / (draft_ms + C(m+1))`) plus backoff on high-entropy prose.
+- **Custom Metal kernels for convs, GQA split-K decode attention, MMA/small-M QMM, and 2-bucket 3-bit MoE.** Replaces 192 short convs (`4.20 ms -> 1.73 ms`), groups 3 Q heads per KV head with 4-way split-K for `B * L <= 2` and single-pass GQA above that, uses `simdgroup_half8x8` MMA for `M = 5..16` and threadgroup-cached scalar unpack for `M = 2..4` on attention projections, and runs a dedicated low-register `M = 1` 3-bit MoE kernel (`8.10 ms -> 7.04 ms`) plus a 2-bucket (`cnt == 1` low-register + `cnt >= 2` threadgroup-cached `shX`) expert-coalesced 3-bit MoE pipeline for `M = 2..16`.
+- **Static preallocated KV/conv caches with refcount-1 `mx.slice_update` donation and `mx.compile`.** Eliminates per-step KV copies in both the target model (`2.91 ms -> 0.92 ms`) and the DSpark drafter, and skips `lm_head` on intermediate prefill chunks.
+- **Native 4-bit MLX DSpark + n-gram suffix speculative decoding.** Loads `dspark-Inkling-2-Mini-Q8_0.gguf` into MLX at 4 bits (~208 MB extra RAM), compiles the 3-layer drafter and Markov RNN, overlaps `inject_taps` with `mx.async_eval` (`16 ms -> 4 ms`), calibrates the verify `cost_table` during warmup for expected-throughput DP draft-length selection, and applies exponential backoff on high-entropy prose.
 
 ### Speed and fidelity on `loopy-macmini` (M4 Pro VM, 16 GB)
 
-All rows use the same `Inkling-2-Mini-Base-3bit-mlx` checkpoint on `loopy-macmini`, with 6-bit attention projections (`--attn-bits 6`) unless noted.
+All rows use the same `Inkling-2-Mini-Base-3bit-mlx` checkpoint on `loopy-macmini`, with 6-bit attention projections (`--attn-bits 6`) and 6-bit `lm_head` unless noted.
 
 | Workload | Stock `mlx_lm` (before) | Fast MLX runner | Speedup | Peak wired |
 |---|---:|---:|---:|---:|
-| Plain decode, short | 20.1 tok/s | 53.6 tok/s | 2.66x | 11.88 GiB |
-| Plain decode, 512 ctx | 20.1 tok/s | 50.5 tok/s | 2.51x | 11.65 GiB |
-| Plain decode, 2048 ctx | 20.1 tok/s | 46.3 tok/s | 2.30x | 11.66 GiB |
-| Speculative decode, factual | 20.1 tok/s | 57.6 tok/s | 2.86x | 11.91 GiB |
-| Speculative decode, `eval_neutral` prose (512 ctx) | 20.1 tok/s | 57.6 tok/s | 2.86x | 11.95 GiB |
-| Speculative decode, Python code | 20.1 tok/s | 68.8 tok/s | 3.42x | 12.01 GiB |
-| Speculative decode, RAG copy | 20.1 tok/s | 70.9 tok/s | 3.52x | 11.95 GiB |
-| Prefill, 512 tokens (`step=256`) | 285 tok/s | 361 tok/s | 1.27x | 11.65 GiB |
-| Prefill, 2048 tokens (`step=256`) | 298 tok/s | 352 tok/s | 1.18x | 11.66 GiB |
-| 8 users at once (distinct prompts) | n/a | 109.9 agg tok/s | 5.46x | 12.07 GiB |
-| 16 users at once (distinct prompts) | n/a | 128.9 agg tok/s | 6.40x | 12.55 GiB |
+| Plain decode, short | 20.1 tok/s | 58.1 tok/s | 2.89x | 11.89 GiB |
+| Plain decode, 512 ctx | 20.1 tok/s | 54.4 tok/s | 2.71x | 11.66 GiB |
+| Plain decode, 2048 ctx | 20.1 tok/s | 49.7 tok/s | 2.47x | 11.67 GiB |
+| Speculative decode, factual | 20.1 tok/s | 66.2 tok/s | 3.29x | 12.09 GiB |
+| Speculative decode, `eval_neutral` prose (512 ctx) | 20.1 tok/s | 60.2 tok/s | 2.99x | 11.92 GiB |
+| Speculative decode, Python code | 20.1 tok/s | 75.8 tok/s | 3.77x | 12.00 GiB |
+| Speculative decode, RAG copy | 20.1 tok/s | 102.8 tok/s | 5.11x | 11.93 GiB |
+| Prefill, 512 tokens (`step=256`) | 285 tok/s | 364 tok/s | 1.28x | 11.66 GiB |
+| Prefill, 2048 tokens (`step=256`) | 298 tok/s | 353 tok/s | 1.18x | 11.66 GiB |
+| 8 users at once (distinct prompts) | n/a | 136.6 agg tok/s | 6.80x | 12.07 GiB |
+| 16 users at once (distinct prompts) | n/a | 149.1 agg tok/s | 7.42x | 12.54 GiB |
 
 Fidelity on the same 4 `eval_neutral` chunks (8,188 tokens) against the original checkpoint (`PPL = 4.9170`):
 
@@ -213,8 +213,11 @@ Fidelity on the same 4 `eval_neutral` chunks (8,188 tokens) against the original
 | Stock `mlx_lm` (8-bit attn) | 0.04070 | 5.0260 | 92.20% |
 | `fast_model.py` (8-bit attn, int8 msg gates) | 0.04096 | 5.0307 | 92.01% |
 | `fast_model.py` (`--attn-bits 6`, int8 msg gates) | 0.04159 | 5.0312 | 91.98% |
+| Optional `--lm-head-bits 4` (`gs=64` on 8-bit attn) | 0.04370 | 5.0431 | 91.76% |
 
-Why single-user decode plateaus near 54 to 71 tok/s on this box instead of 100 tok/s: this VM measures 222.5 GB/s of raw GPU memory bandwidth, and one token reads 2.70 GB of active weights (1.24 GB 3-bit experts, 1.03 GB 6-bit attention, 0.38 GB 6-bit head, 0.06 GB int8 loop gates). That sets a hard theoretical speed-of-light ceiling of 82.3 tok/s for plain decode. In speculative decode, verifying 6 tokens touches ~25.1 unique experts (3.90 GB of expert reads + 1.46 GB of dense reads = 5.36 GB), which caps single-user speculative decode near 70 tok/s unless acceptance stays near 6+ tokens per step or active expert bits drop below 3 bits (which earlier trials showed triples layer error).
+Passing `--lm-head-bits 4` adds another 1 to 2.5 tok/s (`58.9` to `59.3 tok/s` plain, `68.8 tok/s` factual, `76.7 tok/s` Python code, `103.6 tok/s` RAG copy) for `+0.0030` KL. Quantizing `gate_proj` and `o_proj` to 4 bits was rejected (`KL = 0.0626`, `+0.021` loss).
+
+Why single-user plain decode plateaus near 58 tok/s on this box: raw `uint4` reads on the expert buffers measure `248` to `256 GB/s`, and one token reads `2.70 GB` of active weights (`1.24 GB` 3-bit experts, `1.03 GB` 6-bit attention, `0.38 GB` 6-bit head, `0.06 GB` int8 loop gates). That sets a DRAM-read ceiling near `92 tok/s`, and at `58.1 tok/s` (`17.2 ms/tok`, `157 GB/s` effective including graph overhead and tiny-matrix dispatch) plain decode is largely memory-bound. In speculative decode, verifying 6 to 8 tokens touches 25 to 31 unique experts per layer (`~4 to 5 GB` of active weights), so RAG copy breaks `100 tok/s` when mean accepted length reaches `7.1`, while lower-acceptance prose stays near `60 tok/s`.
 
 ### Commands
 
