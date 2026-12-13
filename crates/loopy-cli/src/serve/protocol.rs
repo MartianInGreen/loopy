@@ -13,8 +13,9 @@ use axum::Json;
 use loopy_core::{ModelArch, SamplingParams};
 use loopy_engine::StopReason;
 use loopy_gguf::{
-    format_gemma4_openai_chat, format_qwen4_openai_chat, ChatRole, ChatToolCall, ChatToolDef,
-    OpenAiChatFormatOptions, ReasoningEffort, RichChatMessage,
+    format_gemma4_openai_chat, format_inkling2_chat_with_effort, format_qwen4_openai_chat,
+    ChatMessage, ChatRole, ChatToolCall, ChatToolDef, OpenAiChatFormatOptions, ReasoningEffort,
+    RichChatMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -418,7 +419,19 @@ fn format_for_arch(
     match arch {
         ModelArch::Qwen4 => format_qwen4_openai_chat(messages, opts),
         ModelArch::Gemma4 => format_gemma4_openai_chat(messages, opts),
-        ModelArch::Inkling2 => unreachable!("serve rejects Inkling 2 models at startup"),
+        ModelArch::Inkling2 => {
+            let simple: Vec<ChatMessage> = messages
+                .iter()
+                .map(|m| ChatMessage::new(m.role, m.content.clone()))
+                .collect();
+            let effort = match opts.reasoning_effort {
+                ReasoningEffort::Off => 0.0,
+                ReasoningEffort::Low => 0.3,
+                ReasoningEffort::High => 0.7,
+                ReasoningEffort::XHigh => 1.0,
+            };
+            format_inkling2_chat_with_effort(&simple, effort)
+        }
     }
 }
 

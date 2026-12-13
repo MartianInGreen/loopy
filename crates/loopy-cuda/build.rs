@@ -44,10 +44,13 @@ fn gencode_flags(nvcc: &Path) -> Vec<String> {
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse::<u32>().ok().map(|n| (n, s.to_string())))
+            .filter_map(|s| {
+                let digits = s.strip_suffix('a').unwrap_or(s);
+                digits.parse::<u32>().ok().map(|n| (n, s.to_string()))
+            })
             .collect();
         if !parsed.is_empty() {
-            parsed.sort_by_key(|(n, _)| *n);
+            parsed.sort_by_key(|(n, s)| (*n, !s.ends_with('a')));
             parsed.dedup_by_key(|(n, _)| *n);
             let mut flags = Vec::with_capacity(parsed.len() * 2 + 2);
             for (_, arch) in &parsed {
@@ -55,8 +58,9 @@ fn gencode_flags(nvcc: &Path) -> Vec<String> {
                 flags.push(format!("arch=compute_{arch},code=sm_{arch}"));
             }
             if let Some((_, highest)) = parsed.last() {
+                let ptx_arch = highest.strip_suffix('a').unwrap_or(highest);
                 flags.push("-gencode".into());
-                flags.push(format!("arch=compute_{highest},code=compute_{highest}"));
+                flags.push(format!("arch=compute_{ptx_arch},code=compute_{ptx_arch}"));
             }
             return flags;
         }
@@ -64,19 +68,23 @@ fn gencode_flags(nvcc: &Path) -> Vec<String> {
     if let Ok(arch) = env::var("LOOPY_CUDA_ARCH") {
         let trimmed = arch.trim();
         if !trimmed.is_empty() {
+            let ptx_arch = trimmed.strip_suffix('a').unwrap_or(trimmed);
             return vec![
                 "-gencode".into(),
                 format!("arch=compute_{trimmed},code=sm_{trimmed}"),
                 "-gencode".into(),
-                format!("arch=compute_{trimmed},code=compute_{trimmed}"),
+                format!("arch=compute_{ptx_arch},code=compute_{ptx_arch}"),
             ];
         }
     }
     let supports_sm120 = matches!(parse_cuda_version(nvcc), Some((maj, min)) if maj > 12 || (maj == 12 && min >= 8));
     if supports_sm120 {
+        // sm_120a SASS for the RTX 5090, so kernels can use the arch-specific instructions
+        // (cvt e2m1x2, block-scaled MMA) behind __CUDA_ARCH_FEAT_SM120_ALL, plus portable
+        // compute_120 PTX, compiled without those features, for anything else.
         vec![
             "-gencode".into(),
-            "arch=compute_120,code=sm_120".into(),
+            "arch=compute_120a,code=sm_120a".into(),
             "-gencode".into(),
             "arch=compute_120,code=compute_120".into(),
         ]
@@ -95,6 +103,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_FMAD");
+    println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_TRIG_RUNTIME");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
@@ -120,7 +130,16 @@ fn main() {
         "qwen4_spec.cu",
         "cuda_api.cu",
         "qwen4_ref_f64.cu",
+        "inkling2.cu",
+        "inkling2_attn.cu",
+        "inkling2_prefill.cu",
+        "inkling2_prefill_attn.cu",
+        "inkling2_dspark.cu",
+        "inkling2_mega.cu",
+        "inkling2_batch.cu",
     ];
+    let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
+    let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
 
     let mut objs = Vec::with_capacity(cu_files.len());
     for file in &cu_files {
@@ -137,10 +156,17 @@ fn main() {
         for g in &gencodes {
             cmd.arg(g);
         }
-        if *file == "qwen4_ref_f64.cu" {
-            // The f64 reference kernels must round like the Rust CPU reference, which never
-            // contracts a * b + c into an FMA.
+        let no_fmad = match *file {
+            "qwen4_ref_f64.cu" | "inkling2_attn.cu" | "inkling2_dspark.cu" => true,
+            "inkling2.cu" => !ink2_fmad,
+            _ => false,
+        };
+        if no_fmad {
+            // The f64 reference kernels and Inkling 2 kernels require explicit fmaf rounding without contraction.
             cmd.arg("--fmad=false");
+        }
+        if *file == "inkling2.cu" && ink2_trig_rt {
+            cmd.arg("-DINK2_TRIG_RUNTIME");
         }
         cmd.arg(&src).arg("-o").arg(&obj);
         let status = cmd

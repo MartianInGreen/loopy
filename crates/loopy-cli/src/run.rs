@@ -3,14 +3,16 @@ use std::path::PathBuf;
 
 use clap::Args;
 use loopy_core::{ModelArch, SamplingParams};
-use loopy_engine::{generate_with_callback, SpecMode};
+use loopy_engine::generate_with_callback;
+#[cfg(target_os = "macos")]
+use loopy_engine::SpecMode;
 use loopy_gguf::{format_gemma4_chat, ChatFormatOptions, ChatMessage};
 use serde::Serialize;
 
 #[cfg(target_os = "macos")]
 use crate::common::LoadedInkling2Runtime;
 #[cfg(not(target_os = "macos"))]
-use crate::common::INKLING2_METAL_WIP_MSG;
+use crate::common::{inkling2_generate, LoadedInkling2Runtime};
 use crate::common::{
     format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime,
 };
@@ -607,6 +609,182 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     Ok(())
 }
 
+/// Inkling 2 single-shot and interactive chat on the CUDA engine. Every turn prefills the whole
+/// conversation again (no prefix reuse yet).
+#[cfg(not(target_os = "macos"))]
+fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()> {
+    // Resolve the spec mode before the load so a bad flag fails in milliseconds.
+    let (spec_mode, draft_len) =
+        resolve_spec_mode_for_arch(ModelArch::Inkling2, args.spec, args.draft_len, args.assistant.is_some())?;
+    let mut rt = LoadedInkling2Runtime::load(
+        &args.model,
+        args.assistant.as_deref(),
+        args.fp16_acc,
+        args.profile,
+        &args.runtime_opts,
+    )?;
+    if args.profile {
+        // Drop the warmup step from the profile.
+        rt.engine.reset_profile();
+    }
+
+    let run_turn = |rt: &mut LoadedInkling2Runtime,
+                    prompt_tokens: &[u32],
+                    cfg: &loopy_engine::GenerateConfig|
+     -> anyhow::Result<(loopy_engine::GenerationOutput, String)> {
+        if prompt_tokens.len() + cfg.max_tokens > rt.engine.max_context() {
+            anyhow::bail!(
+                "prompt ({} tokens) plus --max-tokens ({}) exceeds the engine context of {} tokens; raise LOOPY_INKLING2_CTX",
+                prompt_tokens.len(),
+                cfg.max_tokens,
+                rt.engine.max_context()
+            );
+        }
+        let mut stdout = io::stdout();
+        let mut decoder = rt.tokenizer.stream_decoder(true);
+        let mut full_text = String::new();
+        let out = inkling2_generate(&mut rt.engine, &mut rt.dspark, &mut rt.last_dspark, prompt_tokens, cfg, |toks| {
+            for &t in toks {
+                let piece = decoder.push(t);
+                if !piece.is_empty() {
+                    full_text.push_str(&piece);
+                    let _ = stdout.write_all(piece.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
+            true
+        })?;
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            full_text.push_str(&tail);
+            stdout.write_all(tail.as_bytes())?;
+        }
+        writeln!(stdout)?;
+        stdout.flush()?;
+        if let Some(ds) = rt.last_dspark.as_ref() {
+            eprintln!(
+                "[dspark] accept hist {:?}, gated {}, plain steps {}, draft {:.1} ms, verify {:.1} ms, inject {:.1} ms",
+                ds.hist, ds.gated, ds.plain_steps, ds.draft_ms, ds.verify_ms, ds.inject_ms
+            );
+        }
+        Ok((out, full_text))
+    };
+
+    if args.chat {
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        if let Some(ref sys) = args.system {
+            if !sys.is_empty() {
+                messages.push(ChatMessage::system(sys.clone()));
+            }
+        }
+        eprintln!(
+            "Interactive Inkling 2 chat ready (model={}, spec={}, /reset to clear, /exit to quit).",
+            args.model.display(),
+            spec_mode.name(),
+        );
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+        let sampling = sampling_from_args(&args);
+        loop {
+            eprint!("\n> ");
+            io::stderr().flush()?;
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if matches!(trimmed, "/exit" | "/quit") {
+                break;
+            }
+            if trimmed == "/reset" {
+                messages.clear();
+                if let Some(ref sys) = args.system {
+                    if !sys.is_empty() {
+                        messages.push(ChatMessage::system(sys.clone()));
+                    }
+                }
+                rt.engine.reset()?;
+                eprintln!("[chat] State cleared.");
+                continue;
+            }
+            messages.push(ChatMessage::user(trimmed.to_string()));
+            let formatted = format_chat_for_arch(
+                ModelArch::Inkling2,
+                &messages,
+                ChatFormatOptions::default(),
+            );
+            let prompt_tokens = rt
+                .tokenizer
+                .encode(&formatted, rt.tokenizer.add_bos_token())?;
+            let cfg = rt.generate_config(args.max_tokens, sampling, spec_mode, draft_len, false);
+            let (out, reply_text) = run_turn(&mut rt, &prompt_tokens, &cfg)?;
+            messages.push(ChatMessage::assistant(reply_text));
+            print_stats(&out, peak_rss_bytes());
+        }
+        return Ok(());
+    }
+
+    let raw_prompt = raw_prompt.unwrap_or_default();
+    let formatted = if args.chat_template {
+        let mut msgs = Vec::new();
+        if let Some(ref sys) = args.system {
+            if !sys.is_empty() {
+                msgs.push(ChatMessage::system(sys.clone()));
+            }
+        }
+        msgs.push(ChatMessage::user(raw_prompt));
+        format_chat_for_arch(ModelArch::Inkling2, &msgs, ChatFormatOptions::default())
+    } else {
+        raw_prompt
+    };
+
+    let prompt_tokens = rt
+        .tokenizer
+        .encode(&formatted, rt.tokenizer.add_bos_token())?;
+    let cfg = rt.generate_config(
+        args.max_tokens,
+        sampling_from_args(&args),
+        spec_mode,
+        draft_len,
+        false,
+    );
+    let (out, full_text) = run_turn(&mut rt, &prompt_tokens, &cfg)?;
+    let rss = peak_rss_bytes();
+    print_stats(&out, rss);
+    if args.profile {
+        eprintln!("{}", rt.engine.profile_table());
+    }
+
+    if let Some(ref dump_path) = args.dump_tokens_json {
+        if let Some(parent) = dump_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let dump = TokenDump {
+            model: args.model.display().to_string(),
+            spec_mode: spec_mode.name().to_string(),
+            prompt_tokens,
+            generated_tokens: out.token_ids.clone(),
+            text: full_text,
+            ttft_ms: out.ttft_ms,
+            prefill_tok_s: out.prefill_tok_s,
+            decode_tok_s: out.decode_tok_s,
+            eff_gb_s: out.decode_eff_gb_s,
+            spec_accept_rate: out.spec_stats.accept_rate(),
+            peak_rss_bytes: rss,
+        };
+        let file = std::fs::File::create(dump_path)?;
+        serde_json::to_writer_pretty(file, &dump)?;
+    }
+
+    Ok(())
+}
+
 pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     args.model = crate::models::resolve_model_arg(&args.model)?;
     if let Some(ref assistant) = args.assistant {
@@ -623,12 +801,7 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     match detect_model_arch(&args.model)? {
         ModelArch::Qwen4 => return execute_qwen4(args, raw_prompt),
-        ModelArch::Inkling2 => {
-            #[cfg(target_os = "macos")]
-            return execute_inkling2(args, raw_prompt);
-            #[cfg(not(target_os = "macos"))]
-            anyhow::bail!(INKLING2_METAL_WIP_MSG);
-        }
+        ModelArch::Inkling2 => return execute_inkling2(args, raw_prompt),
         ModelArch::Gemma4 => {}
     }
 

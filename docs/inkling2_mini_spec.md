@@ -492,13 +492,12 @@ Checks that catch the likely mistakes early:
 - Which unsloth files load on mainline llama.cpp, and the claim that their root files use `block_count = 48`.
 - Ollama support for `inkling2_loop`.
 - The DSpark details beyond `config.json` and the first 140 lines of `dspark.cpp`.
-- The 236 tok/s decode and 10,000 tok/s prefill figures are scaled from Qwen4 results, not measured.
 - Token counts in the bench prompt descriptions are estimates. No tokenizer run has been done on them.
 - `scripts/instabox_5090.sh test-inkling2 --real` calls `test_real_inkling2_mini_cuda` in `inkling2_cuda_tests.rs` and passes the model path in `LOOPY_INKLING2_GGUF`.
 
 ## 13. Implementation status
 
-Nothing here has run on a GPU. Every CUDA file compiles with real nvcc 12.9 (ptxas included) for `sm_120a` and `sm_120` in a local Docker image, and the whole workspace, including every GPU test binary, builds and links for Linux. `scripts/cuda_check_local.sh` repeats the nvcc and PDL checks. The CPU side is tested on macOS.
+Everything below has run on the RTX 5090 box (CUDA 13.0, driver 580). `cargo test --workspace` passes there, and so do all Inkling GPU suites and the real-model tests. Locally, every CUDA file still compiles with nvcc 12.9 in Docker for `sm_120a` and `sm_120`; `scripts/cuda_check_local.sh` repeats the nvcc and PDL checks. The CPU side is tested on macOS. "Box results" below has the measured numbers and what the first run changed.
 
 ### What exists
 
@@ -512,12 +511,14 @@ Nothing here has run on a GPU. Every CUDA file compiles with real nvcc 12.9 (ptx
 | DSpark drafter, CPU | `crates/loopy-core/src/dspark_config.rs`, `dspark_cpu_ref.rs` | 7 tests, including a speculative loop that must equal plain greedy |
 | Device weight layout | `crates/loopy-cuda/src/inkling2_layout.rs` | Host mirror of the repack, tested against `dequantize_row_nvfp4` |
 | Decode kernels | `crates/loopy-cuda/kernels/inkling2.cu` | nvcc, SASS and PDL scan |
+| Decode megakernel | `crates/loopy-cuda/kernels/inkling2_mega.cu`, `inkling2_mega_api.h` | nvcc (`sm_120a`/`sm_120`), 0 spills (203 regs) and PDL scan; `test_inkling2_mega_parity` passes (`LOOPY_INKLING2_MEGA`, default off) |
+| Batched decode kernels | `crates/loopy-cuda/kernels/inkling2_batch.cu`, `inkling2_batch_api.h` | nvcc and stack-0 verification; synthetic F16/FP8 and real `B=8`/`B=32` tests pass |
 | Split-K decode attention | `crates/loopy-cuda/kernels/inkling2_attn.cu` | nvcc, SASS, f64 host model of the split and merge order |
 | Fast prefill GEMMs | `crates/loopy-cuda/kernels/inkling2_prefill.cu` | nvcc, SASS, 17 host tests of encoders, quantizers, plans and scratch sizing |
 | Prefill flash attention | `crates/loopy-cuda/kernels/inkling2_prefill_attn.cu` | nvcc and SASS |
 | DSpark kernels | `crates/loopy-cuda/kernels/inkling2_dspark.cu` | nvcc and PDL scan |
 | Engine | `crates/loopy-engine/src/cuda/inkling2*.rs` | Linux build and link |
-| GPU tests | `crates/loopy-engine/tests/inkling2_*cuda_tests.rs` | Build and link only |
+| GPU tests | `crates/loopy-engine/tests/inkling2_*cuda_tests.rs` | Pass on the 5090 box: 32 synthetic tests across all 5 suites (`inkling2_cuda_tests` 13, `inkling2_attn_cuda_tests` 4, `inkling2_prefill_cuda_tests` 10, `inkling2_dspark_cuda_tests` 3, `inkling2_batch_cuda_tests` 2) plus all 6 `--ignored` real-model tests |
 
 ### Real-weights CPU run
 
@@ -537,53 +538,128 @@ DSpark acceptance on 4 short chat prompts at thinking effort 0, 64 new tokens ea
 
 - One kernel family takes 1 to 16 tokens with per-token arithmetic that does not depend on the count, so a verify window gives the same bits as single steps. Every fusion has an off switch and keeps that property.
 - NVFP4 nibbles unpack with `F2FP.F16.E2M1.UNPACK_B` on sm_120a (byte permutes elsewhere), weights load 128 bits at a time, lane counts per row fit the row width, and grids are sized from the SM count.
-- Top-k runs once per token inside the router launch. The attention mix folds into the QKV GEMV and the output mix, norm and argmax fold into the LM head. 386 launches per token, down from 412.
+- Top-k runs once per token inside the router launch. Every launch fusion sits behind `LOOPY_INKLING2_FUSE`, which is off by default because each one measured slower: the attention mix in the QKV GEMV, the output mix, norm and argmax in the LM head, and the controller and router rows in the mix launches. A fused mix runs at the start of every CTA of the bigger kernel and delays its first weight load. A separate one-CTA mix runs while the next GEMV prefetches its weights. A decode step is 484 launches.
+- Small kernels batch their loads: each thread loads several elements, then runs its fmaf chain in the original element order, so the bits match the unbatched loop. The residual mix, the controller kernels, the GEMV norm pass and the GEMV staging loop work this way. Attention spreads the K and V convs of a window over all 256 threads, then norms K and V on the warps that Phase B leaves free, in parallel with Phase B.
+- Small weight vectors (norm gammas, mix queries, the router selection bias, attention conv weights and clip vectors) are prefetched into L1 before the PDL wait. Prefetches issued after the wait measured slower every time they were tried.
+- One-token MoE down runs `ink2_moe_down1_kernel`: each CTA owns 8 rows of every selected expert and combines, convolves and adds the residual itself, with no cross-CTA counter. Windows keep the per-expert grid with the last-CTA combine. Gate/up reads the RMS scale the router launch already computed for the same input.
 - Attention is split-K over fixed 64-aligned key blocks with a last-CTA merge, so it fills the GPU at long context without an extra launch.
 - Windows group MoE tokens by expert, so each selected expert is read once per window.
 - PDL only for windows of up to 4 tokens, weight prefetch before the PDL wait, and an L2 persistence window over the state arena.
+- Where each kernel fires its PDL trigger is set per launch class and compiled in (`INK2_TRIG_DEFAULT`). The GEMVs and `ctrl_down` trigger after their wait, the one-token MoE down never triggers, and the rest trigger before their wait. A launch that starts early prefetches its weights, and that prefetch takes DRAM bandwidth from the kernel still streaming. Holding the QKV prefetch back until MoE down exits, and each GEMV's successor until the GEMV has passed its wait, gained 4.5%. Reading the modes from a constant-memory table at kernel entry instead cost 1.7%, so the table only exists in A/B builds.
 - Greedy argmax runs over soft-capped logits and the lowest id wins a tie, on CPU and GPU.
 - `--spec suffix` works. `--spec mtp` and `--spec auto` run DSpark when `--assistant <dspark.gguf>` is given.
 
 ### Prefill path
 
-- Prompts over 16 tokens run every token through the fast path in one chunk of up to 2048 tokens (sized from free memory), then the output mix and LM head on the last row.
-- Dense Q8_0 GEMMs use 3-stage `cp.async`, 128-row tiles, split-K on small grids and one launch for all matrices sharing an input. SiTU and the down-projection input encoding run in the gate/up epilogue.
-- Router and controllers run on BF16 tensor cores with the activation split into high and low parts.
-- NVFP4 experts take a tier from `LOOPY_INKLING2_PREFILL_FP4`: `int` (default, exact weights and 16-bit activations), `nvfp4x2` (two FP4 activation terms through the native OMMA) or `nvfp4` (one term). Non-sm_120a builds use `int`.
-- Attention uses tensor-core flash attention with the relative bias as a Toeplitz MMA and the sink folded into the softmax start.
+- Prompts over 16 tokens run through `Inkling2FastPrefill` in chunks of up to 2,048 tokens (sized from free device memory), then run output mix and the LM head on the last row.
+- Dense `Q8_0` GEMMs use 3-stage `cp.async`, 128-row tiles, split-K on small grids, and one launch per shared input. `ink2_prefill` fuses SiTU and the down-projection input encoding in the gate/up epilogue, hoists reciprocal block scales across `situ_quantize_tile` and `pf_prep_kernel`, vectorizes `pf_moe_combine_conv_vec4_kernel` and `pf_conv_resid_vec4_kernel`, and sizes `loopy_cuda_ink2pf_kv_prep` blocks by `head_dim`.
+- Router and loop controllers run batched BF16 tensor-core GEMMs with high/low activation splitting.
+- NVFP4 experts take a tier from `LOOPY_INKLING2_PREFILL_FP4`: `nvfp4` (default when hardware FP4 MMA is present and `hidden_size >= 256`), `nvfp4x2` (default for narrow `hidden_size < 256` synthetic models), or `int`. Non-`sm_120a` builds fall back to `int`.
+- Attention uses tensor-core flash attention with relative bias via Toeplitz MMA and the sink folded into the softmax start.
+
+### Batched path (`serve --parallel` and `bench --batch`)
+
+- `BatchInkling2Engine` (`crates/loopy-engine/src/cuda/inkling2_batch.rs`, `inkling2_batch.cu`) serves concurrent sequences with CUDA graph capture (`LOOPY_INKLING2_BATCH_GRAPH=1`), F16 KV below `max_batch = 32`, and FP8 E4M3 KV at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP8_KV`).
+- Dense projections switch from GEMV to tensor-core GEMMs at `n_active >= 8` (`LOOPY_INKLING2_BATCH_GEMM_MIN=8`), MoE defaults to persistent scheduling (`LOOPY_INKLING2_BATCH_MOE_PERSIST=1`, uniform `BN=16` or `32`), MoE combines/post-convs fuse via `moe_combine_post_conv`, and the LM head reduces argmax partials directly via `argmax_partials`.
+- Batched MoE defaults to `Fp4Tier::Int` below `max_batch = 16` (preserving single-stream token parity at `B=8`) and `Fp4Tier::Nvfp4x2` at `max_batch >= 16` (`LOOPY_INKLING2_BATCH_FP4`, with `LOOPY_INKLING2_BATCH_Q8_INT8=1` when not `int`).
 
 ### Environment switches
 
-Bisecting: `LOOPY_INKLING2_FUSE`, `LOOPY_INKLING2_FUSE_QKV_MIX`, `LOOPY_INKLING2_FUSE_HEAD`, `LOOPY_INKLING2_TOPK_ONCE`, `LOOPY_INKLING2_ATTN_SPLITK`, `LOOPY_INKLING2_PREFILL_FA`, `LOOPY_INKLING2_FAST_PREFILL`, `LOOPY_INKLING2_PREFILL_FP4`, `LOOPY_INKLING2_FP4_SF_SWAP`, `LOOPY_INKLING2_BF16`, `LOOPY_INKLING2_TANH_GUARD`, `LOOPY_INKLING2_L2_PERSIST`, `LOOPY_INKLING2_PDL`, `LOOPY_INKLING2_PDL_MAX_TOK`, `LOOPY_INKLING2_GRAPH`, `LOOPY_INKLING2_PREFETCH`.
+Bisecting: `LOOPY_INKLING2_FUSE` (default off), `LOOPY_INKLING2_MIX_GROUPED` (default off; grouped residual mix), `LOOPY_INKLING2_FUSE_CTRL`, `LOOPY_INKLING2_FUSE_ROUTER` (both only with `FUSE=1`), `LOOPY_INKLING2_FUSE_QKV_MIX`, `LOOPY_INKLING2_FUSE_HEAD`, `LOOPY_INKLING2_TOPK_ONCE`, `LOOPY_INKLING2_ATTN_SPLITK`, `LOOPY_INKLING2_PREFILL_FA`, `LOOPY_INKLING2_FAST_PREFILL`, `LOOPY_INKLING2_PREFILL_FP4` (default `nvfp4` on real widths), `LOOPY_INKLING2_DENSE_FP4`, `LOOPY_INKLING2_FP4_SF_SWAP`, `LOOPY_INKLING2_BF16`, `LOOPY_INKLING2_REPACK` (`off`, `attn-coda`, `all`; default `off`), `LOOPY_INKLING2_TANH_GUARD`, `LOOPY_INKLING2_L2_PERSIST`, `LOOPY_INKLING2_PDL`, `LOOPY_INKLING2_PDL_MAX_TOK`, `LOOPY_INKLING2_GRAPH`, `LOOPY_INKLING2_PREFETCH`, `LOOPY_INKLING2_GAMMA_PF` (1 = L1, the default, 2 = L2, 0 = off), `LOOPY_INKLING2_DOWN1`, `LOOPY_INKLING2_DOWN1_LPR16`, `LOOPY_INKLING2_DOWN1_SM_GRID`, `LOOPY_INKLING2_DOWN_SMALL`, `LOOPY_INKLING2_MEGA`, `LOOPY_INKLING2_TRIG`, `LOOPY_INKLING2_ATTN_TRIG`, `LOOPY_DSPARK_SHORTLIST` (default 0), `LOOPY_DSPARK_SUFFIX` (default off), `LOOPY_DSPARK_FIRST_GATE` (0.55), `LOOPY_DSPARK_GATE` (0.25), `LOOPY_DSPARK_MAX` (3), `LOOPY_DSPARK_ASYNC_INJECT` (1), `LOOPY_INKLING2_BATCH_FP8_KV`, `LOOPY_INKLING2_BATCH_FP4`, `LOOPY_INKLING2_BATCH_Q8_INT8`, `LOOPY_INKLING2_BATCH_DENSE_FP4`, `LOOPY_INKLING2_BATCH_MOE_PERSIST`, `LOOPY_INKLING2_BATCH_GEMM_MIN`, `LOOPY_INKLING2_BATCH_GRAPH`, `LOOPY_INKLING2_BATCH_PROFILE`.
 
-Tuning: `LOOPY_INKLING2_PREFILL_CHUNK`, `LOOPY_INKLING2_GEMV_RPW`, `LOOPY_INKLING2_GATE_UP_RPW`, `LOOPY_INKLING2_DOWN_RPW`, `LOOPY_INKLING2_GEMV_WAVES`, `LOOPY_INKLING2_LPR`, `LOOPY_INKLING2_SMEM_KB`, `LOOPY_INKLING2_L2_PERSIST_MB`, `LOOPY_INKLING2_PIPE_DEPTH`, `LOOPY_INKLING2_CTX`. Build time: `LOOPY_CUDA_INKLING2_FMAD=1` drops `--fmad=false` for inkling2.cu.
+`LOOPY_INKLING2_TRIG` works only in a build with `LOOPY_CUDA_INKLING2_TRIG_RUNTIME=1`. It takes one digit per launch class, in this order: embed, mix, mix tail, `ctrl_down`, `ctrl_apply`, GEMV, argmax, unsplit attention, gate/up, windowed down, one-token down, top-k. A digit is 0 (trigger before the wait), 1 (after the wait), 2 (at the kernel's late point, only the one-token down has one) or 3 (never, dependents launch as CTAs exit). The compiled-in default is `000101000030`. `LOOPY_INKLING2_ATTN_TRIG` sets split attention's mode (0, 1 or 3, default 0) in any build, because it travels in the kernel arguments.
+
+Tuning: `LOOPY_INKLING2_PREFILL_CHUNK`, `LOOPY_INKLING2_GEMV_RPW`, `LOOPY_INKLING2_GATE_UP_RPW`, `LOOPY_INKLING2_DOWN_RPW`, `LOOPY_INKLING2_DOWN1_ROWS`, `LOOPY_INKLING2_GEMV_WAVES`, `LOOPY_INKLING2_LPR`, `LOOPY_INKLING2_SMEM_KB`, `LOOPY_INKLING2_L2_PERSIST_MB`, `LOOPY_INKLING2_PIPE_DEPTH`, `LOOPY_INKLING2_CTX`. Build time: `LOOPY_CUDA_INKLING2_FMAD=1` drops `--fmad=false` for inkling2.cu. `LOOPY_CUDA_INKLING2_TRIG_RUNTIME=1` reads the PDL trigger modes from `LOOPY_INKLING2_TRIG`.
 
 Profiling: `LOOPY_INKLING2_PROFILE`, `LOOPY_INKLING2_PREFILL_PROFILE`. Tests read `LOOPY_INKLING2_GGUF`, `LOOPY_INKLING2_DSPARK_GGUF` and `LOOPY_INKLING2_REAL_CPU`.
 
-### First box run, in order
+### Box results
 
-1. `cargo build --release` on the box. The local Docker build already links, so a failure here means a toolkit or driver difference.
-2. Synthetic parity in `inkling2_cuda_tests` with defaults, then with `LOOPY_INKLING2_FUSE=0` if anything fails. The FP4 nibble order shows up here.
-3. `inkling2_attn_cuda_tests`: split-K against the old kernel and window bitwise checks. The last-CTA counter with PDL and graph replay is the main risk.
-4. `inkling2_prefill_cuda_tests`: each GEMM against its f64 host reference per tier. If the `nvfp4` tiers fail on scale placement, retry with `LOOPY_INKLING2_FP4_SF_SWAP=1`.
-5. `inkling2_dspark_cuda_tests`: taps, drafter parity, spec output equal to plain greedy.
-6. The real-model tests, teacher-forced agreement against `bench/results/inkling2_f32_reference.json`, then `bench-inkling2`.
-7. A/B the fusions that recompute work per CTA (`LOOPY_INKLING2_FUSE_QKV_MIX`, `LOOPY_INKLING2_FUSE_HEAD`) and the build-time FMA switch.
+RTX 5090, CUDA 13.0, llama.cpp at the pinned commit, `bench-inkling2` with 5 interleaved rounds (`2026-12-13`). Reports are in `bench/results/comparison_inkling2_5090.md` and `bench/results/comparison_inkling2_dspark_5090.md`.
+
+| Case | llama.cpp tok/s | loopy prior (`12-08`) | loopy current (`12-13`) | vs llama.cpp |
+|---|---:|---:|---:|---:|
+| `pp128` | 3,585.3 | 2,770.4 | 4,036.2 | 1.13x |
+| `pp512` | 7,654.6 | 6,178.9 | 10,095.8 | 1.32x |
+| `pp2048` | 6,757.5 | 9,334.6 | 15,979.5 | 2.36x |
+| `tg128` | 133.2 | 210.8 | 211.7 | 1.59x |
+| `tg256` | 134.2 | 209.9 | 210.7 | 1.57x |
+
+End to end across the 4 bench prompts (`short_qa`, `code_refactor`, `long_context`, `story_gen`):
+
+- Plain decode (`loopy:off`): 201.0 to 210.7 tok/s (mean 206.7) vs `llama:none` at 123.4 to 127.6 tok/s (mean 125.8). Long-context prefill (3,055 tokens) hits 14,692.5 tok/s (`207.9 ms` TTFT) vs `llama:none` at 5,221.8 tok/s (`621.4 ms` TTFT).
+- DSpark decode (`loopy:mtp`): 216.1 to 283.4 tok/s (mean 244.6 tok/s, 1.94x vs `llama:none`), accepting 2.21 to 3.32 tokens per verify step (`55.8%` to `81.9%`). Two default fixes unlocked this over the initial 142 to 192 tok/s DSpark run: setting the Inkling 2 DSpark shortlist default to 0 (removing false confidence gating and vocabulary truncation) and turning `LOOPY_DSPARK_SUFFIX` off by default so 2-token history hits no longer preempt stronger neural drafts.
+- Real-model prefill tiers in `test_real_inkling2_mini_fast_prefill` (`pp128` / `pp512` / `pp2048`): `int` hits 3,582 / 7,460 / 9,285 tok/s, `nvfp4x2` hits 4,046 / 11,301 / 14,401 tok/s, and `nvfp4` hits 4,094 / 12,373 / 16,541 tok/s.
+- Opt-in load-time Q8-to-NVFP4 repack (`--repack all`, separate `loopy bench` run): plain `tg128` reaches 242.1 tok/s (4-prompt mean 235.6), and `--repack all` with DSpark reaches a 4-prompt mean of 265.7 tok/s (`304.8 tok/s` on `long_context`), trading exact Q8 parity (`2/4` or `3/4` near-ties vs `4/4` default).
+- Batched concurrent decode (5 interleaved rounds vs `llama-server` for `B=8, 16`, plus 3-round standalone `loopy bench` medians for `B=32, 64` since `llama-server` OOMs at `B=32` trying to allocate 7,680 MiB of KV cache):
+
+| Batch size | `llama-server` agg tok/s | `loopy` agg tok/s | Speedup | Notes |
+|---|---:|---:|---:|---|
+| `B=8` | 317.2 | 487.1 | 1.54x | `loopy` 0/40 slot parity fails vs `llama` 5/40; TTFT 371 ms vs 1,208 ms |
+| `B=16` | 333.2 | 919.6 | 2.76x | `loopy` 0/80 slot parity fails vs `llama` 3/80; TTFT 719 ms vs 1,853 ms |
+| `B=32` | OOM | 1,493.1 | n/a | 3-round standalone `loopy bench` median (`per_stream 46.7 tok/s`); 3,085.7 agg tok/s on 32-tok short prompt test |
+| `B=64` | OOM | 2,652.5 | n/a | 3-round standalone `loopy bench` median (`per_stream 41.5 tok/s`) |
+
+Parity against `bench/results/inkling2_f32_reference.json`: `loopy:off`, `loopy:suffix`, and `loopy:mtp` each show 4/4 divergences at reference near-ties (margin 0.03 to 0.09 logits); `llama:none` and `llama:ngram-simple` show 3/4 near-ties plus non-near-tie divergences on `story_gen` (margin 0.31 and 0.48).
+
+Decode tuning on the box, in order, real model, graph decode:
+
+| Change | tok/s |
+|---|---:|
+| First correct run | 124.7 |
+| Mix inputs loaded with static indexes (`ink2_mix_load`) | 143.4 |
+| `LOOPY_INKLING2_FUSE` default off | 153.1 |
+| Attention Phase A convs spread over all threads | 172.8 |
+| Mix loops batched, 3 elements per thread | 181.0 |
+| Controller kernels and GEMV norm pass batched | 188.8 |
+| One-token MoE down without the cross-CTA combine (`ink2_moe_down1_kernel`) | 189.8 |
+| Norm gammas prefetched into L1 before the PDL wait | 190.8 |
+| Router top-k rank loop unrolled, selection bias prefetched | 191.3 |
+| Mix query and gamma prefetched (mix launch and QKV-fused mix) | 193.6 |
+| GEMV staging loads batched, 4 float4 per thread | 194.1 |
+| Attention conv weights and clip vectors prefetched | 195.4 |
+| Attention relative-bias loads moved into the key load batch | 195.7 |
+| Gate/up reuses the router's RMS scale | 196.7 |
+| Standalone mix prep loads 9 elements per thread per pass | 198.3 |
+| Attention K/V norms on the warps Phase B leaves free | 200.5 |
+| One-token MoE down never triggers PDL (runtime trigger table, which itself costs about 3 tok/s) | 200.4 |
+| GEMVs trigger after their wait | 203.4 |
+| `ctrl_down` triggers after its wait | 206.2 |
+| Trigger modes compiled in | 209.7 |
+
+The attention change came from clock64 stamps per phase. One warp ran all the convs of the new token while the other 7 waited, about 40,000 cycles of the roughly 24 us launch, and every split waited on that CTA in the merge. Attention is now 11.3 us per launch. None of these changes alter the arithmetic order, and the bench output tokens are identical before and after.
+
+The second round started from clock64 stamps with PDL on. With PDL off every launch's first global load waits about 7,000 cycles (2.4 us) at the kernel boundary, so nsys durations taken with PDL off overstate the kernels' own time. With PDL on that wait folds into `griddepcontrol.wait`. What was left after the wait was mostly chains of dependent loads: weight vectors missing to DRAM inside a pass, passes of 3 elements that cost 3 round trips, and one warp doing work 5 idle warps could share. Each fix keeps the per-element arithmetic and the reduction trees, and the real-model test (window against single steps, graph against direct) plus the CPU-reference suites pass after every change.
+
+Tried in the second round and reverted: prefetching the down rows inside `ink2_moe_down1_kernel` after the wait (185.1 against 189.0), gate/up CTAs prefetching their expert's down rows at the end (196.9 against 198.4), batching the down1 activation staging (197.0 against 198.3), L1 instead of L2 prefetch for the controller weights (no change), widening the GEMV norm and `ctrl_down` batches (no change), and 4 or 16 rows per CTA in `ink2_moe_down1_kernel` (180.4 and 183.7 against 189.8 at 8). `LOOPY_INKLING2_FUSE=1` still loses, 176.2 against 196.7, most of it from the fused controller. A rank batch of 32 in `ctrl_apply` crashes nvcc 12.9.
+
+The third round started from a no-op experiment. A 288-CTA empty kernel placed after MoE down made decode faster, not slower, so something that launched early was hurting down. With PDL, a kernel that triggers before its wait lets the next launch start and issue its weight prefetch (21 MB for the QKV GEMV) while the current kernel still streams its own weights. A per-class trigger table found the placement above. Single-class results against 200.4 with only down held back: GEMV after the wait 203.4, never 201.4; `ctrl_down` and `ctrl_apply` both after the wait 205.6, `ctrl_down` alone 206.0, `ctrl_apply` alone 205.0, both never 198.6; split attention after the wait 198.8, never 199.4; mix after the wait 203.0. Gate/up, top-k and embed made no difference either way. Letting down trigger at its late point instead of never lost 2.1.
+
+Tried in the third round and reverted. Issuing a lane's unit loads in batches in gate/up (5 units) and the one-token down (all 9) lost: 203.3 with both against 205.7 without, about 204.3 with either alone. The plain loop waits on one DRAM round trip per unit, but more loads in flight made both kernels slower, as with the post-wait prefetches in round two. Under the new triggers every fusion still loses against 206.2: QKV mix 200.9, head 204.7, router 204.3, all three 199.7, everything 185.9. Rechecked knobs held: `DOWN1_ROWS` 16 (202.3) and 4 (196.8), `GEMV_WAVES` 3 (205.0), `GATE_UP_RPW` 2 (204.0). Weight prefetch off now costs 3.7% (198.5), up from 1%.
+
+A/B results from the first round that kept the defaults: `GEMV_WAVES` 1 (158.9), 3 (171.9) and 4 (171.4) against 2 (172.7); `LPR` 16 (162.9) and 8 (157.0); `FUSE_HEAD`, `TOPK_ONCE` and PDL make no measurable difference; L2 persistence off drops 3%, weight prefetch off 1%.
+
+Where a 5.4 ms decode step went at 188 tok/s (nsys, PDL off, so each launch includes the boundary wait above): NVFP4 MoE 1.40 ms (gate/up at about 70% of DRAM bandwidth, down at about 52%), QKV GEMV 0.77 ms (19 us for 21 MB of `Q8_0`), attention 0.55 ms, single-CTA residual mixes 0.51 ms, controllers 0.44 ms, attention output GEMV 0.39 ms, router 0.37 ms, LM head 0.33 ms. Unrolling the GEMV unit loop did not help, so the QKV GEMV is not load-serialized.
+
+The same nsys view at 206 tok/s, before the triggers were compiled in: 5.00 ms of kernel time in a 6.59 ms step. Gate/up 0.97 ms (19.1 us per NVFP4 visit for 23.9 MB), QKV GEMV 0.90 ms, one-token down 0.64 ms (13.3 us for 11.9 MB), attention 0.49 ms, mixes 0.47 ms, controllers 0.44 ms, attention output GEMV 0.39 ms, router 0.35 ms, LM head 0.33 ms. Take about 2.4 us off each launch for the boundary wait and gate/up runs near 80% of DRAM bandwidth, down near 60%.
+
+Fixes from the first run:
+
+- DSpark GPU tests use head_dim 32, which the CUDA drafter requires.
+- The exact-against-fast prefill tests select all experts. With top-8 routing, router near-ties (top-2 margin 1.4e-4 on the synthetic model) flip expert choice between paths that are not bitwise equal. Tolerances per FP4 tier are set from measured worst cases.
+- DSpark prompt taps come from the fast prefill (`prefill_fast_with_taps`). Taps from exact windows put the drafter on a slightly different context, and speculative output split from plain greedy at token 203.
 
 ### Speed expectations
 
-Planning numbers for the RTX 5090 with the NVFP4 file. None are measured.
+Planning numbers from before the box run, next to the measured ones.
 
-| Metric | First correct run | After box tuning | Ceiling |
-|---|---:|---:|---:|
-| Plain decode, tg128 | 150 to 220 tok/s | 240 to 290 tok/s | 464 tok/s (3.87 GB per token with BF16 controllers) |
-| Decode with DSpark | about plain | plain plus 0 to 20% | set by acceptance |
-| Prefill pp128, `int` tier | about 3,000 tok/s | | bound by reading about 27 GB of experts |
-| Prefill pp512, `int` / `nvfp4x2` / `nvfp4` | 3,900 / 7,300 / 8,500 tok/s | | |
-| Prefill pp2048, `int` / `nvfp4x2` / `nvfp4` | 5,500 / 10,000 / 12,000 tok/s | | |
+| Metric | Planned, first run | Planned, after tuning | Measured (`12-08`) | Measured (`12-13`) | Ceiling |
+|---|---:|---:|---:|---:|---:|
+| Plain decode, tg128 | 150 to 220 tok/s | 240 to 290 tok/s | 210.8 tok/s | 211.7 tok/s (242.1 `--repack all`) | 464 tok/s (3.87 GB per token with BF16 controllers) |
+| Decode with DSpark (`--spec mtp`) | about plain | plain plus 0 to 20% | 142 to 192 tok/s | 216.1 to 283.4 tok/s (244.6 mean; 265.7 `--repack all`) | set by acceptance |
+| Prefill pp128 | about 3,000 tok/s (`int`) | | 2,770 tok/s | 4,036 tok/s (`nvfp4`) | bound by active experts |
+| Prefill pp512 | 3,900 / 7,300 / 8,500 tok/s | | 6,179 tok/s | 10,096 tok/s (`nvfp4`) | |
+| Prefill pp2048 | 5,500 / 10,000 / 12,000 tok/s | | 9,335 tok/s | 15,980 tok/s (`nvfp4`) | |
+| Batched decode `B=16` / `B=32` / `B=64` | | | not run | 919.6 / 1,493.1 / 2,652.5 agg tok/s | |
 
-Plain decode: 386 launches per token at about 2.5 us each is close to 1 ms per token on top of about 2.5 ms of weight reads at 85% of peak bandwidth, which gives about 285 tok/s. Qwen4 reached 53% of its ceiling, which here is about 245.
-
-DSpark: the measured 2.70 tokens per verify step is the problem. A window of T tokens reads each selected expert once, but different tokens pick different experts. With independent routing, a 4-token window reads about 29 of 128 experts per visit instead of 8, so it moves about 8.7 GB against 3.9 GB for one token. That is 2.2 times the cost of a plain step for about 2.2 accepted tokens. Real routing is somewhat correlated across neighbouring tokens, so the box should land between break-even and a modest gain, in line with Unsloth's 1.1 to 1.2 times on llama.cpp. The adaptive policy shortens drafts when acceptance drops, and `--spec off` stays the default.
-
-Prefill: the `int` tier is limited by expert compute at two 8-bit MMAs per 16-bit activation. The FP4 tiers use the native OMMA and trade accuracy for speed; pick one only after teacher-forced agreement on the box.
+Single-stream plain decode sits at 46% of the un-repacked bandwidth ceiling (484 launches per step), reaching 52% (`242.1 tok/s`) with `--repack all`. With stack spills cleared, grouped mix disabled on small windows, and DSpark shortlist and suffix overrides disabled, speculative decoding beats plain decode across all four benchmark prompts (216.1 to 283.4 tok/s). Prefill reaches 15,980 tok/s on `pp2048` (`nvfp4` default) and concurrent serving scales to 2,653 agg tok/s at `B=64`.

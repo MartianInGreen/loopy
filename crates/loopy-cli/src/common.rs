@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use loopy_core::{detect_architecture, ModelArch, SamplingParams, DEFAULT_SHORTLIST_SIZE};
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::CudaQwen4Engine as Qwen4EngineImpl;
@@ -10,6 +10,12 @@ use loopy_engine::CudaQwen4Engine as Qwen4EngineImpl;
 use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
 #[cfg(target_os = "macos")]
 use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkling2Engine};
+#[cfg(not(target_os = "macos"))]
+use loopy_engine::{
+    dspark_policy_from_env, generate_dspark, warmup_dspark, CudaDSparkDrafter,
+    CudaInkling2Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput, Inkling2RepackMode,
+    Inkling2Weights,
+};
 use loopy_engine::Qwen4Weights;
 use loopy_engine::{
     AssistantWeights, Device, EngineConfig, Gemma4Assistant, Gemma4Engine, GenerateConfig,
@@ -23,6 +29,14 @@ use loopy_gguf::{
 
 use crate::SpecArg;
 
+/// Load-time quantization repack policy for architectures that support it (Inkling 2 Mini).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RepackArg {
+    Off,
+    AttnCoda,
+    All,
+}
+
 /// Shared v2 runtime options across `run`, `serve`, and `bench`.
 #[derive(Debug, Clone, Args)]
 pub struct RuntimeOpts {
@@ -34,9 +48,13 @@ pub struct RuntimeOpts {
     #[arg(long, default_value_t = DEFAULT_MTP_DRAFT_CONF)]
     pub draft_conf: f32,
 
-    /// Dynamic shortlist vocabulary size for fast MTP drafting (0 disables shortlist).
-    #[arg(long, default_value_t = DEFAULT_SHORTLIST_SIZE)]
-    pub draft_shortlist: usize,
+    /// Dynamic shortlist vocabulary size for fast MTP drafting (defaults to 16384 on Qwen4/Gemma4/Metal, 0 on CUDA DSpark; 0 disables).
+    #[arg(long)]
+    pub draft_shortlist: Option<usize>,
+
+    /// Opt-in load-time weight repack (`off`, `attn-coda`, or `all`); falls back to `LOOPY_INKLING2_REPACK`.
+    #[arg(long, value_enum)]
+    pub repack: Option<RepackArg>,
 
     /// Keep Qwen4's attention K/V cache out of GPU memory (Metal, single stream). With no value
     /// the cache lives in pageable host memory; with a directory it lives in a temporary file
@@ -46,6 +64,10 @@ pub struct RuntimeOpts {
 }
 
 impl RuntimeOpts {
+    pub fn draft_shortlist_or(&self, default: usize) -> usize {
+        self.draft_shortlist.unwrap_or(default)
+    }
+
     /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
     pub fn reject_kv_offload(&self, engine: &str) -> anyhow::Result<()> {
         if self.kv_offload.is_some() {
@@ -60,7 +82,8 @@ impl Default for RuntimeOpts {
         Self {
             no_pack: false,
             draft_conf: DEFAULT_MTP_DRAFT_CONF,
-            draft_shortlist: DEFAULT_SHORTLIST_SIZE,
+            draft_shortlist: None,
+            repack: None,
             kv_offload: None,
         }
     }
@@ -123,8 +146,8 @@ impl LoadedRuntime {
         // costs far more than the full-vocabulary head saves: on Gemma 4 31B the default
         // shortlist gave 2.8 tokens per verify pass and no shortlist 3.5. An explicit
         // `--draft-shortlist` other than the default still wins.
-        if opts.draft_shortlist == DEFAULT_SHORTLIST_SIZE && lw.weights.iq_dense() {
-            opts.draft_shortlist = 0;
+        if opts.draft_shortlist.is_none() && lw.weights.iq_dense() {
+            opts.draft_shortlist = Some(0);
         }
         // A MoE model with IQ experts pays about 30% of a decode step for each drafted token: every
         // token of the verify window runs its own 8 experts, while the dense matrices are shared.
@@ -168,8 +191,9 @@ impl LoadedRuntime {
                     cache,
                     fp16_acc,
                 )?;
-                if opts.draft_shortlist > 0 {
-                    let _ = asst.ensure_shortlist(engine.weights().gguf(), opts.draft_shortlist);
+                let shortlist = opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE);
+                if shortlist > 0 {
+                    let _ = asst.ensure_shortlist(engine.weights().gguf(), shortlist);
                 }
                 Some(asst)
             }
@@ -205,7 +229,7 @@ impl LoadedRuntime {
             spec_mode,
             auto_mtp_draft_len,
             draft_conf: self.runtime_opts.draft_conf,
-            draft_shortlist: self.runtime_opts.draft_shortlist,
+            draft_shortlist: self.runtime_opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE),
             chunk_size: self.engine.engine_config().default_chunk_size,
             stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
             eos_token_id: Some(self.tokenizer.eos_token_id()),
@@ -295,7 +319,7 @@ impl LoadedQwen4Runtime {
             spec_mode,
             auto_mtp_draft_len,
             draft_conf: self.runtime_opts.draft_conf,
-            draft_shortlist: self.runtime_opts.draft_shortlist,
+            draft_shortlist: self.runtime_opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE),
             chunk_size: self.engine.config().default_chunk_size,
             stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
             eos_token_id: Some(self.tokenizer.eos_token_id()),
@@ -374,12 +398,162 @@ impl LoadedInkling2Runtime {
             spec_mode,
             auto_mtp_draft_len: draft_len,
             draft_conf: self.runtime_opts.draft_conf,
-            draft_shortlist: self.runtime_opts.draft_shortlist,
+            draft_shortlist: self.runtime_opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE),
             chunk_size: self.engine.config().default_chunk_size,
             stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
             eos_token_id: Some(self.tokenizer.eos_token_id()),
             prefix_cache,
         }
+    }
+}
+
+/// Loaded CUDA runtime for Inkling 2 (`inkling2`, `inkling2_loop`).
+#[cfg(not(target_os = "macos"))]
+pub struct LoadedInkling2Runtime {
+    pub engine: CudaInkling2Engine,
+    /// DSpark drafter from `--assistant`. `--spec mtp` and `--spec auto` use it.
+    pub dspark: Option<CudaDSparkDrafter>,
+    /// Draft timings and accept histogram of the last DSpark generation.
+    pub last_dspark: Option<DSparkRunStats>,
+    pub tokenizer: Tokenizer,
+    pub model_load_ms: f64,
+    pub runtime_opts: RuntimeOpts,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resolve_inkling2_repack(opts: &RuntimeOpts) -> Inkling2RepackMode {
+    match opts.repack {
+        Some(RepackArg::Off) => Inkling2RepackMode::Off,
+        Some(RepackArg::AttnCoda) => Inkling2RepackMode::AttnCoda,
+        Some(RepackArg::All) => Inkling2RepackMode::All,
+        None => Inkling2RepackMode::from_env(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LoadedInkling2Runtime {
+    pub fn load(
+        model_path: &Path,
+        drafter_path: Option<&Path>,
+        fp16_acc: bool,
+        profile: bool,
+        opts: &RuntimeOpts,
+    ) -> anyhow::Result<Self> {
+        let t0 = Instant::now();
+        let device = Device::system_default()?;
+        let repack_mode = resolve_inkling2_repack(opts);
+        let weights = Arc::new(Inkling2Weights::load_from_gguf_with_repack(
+            device,
+            model_path,
+            repack_mode,
+        )?);
+        let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        let engine_cfg = EngineConfig {
+            fp16_acc,
+            profile,
+            ..EngineConfig::default()
+        };
+        let mut engine = CudaInkling2Engine::new(weights, engine_cfg)?;
+        // One dummy step so the first request does not pay for graph capture.
+        engine.warmup()?;
+        let dspark = match drafter_path {
+            Some(path) => {
+                let gguf = Arc::new(GgufFile::open(path)?);
+                let dopts = DSparkCudaOptions::for_engine(&engine, opts.draft_shortlist_or(0));
+                let mut drafter = CudaDSparkDrafter::load(&engine, gguf, &dopts)?;
+                warmup_dspark(&mut engine, &mut drafter)?;
+                eprintln!(
+                    "[spec] DSpark drafter {} ({:.0} MiB on device, shortlist {} rows, context {})",
+                    path.display(),
+                    drafter.vram_bytes() as f64 / (1u64 << 20) as f64,
+                    drafter.n_short(),
+                    drafter.max_context()
+                );
+                Some(drafter)
+            }
+            None => None,
+        };
+        let model_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(Self {
+            engine,
+            dspark,
+            last_dspark: None,
+            tokenizer,
+            model_load_ms,
+            runtime_opts: opts.clone(),
+        })
+    }
+
+    pub fn generate_config(
+        &self,
+        max_tokens: usize,
+        sampling: SamplingParams,
+        spec_mode: SpecMode,
+        auto_mtp_draft_len: usize,
+        prefix_cache: bool,
+    ) -> GenerateConfig {
+        GenerateConfig {
+            max_tokens,
+            sampling,
+            spec_mode,
+            auto_mtp_draft_len,
+            draft_conf: self.runtime_opts.draft_conf,
+            draft_shortlist: self.runtime_opts.draft_shortlist_or(0),
+            chunk_size: self.engine.config().default_chunk_size,
+            stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
+            eos_token_id: Some(self.tokenizer.eos_token_id()),
+            prefix_cache,
+        }
+    }
+
+    pub fn generate<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        cfg: &GenerateConfig,
+        on_tokens: F,
+    ) -> anyhow::Result<GenerationOutput>
+    where
+        F: FnMut(&[u32]) -> bool,
+    {
+        inkling2_generate(
+            &mut self.engine,
+            &mut self.dspark,
+            &mut self.last_dspark,
+            prompt_tokens,
+            cfg,
+            on_tokens,
+        )
+    }
+}
+
+/// Generates with the CUDA Inkling 2 engine, or with DSpark drafts when `cfg.spec_mode` is `Mtp`
+/// and a drafter is loaded.
+#[cfg(not(target_os = "macos"))]
+pub fn inkling2_generate<F>(
+    engine: &mut CudaInkling2Engine,
+    dspark: &mut Option<CudaDSparkDrafter>,
+    last_dspark: &mut Option<DSparkRunStats>,
+    prompt_tokens: &[u32],
+    cfg: &GenerateConfig,
+    on_tokens: F,
+) -> anyhow::Result<GenerationOutput>
+where
+    F: FnMut(&[u32]) -> bool,
+{
+    *last_dspark = None;
+    match (cfg.spec_mode, dspark.as_mut()) {
+        (SpecMode::Mtp { draft_len }, Some(drafter)) => {
+            let mut policy = dspark_policy_from_env(drafter.config());
+            policy.cap_max_draft(draft_len);
+            let mut stats = DSparkRunStats::default();
+            let out = generate_dspark(engine, drafter, prompt_tokens, cfg, &mut policy, &mut stats, on_tokens)?;
+            *last_dspark = Some(stats);
+            Ok(out)
+        }
+        (SpecMode::Mtp { .. }, None) => {
+            anyhow::bail!("--spec mtp on Inkling 2 needs the DSpark drafter: pass --assistant <dspark.gguf>")
+        }
+        _ => Ok(engine.generate_with_callback(prompt_tokens, cfg, on_tokens)?),
     }
 }
 
@@ -391,6 +565,7 @@ pub const DEFAULT_QWEN4_MTP_DRAFT_LEN: usize = 1;
 /// Converts CLI `--spec` and `--draft-len` into engine `SpecMode` plus effective draft length,
 /// using architecture-appropriate default MTP draft depth (`1` for Qwen4, `6` for Gemma 4).
 /// Error message while Inkling 2 Metal inference engine is not yet wired up.
+#[cfg(target_os = "macos")]
 pub const INKLING2_METAL_WIP_MSG: &str =
     "Inkling 2 Metal engine not yet implemented; use loopy inspect or loopy reference on macOS";
 

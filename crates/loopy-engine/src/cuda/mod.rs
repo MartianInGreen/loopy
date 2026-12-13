@@ -1,6 +1,11 @@
 pub mod assistant;
 pub mod batch;
 pub mod gemma4;
+pub mod inkling2;
+pub mod inkling2_batch;
+pub mod inkling2_dspark;
+pub mod inkling2_prefill;
+pub mod inkling2_weights;
 pub mod kv_cache;
 pub mod qwen4;
 pub mod qwen4_batch;
@@ -17,6 +22,16 @@ pub use batch::{
     MAX_BATCH_SEQS,
 };
 pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput, SamplingMode};
+pub use inkling2::{CudaInkling2Engine, INKLING2_MAX_WINDOW};
+pub use inkling2_batch::{BatchInkling2Engine, INKLING2_MAX_BATCH_SEQS};
+pub use inkling2_dspark::{
+    dspark_policy_from_env, generate_dspark, generate_dspark_with, warmup_dspark,
+    CudaDSparkDrafter, DSparkCudaOptions, DSparkRunStats,
+};
+pub use inkling2_prefill::{Inkling2FastPrefill, Inkling2PrefillSlot};
+pub use inkling2_weights::{
+    Inkling2LayerWeights, Inkling2LoopWeights, Inkling2RepackMode, Inkling2Weights,
+};
 pub use kv_cache::{BatchedKvCache, KvCache, DEFAULT_SWA_SLACK};
 pub use qwen4::{CudaQwen4Engine, UnifiedMtpStepResult};
 pub use qwen4_batch::BatchQwen4Engine;
