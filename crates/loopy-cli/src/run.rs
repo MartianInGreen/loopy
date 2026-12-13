@@ -17,7 +17,7 @@ use crate::common::{
     format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime,
 };
 use crate::common::{
-    detect_model_arch, prepare_prefix_cache_safe, resolve_spec_mode, LoadedRuntime, RuntimeOpts,
+    detect_model_arch, prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts,
 };
 use crate::sys::{format_bytes, peak_rss_bytes};
 use crate::SpecArg;
@@ -96,6 +96,11 @@ pub struct RunArgs {
     /// Dump prompt and generated token IDs plus timing stats to a JSON file.
     #[arg(long)]
     pub dump_tokens_json: Option<PathBuf>,
+
+    /// Qwen4 context size in tokens, prompt plus output (default 8192).
+    /// For Gemma 4 it is the starting size of the full-attention K/V, which grows on demand.
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
 
     #[command(flatten)]
     pub runtime_opts: RuntimeOpts,
@@ -289,6 +294,7 @@ fn execute_qwen4(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result<()
         &args.model,
         args.fp16_acc,
         args.profile,
+        args.ctx_size,
         &args.runtime_opts,
     )?;
     let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
@@ -804,11 +810,11 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         args.assistant.as_deref(),
         args.fp16_acc,
         args.profile,
+        args.ctx_size,
         &args.runtime_opts,
     )?;
 
-    let (spec_mode, draft_len) =
-        resolve_spec_mode(args.spec, args.draft_len, rt.assistant.is_some())?;
+    let (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
 
     if args.chat {
         return run_interactive_chat(&mut rt, &args, spec_mode, draft_len);

@@ -270,6 +270,34 @@ pub struct Ink2AttnParams {
     pub is_swa: u32,
     pub use_pos_arr: u32,
     pub kq_scale: f32,
+    pub lpk_min_keys: u32,
+}
+
+/// Full-attention decode and verify tokens with at least this many keys use
+/// `ink2_attn_decode_split_lpk`. The stored token streams all stay below it.
+/// `LOOPY_INKLING2_ATTN_LPK_MIN` overrides it (0 turns the kernel off).
+pub const INK2_ATTN_LPK_MIN_KEYS: u32 = 4096;
+
+fn attn_lpk_min_keys() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("LOOPY_INKLING2_ATTN_LPK_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(INK2_ATTN_LPK_MIN_KEYS)
+    })
+}
+
+/// `ink2_attn_decode_split_g3` is the generic split kernel compiled for 3 query heads per KV
+/// head of 128 dims. `LOOPY_INKLING2_ATTN_G3=0` falls back to the generic kernel.
+fn attn_split_kernel(n_heads: u32, n_kv_heads: u32, hd: u32) -> &'static str {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LOOPY_INKLING2_ATTN_G3").map_or(true, |v| v.trim() != "0"));
+    if on && hd == 128 && n_heads == 3 * n_kv_heads {
+        "ink2_attn_decode_split_g3"
+    } else {
+        "ink2_attn_decode_split"
+    }
 }
 
 pub const fn ink2_attn_partial_floats(
@@ -1024,6 +1052,10 @@ impl Inkling2OpsKernels {
             max_pos_in_window + 1
         };
         let max_splits = max_keys.div_ceil(INK2_ATTN_SPLIT_KEYS).max(1);
+        // The lpk kernel is compiled for 3 query heads per KV head of 128 dims, one key per
+        // thread of a 128-thread group.
+        let lpk_ok = !is_swa && hd == 128 && n_heads == 3 * n_kv_heads && INK2_ATTN_SPLIT_KEYS == 128;
+        let lpk_min_keys = if lpk_ok { attn_lpk_min_keys() } else { 0 };
         let p = Ink2AttnParams {
             n_tok,
             n_heads,
@@ -1045,27 +1077,38 @@ impl Inkling2OpsKernels {
             is_swa: u32::from(is_swa),
             use_pos_arr: u32::from(pos_arr.is_some()),
             kq_scale: 1.0f32 / (hd as f32).sqrt(),
+            lpk_min_keys,
         };
-        let p_sp = self.pso("ink2_attn_decode_split", QuantType::F32, 1)?;
-        dispatch(
-            batch,
-            &p_sp,
-            &[
-                q,
-                r,
-                sinks,
-                gate,
-                rel_bias,
-                kv_k,
-                kv_v,
-                part_scratch,
-                out,
-                pos_arr.unwrap_or(&self.dummy),
-            ],
-            &p,
-            [max_splits, n_kv_heads, n_tok],
-            TPG_256,
-        );
+        // Without pos_arr the window is positions pos0..=max_pos_in_window, so the CPU knows
+        // which of the two kernels has tokens. Each kernel skips the tokens of the other.
+        let lpk_on = lpk_min_keys != 0;
+        let (any_old, any_lpk) = if !lpk_on {
+            (true, false)
+        } else if pos_arr.is_some() {
+            (true, true)
+        } else {
+            (pos0 + 1 < lpk_min_keys, max_pos_in_window + 1 >= lpk_min_keys)
+        };
+        let bufs = [
+            q,
+            r,
+            sinks,
+            gate,
+            rel_bias,
+            kv_k,
+            kv_v,
+            part_scratch,
+            out,
+            pos_arr.unwrap_or(&self.dummy),
+        ];
+        if any_old {
+            let p_sp = self.pso(attn_split_kernel(n_heads, n_kv_heads, hd), QuantType::F32, 1)?;
+            dispatch(batch, &p_sp, &bufs, &p, [max_splits, n_kv_heads, n_tok], TPG_256);
+        }
+        if any_lpk {
+            let p_lpk = self.pso("ink2_attn_decode_split_lpk", QuantType::F32, 1)?;
+            dispatch(batch, &p_lpk, &bufs, &p, [max_splits, n_kv_heads, n_tok], TPG_128);
+        }
         Ok((max_splits > 1).then_some(p))
     }
 
@@ -1239,6 +1282,7 @@ impl Inkling2OpsKernels {
             is_swa: u32::from(is_swa),
             use_pos_arr: 0,
             kq_scale: 1.0f32 / (hd as f32).sqrt(),
+            lpk_min_keys: 0,
         };
         dispatch(
             batch,

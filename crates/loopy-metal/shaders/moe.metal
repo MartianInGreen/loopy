@@ -12,6 +12,28 @@ struct MoeRouterParams {
     float eps;
 };
 
+// Bit 31 of gu_rows_per_tg: the grouped kernels of the Inkling 2 suite run the plan. Their grid is
+// (active experts, row threadgroups), and the two fields hold the row threadgroup counts.
+constant uint MOE_PLAN_SLOT_MAJOR = 0x80000000u;
+
+inline void moe_plan_set_dispatch(device MoePlan* plan, constant MoeRouterParams& p, uint na) {
+    if ((p.gu_rows_per_tg & MOE_PLAN_SLOT_MAJOR) != 0u) {
+        plan->gu_dispatch.threadgroups_x = max(na, 1u);
+        plan->gu_dispatch.threadgroups_y = p.gu_rows_per_tg & ~MOE_PLAN_SLOT_MAJOR;
+        plan->down_dispatch.threadgroups_x = max(na, 1u);
+        plan->down_dispatch.threadgroups_y = p.down_rows_per_tg;
+    } else {
+        plan->gu_dispatch.threadgroups_x = (p.moe_ff + p.gu_rows_per_tg - 1u) / p.gu_rows_per_tg;
+        plan->gu_dispatch.threadgroups_y = na;
+        plan->down_dispatch.threadgroups_x = (p.hidden_size + p.down_rows_per_tg - 1u) / p.down_rows_per_tg;
+        plan->down_dispatch.threadgroups_y = na;
+    }
+    plan->gu_dispatch.threadgroups_z = 1u;
+    plan->gu_dispatch._pad = 0u;
+    plan->down_dispatch.threadgroups_z = 1u;
+    plan->down_dispatch._pad = 0u;
+}
+
 // One threadgroup (256 threads) per layer.
 // Computes router logits, softmax, top-k renormalization + down_exps.scale,
 // deduplicates active experts across n_tok = 1..8, and populates MoePlan + indirect dispatch args.
@@ -166,15 +188,7 @@ kernel void moe_router_and_plan(
         plan->top_k = p.top_k;
         plan->_pad0 = 0u;
 
-        plan->gu_dispatch.threadgroups_x = (p.moe_ff + p.gu_rows_per_tg - 1u) / p.gu_rows_per_tg;
-        plan->gu_dispatch.threadgroups_y = na;
-        plan->gu_dispatch.threadgroups_z = 1u;
-        plan->gu_dispatch._pad = 0u;
-
-        plan->down_dispatch.threadgroups_x = (p.hidden_size + p.down_rows_per_tg - 1u) / p.down_rows_per_tg;
-        plan->down_dispatch.threadgroups_y = na;
-        plan->down_dispatch.threadgroups_z = 1u;
-        plan->down_dispatch._pad = 0u;
+        moe_plan_set_dispatch(plan, p, na);
     }
 }
 
@@ -641,15 +655,7 @@ kernel void moe_build_plan_from_logits(
         plan->top_k = p.top_k;
         plan->_pad0 = 0u;
 
-        plan->gu_dispatch.threadgroups_x = (p.moe_ff + p.gu_rows_per_tg - 1u) / p.gu_rows_per_tg;
-        plan->gu_dispatch.threadgroups_y = num_active;
-        plan->gu_dispatch.threadgroups_z = 1u;
-        plan->gu_dispatch._pad = 0u;
-
-        plan->down_dispatch.threadgroups_x = (p.hidden_size + p.down_rows_per_tg - 1u) / p.down_rows_per_tg;
-        plan->down_dispatch.threadgroups_y = num_active;
-        plan->down_dispatch.threadgroups_z = 1u;
-        plan->down_dispatch._pad = 0u;
+        moe_plan_set_dispatch(plan, p, num_active);
     }
 
     uint total_pairs = p.n_tok * p.top_k;

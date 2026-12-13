@@ -123,28 +123,25 @@ inline float4 load_f4(threadgroup const half* p) {
     return float4(*(threadgroup const half4*)p);
 }
 
+// Sums `val` over the 256 threads of a threadgroup. Every simdgroup adds up the eight partials
+// itself, and the closing barrier holds the next write to `sg_sums` until all of them have read.
+// An earlier version returned `sg_sums[0]` after the barrier, so a kernel that summed twice with
+// one scratch array let a fast simdgroup overwrite slot 0 before a slow one had read the first
+// total. An M4 Pro did that once a dispatch had more than 64 threadgroups.
 inline float tg_sum_256(float val, uint sgid, uint lane, threadgroup float* sg_sums) {
     val = simd_sum(val);
     if (lane == 0u) sg_sums[sgid] = val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0u) {
-        float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
-        float total = simd_sum(v);
-        if (lane == 0u) sg_sums[0] = total;
-    }
+    float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sg_sums[0];
+    return total;
 }
 
 inline float2 tg_sum2_256(float2 val, uint sgid, uint lane, threadgroup float2* sg_sums) {
     val = simd_sum(val);
     if (lane == 0u) sg_sums[sgid] = val;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgid == 0u) {
-        float2 v = (lane < 8u) ? sg_sums[lane] : float2(0.0f);
-        float2 total = simd_sum(v);
-        if (lane == 0u) sg_sums[0] = total;
-    }
+    float2 total = simd_sum((lane < 8u) ? sg_sums[lane] : float2(0.0f));
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return sg_sums[0];
+    return total;
 }

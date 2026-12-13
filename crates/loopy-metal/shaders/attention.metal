@@ -2581,3 +2581,333 @@ kernel void attn_prefill_flash_mma_512_bq32(
 {
     attn_prefill_mma_bq32_impl<512u, 16u, true>(q, k_cache, v_cache, out_final, p, sMem, tgid, tid, sgid, lane);
 }
+
+// ============================================================================
+// Wide FlashAttention prefill
+// ============================================================================
+//
+// The kernels above pack 16 or 32 query rows into a threadgroup, and every threadgroup reads
+// the whole K and V range of its rows from the cache. At a long context that read is the cost:
+// 16 rows get about 16 flops out of each cache byte. These kernels pack BQ = 64 or 128 rows
+// (the GQA heads of one KV head, 8 rows per simdgroup row group) so a staged block of K and V
+// feeds four to eight times the rows.
+//
+// K and V sit in separate threadgroup regions, which also cuts a key block to two barriers:
+//
+//   phase 1  S = Q K^T from the staged K block, score partials stored per D slice
+//   barrier
+//   phase 2  softmax over the partials, P written; V of this block and K of the next staged
+//   barrier
+//   phase 3  O += P V, then straight on to phase 1 of the next block
+//
+// Each region is written only in a phase after the barrier that follows its last read: K is read
+// in phase 1 and rewritten in phase 2, V and P are read in phase 3 and rewritten in the next
+// phase 2, the partials are read in phase 2 and rewritten in the next phase 1.
+//
+// The running reference m of a row only moves when a block's top score beats it by more than
+// AW_LAZY nats. Weights are exp(s - m), at most e^8 = 2981, which a half holds at full
+// precision, so the accumulated output needs a rescale only on those rare moves.
+//
+// Template parameters: BK keys per block, SGM row groups of 8 query rows, SGD slices of the
+// head dimension. A threadgroup has SGM * SGD simdgroups.
+
+constant float AW_LAZY = 8.0f;
+
+template <uint HD, uint BK, uint NTHR>
+inline void attn_wide_stage(
+    device const half* cache,
+    threadgroup half* dst,
+    constant AttnParams& p,
+    uint kb,
+    uint count,
+    uint kv_head,
+    uint kv_stride,
+    uint tid)
+{
+    // 16 bytes per load, moved as integers so the bits pass through untouched.
+    constexpr uint hd8 = HD >> 3;
+    uint slot0 = FC_IS_SWA ? (kb % p.kv_capacity) : kb;
+    for (uint idx8 = tid; idx8 < BK * hd8; idx8 += NTHR) {
+        uint k_off = idx8 / hd8;
+        uint d8 = idx8 - k_off * hd8;
+        uint4 h = uint4(0u);
+        if (k_off < count) {
+            uint slot = slot0 + k_off;
+            if (FC_IS_SWA && slot >= p.kv_capacity) slot -= p.kv_capacity;
+            h = *(device const uint4*)(cache + slot * kv_stride + kv_head * HD + d8 * 8u);
+        }
+        *(threadgroup uint4*)(dst + idx8 * 8u) = h;
+    }
+}
+
+template <uint HD, uint BK, uint SGM, uint SGD>
+inline void attn_prefill_wide_impl(
+    device const float* q,
+    device const half* k_cache,
+    device const half* v_cache,
+    device float* out_final,
+    constant AttnParams& p,
+    threadgroup half* sMem,
+    uint2 tgid,
+    uint tid,
+    uint sgid,
+    uint lane)
+{
+    constexpr uint BQ = SGM * 8u;
+    constexpr uint NSG = SGM * SGD;
+    constexpr uint NTHR = NSG * 32u;
+    constexpr uint RPS = 8u / SGD;          // softmax rows per simdgroup
+    constexpr uint D_SLICE = HD / SGD;
+    constexpr uint D_TILES = D_SLICE >> 3;
+    constexpr uint K_TILES = BK >> 3;
+    constexpr uint KV_HALFS = BK * HD;
+    constexpr uint S_STRIDE = BQ * BK;
+    constexpr uint hd4 = HD >> 2;
+    constexpr uint Q_PHASE_ROWS = 2u * BK;  // the K and V regions hold this many Q rows
+    constexpr uint Q_PHASES = BQ / Q_PHASE_ROWS;
+    // The softmax serves GP rows per pass, each on its own group of BK lanes.
+    constexpr uint GP = (32u / BK < RPS) ? 32u / BK : RPS;
+    constexpr uint PASSES = RPS / GP;
+
+    uint gqa_ratio = p.n_q_heads / p.n_kv_heads;
+    uint toks_per_tg = BQ / gqa_ratio;
+    uint kv_head = tgid.x;
+    uint t_base = tgid.y * toks_per_tg;
+    if (kv_head >= p.n_kv_heads || t_base >= p.n_tok) return;
+
+    uint kv_stride = p.n_kv_heads * HD;
+    uint t_last = min(t_base + toks_per_tg - 1u, p.n_tok - 1u);
+    uint q_pos_first = p.start_pos + t_base;
+    uint q_pos_last  = p.start_pos + t_last;
+    uint tile_k_start = (FC_IS_SWA && q_pos_first >= p.window_size) ? (q_pos_first - p.window_size + 1u) : 0u;
+    uint tile_k_end   = (p.kv_valid_len > 0u) ? min(q_pos_last + 1u, p.kv_valid_len) : (q_pos_last + 1u);
+
+    uint sg_m = sgid / SGD;
+    uint sg_d = sgid - sg_m * SGD;
+
+    simdgroup_half8x8 Q_reg[D_TILES];
+    simdgroup_float8x8 O_reg[D_TILES];
+    for (uint d = 0u; d < D_TILES; ++d) {
+        O_reg[d] = simdgroup_float8x8(0);
+    }
+
+    // Q is float in the buffer and half in the tiles, so it goes through threadgroup memory.
+    for (uint qp = 0u; qp < Q_PHASES; ++qp) {
+        for (uint idx4 = tid; idx4 < Q_PHASE_ROWS * hd4; idx4 += NTHR) {
+            uint qr = qp * Q_PHASE_ROWS + (idx4 / hd4);
+            uint d4 = idx4 - (idx4 / hd4) * hd4;
+            uint local_t = qr / gqa_ratio;
+            uint local_h = qr - local_t * gqa_ratio;
+            uint t = t_base + local_t;
+            half4 hq = half4(0.0h);
+            if (t < p.n_tok) {
+                uint q_head = kv_head * gqa_ratio + local_h;
+                float4 fq = *(device const float4*)(q + (t * p.n_q_heads + q_head) * HD + d4 * 4u);
+                hq = half4(fq * p.scale);
+            }
+            *(threadgroup half4*)(sMem + idx4 * 4u) = hq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if ((sg_m * 8u) / Q_PHASE_ROWS == qp) {
+            uint local_row = sg_m * 8u - qp * Q_PHASE_ROWS;
+            for (uint d = 0u; d < D_TILES; ++d) {
+                simdgroup_load(Q_reg[d], sMem + local_row * HD + sg_d * D_SLICE + d * 8u, HD);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup half*  sK     = sMem;
+    threadgroup half*  sV     = sMem + KV_HALFS;
+    threadgroup float* sS     = (threadgroup float*)(sMem + 2u * KV_HALFS);
+    threadgroup half*  sP     = sMem + 2u * KV_HALFS + 2u * SGD * S_STRIDE;
+    threadgroup float* sAlpha = (threadgroup float*)(sP + S_STRIDE);
+    threadgroup float* sInvL  = sAlpha + BQ;
+    // A simdgroup's own slice of the partials, 8 rows of BK floats. It doubles as the scratch
+    // for the output rescale: only this simdgroup writes it, and it is read in phase 2 only.
+    threadgroup float* sS_own = sS + sg_d * S_STRIDE + (sg_m * 8u) * BK;
+
+    float m_row[RPS];
+    float l_row[RPS];
+    for (uint r = 0u; r < RPS; ++r) {
+        m_row[r] = -INFINITY;
+        l_row[r] = 0.0f;
+    }
+
+    // Key range of the row this lane serves in each softmax pass (empty for an idle lane).
+    uint grp = lane / BK;
+    uint key = lane - grp * BK;
+    uint k_lo[PASSES];
+    uint k_hi[PASSES];
+    for (uint ps = 0u; ps < PASSES; ++ps) {
+        uint qr = sgid * RPS + ps * GP + grp;
+        uint t = t_base + qr / gqa_ratio;
+        uint q_pos = p.start_pos + t;
+        bool valid_q = (grp < GP) && (t < p.n_tok);
+        k_lo[ps] = (FC_IS_SWA && q_pos >= p.window_size) ? (q_pos - p.window_size + 1u) : 0u;
+        uint k_end_raw = (p.kv_valid_len > 0u) ? min(q_pos + 1u, p.kv_valid_len) : (q_pos + 1u);
+        k_hi[ps] = valid_q ? k_end_raw : 0u;
+    }
+
+    if (tile_k_start < tile_k_end) {
+        attn_wide_stage<HD, BK, NTHR>(k_cache, sK, p, tile_k_start, min(BK, tile_k_end - tile_k_start), kv_head, kv_stride, tid);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kb = tile_k_start; kb < tile_k_end; kb += BK) {
+        uint count = min(BK, tile_k_end - kb);
+
+        // Phase 1.
+        simdgroup_float8x8 S_acc[K_TILES];
+        for (uint j = 0u; j < K_TILES; ++j) S_acc[j] = simdgroup_float8x8(0);
+        for (uint d = 0u; d < D_TILES; ++d) {
+            uint d_off = sg_d * D_SLICE + d * 8u;
+            for (uint j = 0u; j < K_TILES; ++j) {
+                simdgroup_half8x8 K_tile;
+                simdgroup_load(K_tile, sK + (j * 8u) * HD + d_off, HD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(S_acc[j], Q_reg[d], K_tile, S_acc[j]);
+            }
+        }
+        for (uint j = 0u; j < K_TILES; ++j) {
+            simdgroup_store(S_acc[j], sS_own + j * 8u, BK);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 2.
+        for (uint ps = 0u; ps < PASSES; ++ps) {
+            uint qr = sgid * RPS + ps * GP + grp;
+            uint k_pos = kb + key;
+            float score = -INFINITY;
+            if (key < count && k_pos >= k_lo[ps] && k_pos < k_hi[ps]) {
+                score = 0.0f;
+                for (uint sd = 0u; sd < SGD; ++sd) {
+                    score += sS[sd * S_STRIDE + qr * BK + key];
+                }
+            }
+            float m_ref = 0.0f;
+            float alpha_lane = 1.0f;
+            for (uint g = 0u; g < GP; ++g) {
+                uint ri = ps * GP + g;
+                float m_blk = simd_max((grp == g) ? score : -INFINITY);
+                float m_new = m_row[ri];
+                float alpha_o = 1.0f;
+                if (isfinite(m_blk)) {
+                    if (!(l_row[ri] > 0.0f)) {
+                        m_new = m_blk;
+                    } else if (m_blk > m_new + AW_LAZY) {
+                        alpha_o = exp(m_new - m_blk);
+                        m_new = m_blk;
+                    }
+                }
+                m_row[ri] = m_new;
+                l_row[ri] *= alpha_o;
+                if (grp == g) {
+                    m_ref = m_new;
+                    alpha_lane = alpha_o;
+                }
+            }
+            float w = isfinite(score) ? exp(score - m_ref) : 0.0f;
+            for (uint g = 0u; g < GP; ++g) {
+                l_row[ps * GP + g] += simd_sum((grp == g) ? w : 0.0f);
+            }
+            if (grp < GP) {
+                sP[qr * BK + key] = half(w);
+                if (key == 0u) {
+                    sAlpha[qr] = alpha_lane;
+                }
+            }
+        }
+        attn_wide_stage<HD, BK, NTHR>(v_cache, sV, p, kb, count, kv_head, kv_stride, tid);
+        if (kb + BK < tile_k_end) {
+            attn_wide_stage<HD, BK, NTHR>(k_cache, sK, p, kb + BK, min(BK, tile_k_end - kb - BK), kv_head, kv_stride, tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 3.
+        float row_alpha = sAlpha[sg_m * 8u + (lane & 7u)];
+        if (simd_any(row_alpha != 1.0f)) {
+            for (uint d = 0u; d < D_TILES; ++d) {
+                simdgroup_store(O_reg[d], sS_own, 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = lane; idx < 64u; idx += 32u) {
+                    sS_own[idx] *= sAlpha[sg_m * 8u + (idx >> 3)];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_load(O_reg[d], sS_own, 8);
+            }
+        }
+        for (uint j = 0u; j < K_TILES; ++j) {
+            simdgroup_half8x8 P_tile;
+            simdgroup_load(P_tile, sP + (sg_m * 8u) * BK + j * 8u, BK);
+            for (uint d = 0u; d < D_TILES; ++d) {
+                simdgroup_half8x8 V_tile;
+                simdgroup_load(V_tile, sV + (j * 8u) * HD + sg_d * D_SLICE + d * 8u, HD);
+                simdgroup_multiply_accumulate(O_reg[d], P_tile, V_tile, O_reg[d]);
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < RPS; ++r) {
+            sInvL[sgid * RPS + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The output goes through the K and V regions, which nobody reads any more.
+    constexpr uint OUT_COLS_PASS = (BK * HD) / (NSG * 8u);
+    constexpr uint OUT_PASSES = D_SLICE / OUT_COLS_PASS;
+    constexpr uint OUT_TILES_PASS = OUT_COLS_PASS / 8u;
+    threadgroup float* sOut_sg = (threadgroup float*)sMem + sgid * (8u * OUT_COLS_PASS);
+    for (uint pass_d = 0u; pass_d < OUT_PASSES; ++pass_d) {
+        for (uint sub = 0u; sub < OUT_TILES_PASS; ++sub) {
+            simdgroup_store(O_reg[pass_d * OUT_TILES_PASS + sub], sOut_sg + sub * 8u, OUT_COLS_PASS);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        constexpr uint n_col4 = OUT_COLS_PASS >> 2;
+        constexpr uint total_out4 = 8u * n_col4;
+        for (uint step4 = lane; step4 < total_out4; step4 += 32u) {
+            uint r_in_8 = step4 / n_col4;
+            uint c4 = (step4 - r_in_8 * n_col4) * 4u;
+            uint qr = sg_m * 8u + r_in_8;
+            uint local_t = qr / gqa_ratio;
+            uint local_h = qr - local_t * gqa_ratio;
+            uint t = t_base + local_t;
+            if (t < p.n_tok) {
+                uint q_head = kv_head * gqa_ratio + local_h;
+                float4 ov = *(threadgroup float4*)(sOut_sg + r_in_8 * OUT_COLS_PASS + c4);
+                float inv_l = sInvL[qr];
+                uint out_col = sg_d * D_SLICE + pass_d * OUT_COLS_PASS + c4;
+                *(device float4*)(out_final + (t * p.n_q_heads + q_head) * HD + out_col) = ov * inv_l;
+            }
+        }
+        if (pass_d + 1u < OUT_PASSES) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+#define ATTN_WIDE_KERNEL(NAME, HD, BK, SGM, SGD) \
+kernel void NAME( \
+    device const float* q      [[buffer(0)]], \
+    device const half* k_cache [[buffer(1)]], \
+    device const half* v_cache [[buffer(2)]], \
+    device float* out_final    [[buffer(3)]], \
+    constant AttnParams& p     [[buffer(4)]], \
+    threadgroup half* sMem     [[threadgroup(0)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint tid   [[thread_index_in_threadgroup]], \
+    uint sgid  [[simdgroup_index_in_threadgroup]], \
+    uint lane  [[thread_index_in_simdgroup]]) \
+{ \
+    attn_prefill_wide_impl<HD, BK, SGM, SGD>(q, k_cache, v_cache, out_final, p, sMem, tgid, tid, sgid, lane); \
+}
+
+// Grid (n_kv_heads, ceil(n_tok / (8 * SGM / gqa))), 512 threads. A simdgroup holds HD / (8 SGD)
+// Q tiles and as many output tiles. 16 of each is the most that stays in registers: 32 of each
+// ran at a sixth of the speed, and 1024-thread threadgroups did not run at all.
+// Threadgroup memory in halfs: 2 BK HD + (2 SGD + 1) * 8 SGM BK + 32 SGM.
+ATTN_WIDE_KERNEL(attn_prefill_wide_256_q64, 256u, 16u, 8u, 2u) // 27,136 B
+ATTN_WIDE_KERNEL(attn_prefill_wide_512_q32, 512u, 8u,  4u, 4u) // 21,248 B

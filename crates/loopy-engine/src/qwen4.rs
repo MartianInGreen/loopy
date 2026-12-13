@@ -11,7 +11,8 @@
 //!   token N; the rest of token N+1 is committed once the CPU has gathered its PLE rows.
 //! - Windows of 2..=16 tokens run the decode kernels with `T = n` (bitwise equal per token), so
 //!   verify windows give exactly the tokens of one-token decode.
-//! - Prefill runs chunks of up to `LOOPY_QWEN4_PREFILL_CHUNK` (default 512) tokens through the
+//! - Prefill runs chunks of up to `LOOPY_QWEN4_PREFILL_CHUNK` (default 2048, less for a context
+//!   above 49152 positions, see `default_prefill_chunk`) tokens through the
 //!   simdgroup GEMMs, grouped MoE GEMMs, batched GDN and tiled causal attention.
 //! - GDN conv/SSM states and the PLE conv state live in A/B arenas: every kernel reads arena
 //!   `parity` and writes `1 - parity`; the engine flips `parity` after each committed step. A
@@ -44,6 +45,8 @@ use loopy_metal::{
 };
 
 use crate::error::{EngineError, Result};
+use crate::kv_offload::{KvOffload, KvOffloadStats, KvOffloadTarget};
+use loopy_metal::qwen4_ops::Q4O_SEL_HEADER;
 use crate::qwen4_weights::{
     Qwen4AttnWeights, Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MoeLayerWeights,
     Qwen4QsaWeights, Qwen4Tensor, Qwen4Weights,
@@ -59,6 +62,17 @@ pub const QWEN4_METAL_MAX_WINDOW: usize = 16;
 /// 0.3 MB per token, so the batch engine uses `DEFAULT_BATCH_PREFILL_CHUNK` to leave room for
 /// 16 slots under the 14 GiB wired limit.
 const DEFAULT_PREFILL_CHUNK: usize = 2048;
+
+/// Prefill chunk for a context of `kv_cap` positions when `LOOPY_QWEN4_PREFILL_CHUNK` is unset.
+/// The chunk's scratch grows with the context too (the indexer scores are `chunk * kv_cap`
+/// bytes), so a large context takes a smaller chunk to leave the memory to the caches.
+fn default_prefill_chunk(kv_cap: usize) -> usize {
+    match kv_cap {
+        0..=49152 => DEFAULT_PREFILL_CHUNK,
+        49153..=131072 => 1024,
+        _ => 512,
+    }
+}
 pub(crate) const DEFAULT_BATCH_PREFILL_CHUNK: usize = 2048;
 const MOE_RENORM_EPS: f32 = 6.103_515_6e-5; // 2^-14
 /// Leading vocabulary rows the MTP draft LM head scans (`LOOPY_QWEN4_DRAFT_VOCAB`, 0 = all).
@@ -241,6 +255,7 @@ impl Scratch {
         n_gdn: usize,
         with_mtp: bool,
         gdn_uses_moe_scratch: bool,
+        attn_keys: usize,
     ) -> Result<Self> {
         let c = cap_tok;
         let w = QWEN4_METAL_MAX_WINDOW;
@@ -252,7 +267,8 @@ impl Scratch {
         let qkvz_w = cfg.ssm_conv_channels() + cfg.ssm_value_dim();
         let ba_w = 2 * cfg.ssm_time_step_rank;
         let n_head_q = cfg.n_heads * cfg.head_dim;
-        let max_splits = kv_cap.div_ceil(Q4O_ATTN_SPLIT_KEYS as usize);
+        // `attn_keys`: the most keys one token attends to.
+        let max_splits = attn_keys.div_ceil(Q4O_ATTN_SPLIT_KEYS as usize);
         let score_row = (kv_cap / shape.kpool.max(1) as usize).next_multiple_of(4);
         let slots = Q4Q_MOE_SLOTS as usize;
         let top_k = cfg.n_experts_used;
@@ -398,6 +414,8 @@ struct QsaCache {
     v: BufferView,
     k_raw: BufferView,
     k_pool: BufferView,
+    /// Layer index in the K/V offload store (trunk attention layers, in order).
+    slot: usize,
 }
 
 /// Recurrent state, caches and token history of one sequence.
@@ -412,11 +430,21 @@ pub(crate) struct SeqState {
     parity: usize,
     history: Vec<u32>,
     seq_len: usize,
+    /// K/V offload: where the store goes, and the store itself once the caches exist. With it
+    /// on, every trunk attention layer's `k`/`v` view is the same scratch cache.
+    offload_target: Option<KvOffloadTarget>,
+    offload: Option<KvOffload>,
+    /// Rows of each layer's `k_raw` ring (capped at `kv_cap`). The prep kernel only reads the
+    /// raw rows of the block that straddles a call's first position, so the ring needs one
+    /// call's rows plus a block.
+    raw_rows: usize,
 }
 
 impl SeqState {
     /// `ab_ssm`: separate SSM arenas (needed for verify rollback); otherwise in place.
-    fn new(dev: &MetalDevice, cfg: &Qwen4Config, kv_cap: usize, ab_ssm: bool, with_mtp: bool) -> Result<Self> {
+    /// `max_rows` is the most positions one forward call writes.
+    #[allow(clippy::too_many_arguments)]
+    fn new(dev: &MetalDevice, cfg: &Qwen4Config, kv_cap: usize, ab_ssm: bool, with_mtp: bool, offload_target: Option<KvOffloadTarget>, max_rows: usize) -> Result<Self> {
         let conv_bytes = cfg.ssm_conv_history() * cfg.ssm_conv_channels() * 4;
         let ssm_bytes = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size * 4;
         let n_gdn = cfg.layers.iter().take(cfg.n_trunk_layers).filter(|l| l.is_recurrent).count();
@@ -452,6 +480,9 @@ impl SeqState {
             parity: 0,
             history: Vec::new(),
             seq_len: 0,
+            offload_target,
+            offload: None,
+            raw_rows: (max_rows.max(QWEN4_METAL_MAX_WINDOW) + 64).next_multiple_of(128),
         };
         st.alloc_kv(dev, cfg, kv_cap, with_mtp)?;
         Ok(st)
@@ -463,29 +494,45 @@ impl SeqState {
         let hd = cfg.head_dim;
         let idx_hd = cfg.indexer_head_dim;
         let kv_bytes = cfg.n_kv_heads * kv_cap * hd * 2;
-        let raw_bytes = kv_cap * idx_hd * 4;
+        let raw_bytes = self.raw_rows.min(kv_cap) * idx_hd * 4;
         let pool_bytes = (kv_cap / 4) * idx_hd * 4;
         let per = 2 * kv_bytes + raw_bytes + pool_bytes;
-        let n_qsa = cfg.layers.iter().take(cfg.n_trunk_layers).filter(|l| !l.is_recurrent).count() + with_mtp as usize;
+        let n_trunk = cfg.layers.iter().take(cfg.n_trunk_layers).filter(|l| !l.is_recurrent).count();
         self.qsa.clear();
         self.mtp_qsa = None;
-        let buf = shared(dev, n_qsa * per, "q4_kv")?;
+        self.offload = None;
+        // Offload: one K/V scratch cache for the trunk layers (the MTP layer keeps its own).
+        let offload = self.offload_target.is_some();
+        let total = if offload { 2 * kv_bytes + n_trunk * (raw_bytes + pool_bytes) + with_mtp as usize * per } else { (n_trunk + with_mtp as usize) * per };
+        let buf = shared(dev, total, "q4_kv")?;
         let mut off = 0usize;
-        let mut cache = || {
-            let mut take = |b: usize| {
-                let v = buf.view(off, b);
-                off += b;
-                v
-            };
-            QsaCache { k: take(kv_bytes), v: take(kv_bytes), k_raw: take(raw_bytes), k_pool: take(pool_bytes) }
+        let mut take = |b: usize| {
+            let v = buf.view(off, b);
+            off += b;
+            v
         };
+        let scratch = if offload { Some((take(kv_bytes), take(kv_bytes))) } else { None };
+        let mut slot = 0usize;
         for l in cfg.layers.iter().take(cfg.n_trunk_layers) {
-            self.qsa.push(if l.is_recurrent { None } else { Some(cache()) });
+            if l.is_recurrent {
+                self.qsa.push(None);
+                continue;
+            }
+            let (k, v) = match &scratch {
+                Some((k, v)) => (k.clone(), v.clone()),
+                None => (take(kv_bytes), take(kv_bytes)),
+            };
+            self.qsa.push(Some(QsaCache { k, v, k_raw: take(raw_bytes), k_pool: take(pool_bytes), slot }));
+            slot += 1;
         }
         if with_mtp {
-            self.mtp_qsa = Some(cache());
+            self.mtp_qsa = Some(QsaCache { k: take(kv_bytes), v: take(kv_bytes), k_raw: take(raw_bytes), k_pool: take(pool_bytes), slot: 0 });
         }
         self.shape = QsaShape::from_config(cfg, kv_cap as u32);
+        if let Some(target) = &self.offload_target {
+            // The caches are f16 `[n_kv_heads][cap][hd]`.
+            self.offload = Some(KvOffload::new(target, n_trunk, cfg.n_kv_heads, kv_cap, hd * 2, hd * 2, self.shape.kpool as usize)?);
+        }
         self.kv_cap = kv_cap;
         Ok(())
     }
@@ -669,6 +716,15 @@ pub struct MetalQwen4Engine {
     /// MTP steps queue the draft and the verify window's layers before the PLE layer back to
     /// back, and encode the rest of the window while the GPU runs them (`LOOPY_QWEN4_SPEC_PIPE`).
     spec_pipe: bool,
+    /// K/V offload is on: the engine waits for the GPU before each trunk attention, so the
+    /// pipelined decode and speculation paths (which encode ahead) are off.
+    kv_offload: bool,
+    /// Poll for the GPU at offload syncs instead of sleeping (`LOOPY_QWEN4_KV_OFFLOAD_SPIN=0`
+    /// turns it off).
+    kv_offload_spin: bool,
+    /// Threads for the row copies of one offload sync (`LOOPY_QWEN4_KV_OFFLOAD_THREADS`,
+    /// default 4 or the core count if lower).
+    kv_offload_threads: usize,
     /// The MTP refresh of accepted rows and the next draft row run as one MTP window
     /// (`LOOPY_QWEN4_MTP_MERGE`).
     mtp_merge: bool,
@@ -726,7 +782,7 @@ impl MetalQwen4Engine {
     pub fn new(weights: Arc<Qwen4Weights>, config: EngineConfig) -> Result<Self> {
         let kv_cap = config.initial_full_kv_capacity;
         let with_mtp = weights.has_mtp() && std::env::var("LOOPY_QWEN4_MTP").map_or(true, |v| v != "0");
-        let chunk = env_usize("LOOPY_QWEN4_PREFILL_CHUNK", DEFAULT_PREFILL_CHUNK);
+        let chunk = env_usize("LOOPY_QWEN4_PREFILL_CHUNK", default_prefill_chunk(kv_cap));
         Self::build(weights, config, 1, kv_cap, kv_cap, true, with_mtp, chunk)
     }
 
@@ -776,13 +832,30 @@ impl MetalQwen4Engine {
             }
         }
         let shape = QsaShape::from_config(&cfg, kv_cap as u32);
-        let s = Scratch::alloc(&device, &cfg, chunk, kv_cap, &shape, n_gdn, with_mtp, o.gdn_chunk)?;
+        // A layer with an indexer never gives a token `sparse_min_len` keys or more (see
+        // `attn_call_splits`), so the split partials only grow with the context if some
+        // attention layer is dense.
+        let all_indexed = weights
+            .layers
+            .iter()
+            .map(|l| &l.attn)
+            .chain(weights.mtp.iter().map(|m| &m.layer.attn))
+            .all(|a| !matches!(a, Qwen4AttnWeights::Qsa(q) if q.indexer.is_none()));
+        let attn_keys = if all_indexed && o.attn_split_cap { kv_cap.min(shape.sparse_min_len() as usize) } else { kv_cap };
+        let s = Scratch::alloc(&device, &cfg, chunk, kv_cap, &shape, n_gdn, with_mtp, o.gdn_chunk, attn_keys)?;
         let inv_freq = device
             .alloc_shared_init(&qwen4_rope_inv_freq(cfg.rope_dim, cfg.rope_theta), Some("q4_inv_freq"))?
             .full_view();
+        // `EngineConfig::kv_offload` or `LOOPY_QWEN4_KV_OFFLOAD` (single stream only): see
+        // `kv_offload`.
+        let kv_offload = if n_seqs == 1 {
+            config.kv_offload.clone().or_else(|| KvOffloadTarget::from_env("LOOPY_QWEN4_KV_OFFLOAD"))
+        } else {
+            None
+        };
         let mut seqs = Vec::with_capacity(n_seqs);
         for _ in 0..n_seqs {
-            seqs.push(SeqState::new(&device, &cfg, seq_kv_cap, ab_ssm, with_mtp)?);
+            seqs.push(SeqState::new(&device, &cfg, seq_kv_cap, ab_ssm, with_mtp, kv_offload.clone(), s.cap_tok)?);
         }
         let ple = if cfg.has_ple() { Some(Qwen4PleGather::new(weights.gguf().clone(), &cfg)?) } else { None };
         let draft_ctx = if with_mtp && env_usize("LOOPY_QWEN4_DRAFT_CTX", 1) != 0 {
@@ -861,6 +934,13 @@ impl MetalQwen4Engine {
             par_gather: std::env::var("LOOPY_QWEN4_PAR_GATHER").map_or(true, |v| v.trim() != "0"),
             step_timing: env_flag("LOOPY_QWEN4_STEP_TIMING"),
             spec_pipe: std::env::var("LOOPY_QWEN4_SPEC_PIPE").map_or(true, |v| v.trim() != "0"),
+            kv_offload: kv_offload.is_some(),
+            kv_offload_spin: std::env::var("LOOPY_QWEN4_KV_OFFLOAD_SPIN").map_or(true, |v| v.trim() != "0"),
+            kv_offload_threads: std::env::var("LOOPY_QWEN4_KV_OFFLOAD_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
+                .max(1),
             spec_gpu_ms: 0.0,
             no_barrier: env_flag("LOOPY_QWEN4_NOBARRIER"),
             nb_stages: env_list("LOOPY_QWEN4_NOBARRIER_AT"),
@@ -975,6 +1055,9 @@ impl MetalQwen4Engine {
             return Ok(());
         }
         self.drain_inflight()?;
+        if self.kv_offload {
+            return Err(EngineError::Unsupported("copy_seq with K/V offload".into()));
+        }
         if self.seqs[dst].kv_cap != self.seqs[src].kv_cap {
             let cfg = self.weights.config().clone();
             let with_mtp = self.seqs[dst].mtp_qsa.is_some();
@@ -1392,6 +1475,70 @@ impl MetalQwen4Engine {
         .ok_or_else(|| EngineError::InvalidConfig(format!("{which:?}: no QSA cache")))
     }
 
+    /// K/V offload for one segment of a trunk attention layer, with the GPU idle: saves the rows
+    /// `sg.pos..sg.pos + sg.len` that `qsa_prep` wrote into the scratch cache, then loads every
+    /// older row the segment's tokens read. A dense token (`L < sparse_min_len`, or no selection)
+    /// reads rows `0..L`; a sparse one reads its selected blocks and its tail.
+    fn kv_page(&self, which: AttnLayer, sg: &Seg, use_sel: bool) -> Result<()> {
+        let sq = &self.seqs[sg.seq];
+        let Some(off) = &sq.offload else { return Ok(()) };
+        let c = self.qsa_cache(which, sg.seq)?;
+        let shape = &sq.shape;
+        let (pos, n) = (sg.pos, sg.len);
+        let kpool = shape.kpool as usize;
+        let min_len = shape.sparse_min_len() as usize;
+        let stride = shape.sel_stride();
+        // Safety: the views are in bounds of shared buffers, the sync point before this call
+        // drained the GPU, and the store was built for this cache's row size and capacity.
+        unsafe {
+            let k = c.k.buffer.contents_ptr().add(c.k.offset);
+            let v = c.v.buffer.contents_ptr().add(c.v.offset);
+            off.save_rows(c.slot, pos, n, k, v);
+            if pos == 0 {
+                return Ok(());
+            }
+            if !use_sel {
+                off.load_rows(c.slot, 0, pos, k, v);
+                return Ok(());
+            }
+            if pos + 1 < min_len {
+                off.load_rows(c.slot, 0, pos.min(min_len), k, v);
+            }
+            off.begin_page_in();
+            let sel = rows(&self.s.sel, sg.r0, n, stride);
+            let sel = std::slice::from_raw_parts(sel.buffer.contents_ptr().add(sel.offset) as *const u32, n * stride);
+            // Rows to copy in: every selected block once, clipped to the rows before `pos`, and
+            // the tails (the tail of a token is the block after its last complete one, so tails
+            // of different tokens are different blocks or the same rows).
+            let mut blocks = Vec::new();
+            let mut jobs: Vec<(u32, u32)> = Vec::new();
+            for t in 0..n {
+                if pos + t + 1 < min_len {
+                    continue;
+                }
+                let st = &sel[t * stride..(t + 1) * stride];
+                let (nb, tail_start, tail_len) = (st[0] as usize, st[1] as usize, st[2] as usize);
+                off.claim_blocks(c.slot, &st[Q4O_SEL_HEADER..Q4O_SEL_HEADER + nb.min(stride - Q4O_SEL_HEADER)], &mut blocks);
+                if tail_start < pos && tail_len > 0 {
+                    off.claim_blocks(c.slot, &[(tail_start / kpool) as u32], &mut blocks);
+                }
+            }
+            for b in blocks {
+                let r0 = b as usize * kpool;
+                if r0 < pos {
+                    jobs.push((r0 as u32, kpool.min(pos - r0) as u32));
+                }
+            }
+            off.load_jobs(c.slot, &jobs, k, v, self.kv_offload_threads);
+        }
+        Ok(())
+    }
+
+    /// K/V offload counters of the single stream, if offload is on.
+    pub fn kv_offload_stats(&self) -> Option<(KvOffloadStats, usize)> {
+        self.seqs[0].offload.as_ref().map(|o| (o.stats(), o.bytes()))
+    }
+
     fn enc_qsa(&self, cmd: &mut CommandBatch<'_>, which: AttnLayer, qw: &Qwen4QsaWeights, segs: &[Seg], n: usize, mode: Mode) -> Result<()> {
         let cfg = self.cfg();
         let s = &self.s;
@@ -1488,6 +1635,19 @@ impl MetalQwen4Engine {
                 self.step(cmd, n_idx, "indexer")?;
             }
         }
+        if self.kv_offload && matches!(which, AttnLayer::Trunk(_)) && !skip_attn {
+            // The rows this layer just wrote are in the shared scratch cache and the selections
+            // are known: wait for the GPU, then swap rows with the store.
+            let t0 = std::time::Instant::now();
+            cmd.sync_point("qwen4_kv_offload", self.kv_offload_spin)?;
+            let t1 = std::time::Instant::now();
+            for (i, sg) in segs.iter().enumerate() {
+                self.kv_page(which, sg, use_sel[i])?;
+            }
+            if let Some(off) = segs.first().and_then(|sg| self.seqs[sg.seq].offload.as_ref()) {
+                off.note_sync(t1 - t0, t1.elapsed(), n <= QWEN4_METAL_MAX_WINDOW);
+            }
+        }
         if !skip_attn && !self.skip("qsa_attn") {
             let mut nd = 0u32;
             for (i, sg) in segs.iter().enumerate() {
@@ -1530,7 +1690,7 @@ impl MetalQwen4Engine {
                         )?;
                     }
                     Mode::Seq => {
-                        let splits = (sg.pos + sg.len).div_ceil(Q4O_ATTN_SPLIT_KEYS as usize);
+                        let splits = self.o.attn_call_splits(shape, pos, nt, use_sel[i], Q4O_ATTN_SPLIT_KEYS);
                         let need = (sg.len * shape.n_kv as usize) as u32;
                         let fuse_m = use_fuse_merge && splits > 1 && need <= 256;
                         let sync_base = if fuse_m {
@@ -2039,7 +2199,7 @@ impl MetalQwen4Engine {
         let sq = &self.seqs[seq];
         if sq.seq_len + tokens.len() > sq.kv_cap {
             return Err(EngineError::InvalidArgument(format!(
-                "context {} exceeds the KV capacity {}",
+                "context {} exceeds the KV capacity {} (set a larger one with --ctx-size or LOOPY_QWEN4_KV_CAP)",
                 sq.seq_len + tokens.len(),
                 sq.kv_cap
             )));
@@ -2970,6 +3130,7 @@ impl MetalQwen4Engine {
         let kv = m - 1;
         if self.mtp_preenc
             && !self.profiling
+            && !self.kv_offload
             && !self.count_stages
             && self.spec_log == 0
             && self.spec_dbg_logits.is_none()
@@ -3271,7 +3432,7 @@ impl MetalQwen4Engine {
                     self.draft_ctx_add(&new_toks);
                     ctx_seen = generated.len();
                 }
-                if k > 0 && suffix.is_none() && self.spec_pipe && !self.profiling {
+                if k > 0 && suffix.is_none() && self.spec_pipe && !self.profiling && !self.kv_offload {
                     if let Some(emitted) = self.mtp_step_pipelined(cur, k, &mut stats)? {
                         stats.mtp_steps += 1;
                         spec_wall_ms += step_t0.elapsed().as_secs_f64() * 1000.0;
@@ -3348,7 +3509,7 @@ impl MetalQwen4Engine {
                 }
             }
         }
-        let pipelined = std::env::var("LOOPY_QWEN4_PIPE").map_or(true, |v| v != "0");
+        let pipelined = !self.kv_offload && std::env::var("LOOPY_QWEN4_PIPE").map_or(true, |v| v != "0");
         if greedy && pipelined && stop_reason == StopReason::Length && generated.len() < cfg.max_tokens {
             let max_new = cfg.max_tokens - generated.len();
             let first = *generated.last().unwrap();

@@ -86,7 +86,7 @@ impl AssistantScratch {
             Some("asst_draft_probs"),
         )?;
 
-        let residency = device.new_residency_set(22, Some("loopy_assistant_scratch_residency"))?;
+        let residency = device.new_residency_set_or_null(22, Some("loopy_assistant_scratch_residency"));
         residency.add_buffers([
             &*xh,
             &*cur,

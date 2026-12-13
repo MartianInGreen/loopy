@@ -1,6 +1,6 @@
 # loopy vs llama.cpp Benchmark Comparison
 
-- Timestamp (UTC): `2026-12-09T12:22:43.861080+00:00`
+- Timestamp (UTC): `2026-12-10T02:22:20.974292+00:00`
 - Model: `/Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf`
 - Assistant MTP model: `/Users/admin/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf`
 - Greedy parity reference: `bench/results/mac/llama_inkling2_mac_baseline.json`
@@ -13,11 +13,11 @@
 
 | Case | llama.cpp tok/s | loopy tok/s | Speedup | llama.cpp ms | loopy ms | loopy GB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp128` | 217.53 | 268.90 | 1.24x | 588.43 | 476.01 | 24.4 |
-| `pp512` | 259.80 | 350.33 | 1.35x | 1970.78 | 1461.46 | 7.9 |
-| `pp2048` | 229.16 | 335.43 | 1.46x | 8937.07 | 6105.59 | 7.6 |
-| `tg128` | 9.11 | 33.69 | 3.70x | 14043.02 | 3799.19 | 108.4 |
-| `tg256` | 8.97 | 33.39 | 3.72x | 28543.46 | 7666.16 | 107.4 |
+| `pp128` | 217.53 | 268.95 | 1.24x | 588.43 | 475.92 | 24.4 |
+| `pp512` | 259.80 | 350.34 | 1.35x | 1970.78 | 1461.46 | 7.9 |
+| `pp2048` | 229.16 | 335.60 | 1.46x | 8937.07 | 6102.50 | 7.6 |
+| `tg128` | 9.11 | 34.52 | 3.79x | 14043.02 | 3707.68 | 111.0 |
+| `tg256` | 8.97 | 34.21 | 3.81x | 28543.46 | 7482.23 | 110.0 |
 
 ## End-to-End Prompt Suite (Median Across Interleaved Rounds)
 
@@ -25,20 +25,20 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | `short_qa` | `llama:none` | 40 | 1120.1 | 35.7 | 8.13 | 1.00 | 0.0% | 12.44 | PASS 128/128 | DIFF @80 (m 0.00, gap 0.00) near-tie |
 | `short_qa` | `llama:ngram-simple` | 40 | 990.3 | 40.4 | 8.46 | 1.02 | 6.1% | 12.48 | PASS 128/128 | DIFF @80 (m 0.00, gap 0.00) near-tie |
-| `short_qa` | `loopy:off` | 40 | 298.1 | 134.2 | 33.44 | 1.00 | 0.0% | 0.88 | FAIL 97/128 @80 (220!=153946) | MATCH 128/128 |
-| `short_qa` | `loopy:mtp` | 40 | 299.0 | 133.8 | 37.52 | 1.90 | 69.8% | 1.01 | FAIL 97/128 @80 (220!=153946) | MATCH 128/128 |
+| `short_qa` | `loopy:off` | 40 | 298.7 | 133.9 | 34.29 | 1.00 | 0.0% | 0.88 | FAIL 97/128 @80 (220!=153946) | MATCH 128/128 |
+| `short_qa` | `loopy:mtp` | 40 | 299.4 | 133.6 | 38.15 | 1.90 | 69.8% | 1.01 | FAIL 97/128 @80 (220!=153946) | MATCH 128/128 |
 | `code_refactor` | `llama:none` | 736 | 3646.4 | 202.1 | 6.84 | 1.00 | 0.0% | 12.87 | PASS 128/128 | DIFF @63 (m 0.15, gap 0.15) near-tie |
 | `code_refactor` | `llama:ngram-simple` | 736 | 3619.9 | 203.6 | 7.12 | 1.00 | 0.0% | 12.91 | PASS 128/128 | DIFF @63 (m 0.15, gap 0.15) near-tie |
-| `code_refactor` | `loopy:off` | 736 | 2415.7 | 304.7 | 31.21 | 1.00 | 0.0% | 0.88 | FAIL 63/128 @63 (153075!=150411) | DIFF @84 (m 0.03, gap 0.03) near-tie |
-| `code_refactor` | `loopy:mtp` | 736 | 2420.3 | 304.1 | 35.68 | 2.00 | 77.8% | 1.01 | FAIL 63/128 @63 (153075!=150411) | DIFF @84 (m 0.03, gap 0.03) near-tie |
+| `code_refactor` | `loopy:off` | 736 | 2414.0 | 304.9 | 33.42 | 1.00 | 0.0% | 0.88 | FAIL 63/128 @63 (153075!=150411) | DIFF @84 (m 0.03, gap 0.03) near-tie |
+| `code_refactor` | `loopy:mtp` | 736 | 2419.1 | 304.2 | 38.30 | 2.00 | 77.8% | 1.02 | FAIL 63/128 @63 (153075!=150411) | DIFF @84 (m 0.03, gap 0.03) near-tie |
 | `long_context` | `llama:none` | 3055 | 14966.5 | 204.4 | 5.75 | 1.00 | 0.0% | 13.42 | PASS 128/128 | DIFF @110 (m 0.12, gap 0.12) near-tie |
 | `long_context` | `llama:ngram-simple` | 3055 | 15189.8 | 201.4 | 5.63 | 1.02 | 5.0% | 13.65 | PASS 128/128 | DIFF @110 (m 0.12, gap 0.12) near-tie |
-| `long_context` | `loopy:off` | 3055 | 10015.6 | 305.0 | 29.71 | 1.00 | 0.0% | 0.88 | FAIL 110/128 @110 (154203!=25) | MATCH 128/128 |
-| `long_context` | `loopy:mtp` | 3055 | 10104.3 | 302.3 | 40.98 | 2.86 | 94.3% | 1.01 | FAIL 110/128 @110 (154203!=25) | MATCH 128/128 |
+| `long_context` | `loopy:off` | 3055 | 9917.2 | 308.1 | 32.57 | 1.00 | 0.0% | 0.88 | FAIL 110/128 @110 (154203!=25) | MATCH 128/128 |
+| `long_context` | `loopy:mtp` | 3055 | 9983.0 | 306.0 | 45.53 | 2.86 | 94.3% | 1.02 | FAIL 110/128 @110 (154203!=25) | MATCH 128/128 |
 | `story_gen` | `llama:none` | 58 | 836.4 | 79.1 | 8.15 | 1.00 | 0.0% | 13.50 | PASS 128/128 | DIFF @25 (m 0.02, gap 0.02) near-tie |
 | `story_gen` | `llama:ngram-simple` | 58 | 675.4 | 91.4 | 8.33 | 1.00 | 0.0% | 13.86 | PASS 128/128 | DIFF @25 (m 0.02, gap 0.02) near-tie |
-| `story_gen` | `loopy:off` | 58 | 348.4 | 166.5 | 33.32 | 1.00 | 0.0% | 0.88 | FAIL 26/128 @25 (149923!=150900) | MATCH 128/128 |
-| `story_gen` | `loopy:mtp` | 58 | 348.8 | 166.3 | 36.39 | 1.83 | 67.9% | 1.02 | FAIL 26/128 @25 (149923!=150900) | MATCH 128/128 |
+| `story_gen` | `loopy:off` | 58 | 347.6 | 166.8 | 34.13 | 1.00 | 0.0% | 0.88 | FAIL 26/128 @25 (149923!=150900) | MATCH 128/128 |
+| `story_gen` | `loopy:mtp` | 58 | 348.4 | 166.5 | 37.03 | 1.83 | 67.9% | 1.02 | FAIL 26/128 @25 (149923!=150900) | MATCH 128/128 |
 
 ## Precision Reference Parity
 
@@ -65,4 +65,4 @@ Slot parity compares every slot with the same engine's single-stream greedy outp
 | Engine | Slots | Total Wall (ms) | Aggregate Decode (tok/s) | E2E Gen (tok/s) | Aggregate Total (tok/s) | Per-Stream Decode (tok/s) | Mean TTFT (ms) | Eff GB/s | Peak RSS (GB) | Slot Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `llama:np8` | 8 | 507563.0 | 2.36 | 2.02 | 17.34 | 0.30 | 87908.8 | N/A | 13.94 | NO_REF |
-| `loopy:batch8` | 8 | 27550.3 | 70.33 | 37.17 | 319.49 | 8.79 | 8657.2 | 28.5 | 1.72 | PASS 40/40 |
+| `loopy:batch8` | 8 | 26522.2 | 75.91 | 38.61 | 331.87 | 9.49 | 8655.1 | 30.8 | 1.72 | PASS 40/40 |

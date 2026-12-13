@@ -932,7 +932,7 @@ def build_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(
         f"- Draft length: `{dl}`"
         if dl is not None
-        else "- Draft length: `native defaults (loopy K_max=6, suffix=4; llama.cpp 3)`"
+        else "- Draft length: `native defaults (loopy K_max=6, or 3 for MoE models with IQ-quantized experts; suffix=4; llama.cpp 3)`"
     )
     lines.append("")
 

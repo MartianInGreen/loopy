@@ -12,7 +12,7 @@ use crate::error::{EngineError, Result};
 use crate::gemma4::{
     add_stage_bytes, encode_embed_and_layers, encode_lm_head_greedy, estimate_model_step_bytes,
     run_prefill, warm_batched_pipelines, warm_model_pipelines, AttentionKvMode, KvTargetMut,
-    PrefillOutput, SamplingMode, ScratchBuffers,
+    LastLayerRows, PrefillOutput, SamplingMode, ScratchBuffers,
 };
 use crate::kv_cache::{BatchedKvCache, DEFAULT_SWA_SLACK};
 use crate::profiler::EngineProfile;
@@ -127,10 +127,13 @@ impl BatchGemma4Engine {
         let max_batch = config.max_batch.clamp(1, MAX_BATCH_SEQS);
         let device = weights.device().clone();
         let cache = Arc::new(PipelineCache::new(device.clone()));
+        let uses_q4q = weights.uses_q4q();
         if config.precompile_shaders {
             cache.precompile_all()?;
-            warm_model_pipelines(&cache, &weights, config.fp16_acc)?;
-            warm_batched_pipelines(&cache, &weights, max_batch, config.fp16_acc)?;
+            if !uses_q4q {
+                warm_model_pipelines(&cache, &weights, config.fp16_acc)?;
+                warm_batched_pipelines(&cache, &weights, max_batch, config.fp16_acc)?;
+            }
         }
         let kernels = LoopyKernels::new(Arc::clone(&cache), config.fp16_acc);
 
@@ -155,13 +158,16 @@ impl BatchGemma4Engine {
             swa_slack,
         )?;
         let max_decode_batch = max_batch.max(MOE_MAX_VERIFY_TOKENS);
-        let scratch = ScratchBuffers::new(&device, gcfg, max_prefill_chunk, max_decode_batch)?;
+        let mut scratch = ScratchBuffers::new(&device, gcfg, max_prefill_chunk, max_decode_batch)?;
+        if uses_q4q {
+            scratch.alloc_mlp_up(&device, gcfg)?;
+        }
 
         let meta_bytes = max_batch * std::mem::size_of::<u32>();
         let swa_slot_base_buf = device.alloc_shared_zeroed(meta_bytes, Some("b_swa_base"))?;
         let full_slot_base_buf = device.alloc_shared_zeroed(meta_bytes, Some("b_full_base"))?;
         let seq_pos_buf = device.alloc_shared_zeroed(meta_bytes, Some("b_seq_pos"))?;
-        let meta_residency = device.new_residency_set(4, Some("loopy_batch_meta"))?;
+        let meta_residency = device.new_residency_set_or_null(4, Some("loopy_batch_meta"));
         meta_residency.add_buffers([&*swa_slot_base_buf, &*full_slot_base_buf, &*seq_pos_buf]);
         meta_residency.commit_and_pin();
         device.attach_residency_set(&meta_residency);
@@ -384,6 +390,7 @@ impl BatchGemma4Engine {
             n_tok,
             profiling,
             fuse_final,
+            LastLayerRows::All,
             &mut stage_bytes,
             &mut total_bytes,
         )?;

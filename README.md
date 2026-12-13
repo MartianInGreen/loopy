@@ -4,16 +4,19 @@ Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GG
 
 ## Supported models and benchmark gains
 
-Every row compares `loopy` against `llama.cpp` on the same GGUF across interleaved rounds, using native speculative decoding where available. Full tables and parity checks live in [Benchmarks](#benchmarks).
+Every GGUF row compares `loopy` against `llama.cpp` on the same file across interleaved rounds, using native speculative decoding where available; the MLX row compares the custom Metal MLX runner against stock `mlx_lm` on the same 3-bit checkpoint. Full tables and parity checks live in [Benchmarks](#benchmarks).
 
 | Model | Quant | Hardware | Single-user decode | Prefill | Concurrent batch |
 | --- | --- | --- | --- | --- | --- |
 | Qwen4-35B-A3B | `Q4_K_M` | RTX 5090, CUDA | `504.6 tok/s` MTP, `2.51x` vs llama.cpp, `2.47x` vs Ollama | `14,720 tok/s` `pp2048`, `2.12x` | `1,373 tok/s` B=16, `2.72x` |
 | Qwen4-35B-A3B | `IQ2_XS` | Mac mini M4 Pro, Metal | `73.8 tok/s` MTP, `1.63x` | `566.6 tok/s` `pp512`, `1.80x` | `118.6 tok/s` B=8, `1.50x`; `120.9 tok/s` B=16 |
 | Inkling 2 Mini | `NVFP4` | RTX 5090, CUDA | `244.6 tok/s` DSpark, `1.94x`; `265.7 tok/s` with `--repack all` | `15,980 tok/s` `pp2048`, `2.36x` | `919.6 tok/s` B=16, `2.76x`; `2,652.5 tok/s` B=64 |
-| Inkling 2 Mini | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `37.6 tok/s` DSpark, `2.67x` | `350.3 tok/s` `pp512`, `1.35x` | `70.3 tok/s` B=8; `80.8 tok/s` B=16 |
+| Inkling 2 Mini | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `39.8 tok/s` DSpark, `2.82x` | `350.3 tok/s` `pp512`, `1.35x` | `75.9 tok/s` B=8; `87.3 tok/s` B=16 |
+| Inkling 2 Mini Base | `3-bit` MLX | Mac mini M4 Pro, Metal + MLX | `58.1 tok/s` plain (`2.89x`); `60.2` to `102.8 tok/s` DSpark (`2.99x` to `5.11x`) | `363.6 tok/s` `pp512`, `1.28x` | `136.6 tok/s` B=8 (`6.80x`); `149.1 tok/s` B=16 (`7.42x`) |
 | Gemma 4 26B-A4B | `Q4_0` | RTX 5090, CUDA | `368.1 tok/s` `tg128`, `1.17x`; `362.7 tok/s` auto mean | `10,322 tok/s` `pp2048`, `0.66x` | `1,217 tok/s` B=16, `2.05x` |
 | Gemma 4 26B-A4B | `Q4_0` / `Q2_K` | Apple M1 Max, Metal | `81.1 tok/s` `tg128`, `1.16x`, `0.55 GB` host RSS | `506.7 tok/s` `pp2048`, `0.65x` | `147.9 tok/s` B=8, `1.58x` |
+| Gemma 4 26B-A4B | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `82.8 tok/s` MTP, `1.36x`; `64.7 tok/s` `tg128`, `1.16x` | `711.2 tok/s` `pp512`, `1.06x` | n/a |
+| Gemma 4 31B | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `22.9 tok/s` MTP, `1.22x`; `13.3 tok/s` `tg128`, `1.31x` | `95.0 tok/s` `pp512`, `1.09x` | n/a |
 
 `loopy` also supports Gemma 4 Dense, Gemma 4 Edge E2B and E4B, and Gemma 3.
 
@@ -115,10 +118,12 @@ The CUDA backend runs `Inkling-2-Mini-NVFP4.gguf` and the `dspark-Inkling-2-Mini
 
 With DSpark, `loopy` decodes `243.68`, `235.41`, `283.36`, and `216.10 tok/s` on `short_qa`, `code_refactor`, `long_context`, and `story_gen`, accepting `2.21` to `3.32` drafts per verify step at a `55.8%` to `81.9%` acceptance rate and matching `loopy:off` across all `20/20` runs and `2560/2560` tokens. Opt-in `--repack all` converts `Q8_0` matrices to `NVFP4` at load, raising plain `tg128` to `242.1 tok/s` and `long_context` DSpark decode to `304.8 tok/s`. Batched serving hits `0/40` and `0/80` single-stream parity failures for `loopy`, against `5/40` and `3/80` for `llama.cpp`. Against the `f64` CPU reference in [bench/results/inkling2_f32_reference.json](bench/results/inkling2_f32_reference.json), every `loopy` mode diverges only at near-ties with margin `0.03` to `0.09`, while `llama.cpp` diverges on `story_gen` at margin `0.31` for `none` and `0.48` for `ngram-simple`.
 
-### Gemma 4 26B-A4B Q4_0
+### Gemma 4
 
-- **Apple M1 Max** in [bench/results/comparison.md](bench/results/comparison.md): `81.07 tok/s` `tg128`, `1.16x`, `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, `147.88 tok/s` `batch8`, `1.58x` with `24/24` parity, and prefill at `0.61x` to `0.70x` of llama.cpp.
-- **RTX 5090** in [bench/results/comparison_5090.md](bench/results/comparison_5090.md): `368.10 tok/s` `tg128`, `1.17x`, `376.55 tok/s` `short_qa` `loopy:auto`, `1,217.04 tok/s` `batch16`, `2.05x` with `32/32` parity, and prefill at `0.50x` to `0.72x` of llama.cpp.
+- **Apple M1 Max (26B-A4B Q4_0)** in [bench/results/comparison.md](bench/results/comparison.md): `81.07 tok/s` `tg128`, `1.16x`, `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, `147.88 tok/s` `batch8`, `1.58x` with `24/24` parity, and prefill at `0.61x` to `0.70x` of llama.cpp.
+- **Mac mini M4 Pro (26B-A4B UD-IQ3_XXS)** in [bench/results/mac/comparison_gemma4_26b_a4b_mac.md](bench/results/mac/comparison_gemma4_26b_a4b_mac.md): `82.8 tok/s` MTP 4-prompt mean (`1.36x`), `64.66 tok/s` `tg128` (`1.16x`), and `711.17 tok/s` `pp512` (`1.06x`) at `1.59 GB` peak RSS vs `12.63 GB` for llama.cpp.
+- **Mac mini M4 Pro (31B Dense UD-IQ3_XXS)** in [bench/results/mac/comparison_gemma4_31b_mac.md](bench/results/mac/comparison_gemma4_31b_mac.md): `22.9 tok/s` MTP 4-prompt mean (`1.22x`), `13.33 tok/s` `tg128` (`1.31x`), and `94.99 tok/s` `pp512` (`1.09x`) with `128/128` greedy parity on all 4 prompts.
+- **RTX 5090 (26B-A4B Q4_0)** in [bench/results/comparison_5090.md](bench/results/comparison_5090.md): `368.10 tok/s` `tg128`, `1.17x`, `376.55 tok/s` `short_qa` `loopy:auto`, `1,217.04 tok/s` `batch16`, `2.05x` with `32/32` parity, and prefill at `0.50x` to `0.72x` of llama.cpp.
 
 ### Qwen4-35B-A3B IQ2_XS on a Mac mini (M4 Pro VM, 16 GB)
 
@@ -136,6 +141,18 @@ Same GGUF and built-in MTP head for both engines, 5 interleaved rounds. Tables i
 
 loopy matches its f64 CPU reference on 128/128 tokens for `short_qa`, `code_refactor` and `long_context`.
 
+`--ctx-size` sets the context for `run` and `bench` (default 8192). On this VM the K/V cache fits in GPU memory up to about 59K tokens with MTP and 75K for plain decode. Past that, `--kv-offload [DIR]` keeps the cache in a memory-mapped file and copies in only the key blocks sparse attention selects. The output tokens are the same. Decode in tok/s, plain and with MTP, from [qwen4_kv_offload_mac.json](bench/results/mac/long_ctx/qwen4_kv_offload_mac.json):
+
+| Context | In GPU memory | `--kv-offload` |
+| ---: | ---: | ---: |
+| 12.5K | `49.4` / `60.4` | `40.8` / `53.2` |
+| 25K | `48.1` / `59.7` | `37.0` / `50.0` |
+| 52.8K | `47.9` / `61.8` | `35.5` / `47.0` |
+| 85.2K | out of memory | `25.8` / `27.8` |
+| 153K | out of memory | `10.1` plain |
+
+At 153K the 4.1 GiB store no longer fits in RAM beside the weights, so the SSD sets the pace: prefill drops to 60 tok/s.
+
 ### Inkling 2 Mini UD-IQ3_XXS on the same Mac mini
 
 ![Inkling 2 Mini on a Mac mini](bench/results/mac/loopy_inkling2_mac_final.png)
@@ -144,14 +161,31 @@ Both engines run the same `dspark-Inkling-2-Mini-Q8_0.gguf` drafter with at most
 
 | Metric | loopy | llama.cpp |
 | --- | ---: | ---: |
-| Single-user DSpark 4-prompt mean | `37.6 tok/s` | `14.1 tok/s` |
-| Plain decode 4-prompt mean | `31.9 tok/s` | `7.6 tok/s` |
+| Single-user DSpark 4-prompt mean | `39.8 tok/s` | `14.1 tok/s` |
+| Plain decode 4-prompt mean | `33.6 tok/s` | `7.6 tok/s` |
 | `pp512` prefill | `350.3 tok/s` | `259.8 tok/s` |
-| `tg128` raw decode | `33.7 tok/s` | `9.1 tok/s` |
-| `batch8` aggregate decode | `70.3 tok/s` | `2.4 tok/s` (swapping) |
-| `batch16` aggregate decode | `80.8 tok/s` | not run |
+| `tg128` raw decode | `34.5 tok/s` | `9.1 tok/s` |
+| `batch8` aggregate decode | `75.9 tok/s` | `2.4 tok/s` (swapping) |
+| `batch16` aggregate decode | `87.3 tok/s` | not run |
 
 DSpark output equals plain loopy output on 2560/2560 tokens. Against the f64 CPU reference over all 128 tokens, loopy matches on `short_qa`, `long_context` and `story_gen` and leaves `code_refactor` at token 84, where the reference's top two logits differ by 0.03. llama.cpp leaves the reference on all 4 prompts.
+
+### Inkling 2 Mini Base 3-bit MLX on the same Mac mini
+
+[scripts/inkling2_base_mlx/](scripts/inkling2_base_mlx/README.md) quantizes `thinkingmachines/Inkling-2-Mini-Base` from `19.53 GB` to an `11.83 GB` MLX checkpoint (`3-bit` routed experts with `bfloat16` scales/biases, `6-bit` embedding/head, `8-bit` or optional `6-bit` attention) and pairs it with custom Metal kernels (`fast_kernels.py`), a static-cache `mx.compile` runner (`fast_model.py`), and a native 4-bit MLX DSpark + n-gram suffix drafter (`fast_dspark.py`).
+
+| Metric | Fast MLX (`--attn-bits 6`) | Stock `mlx_lm` | Speedup | Peak wired |
+| --- | ---: | ---: | ---: | ---: |
+| Plain decode, short | `58.1 tok/s` | `20.1 tok/s` | `2.89x` | `11.89 GiB` |
+| Speculative decode, prose (512 ctx) | `60.2 tok/s` | `20.1 tok/s` | `2.99x` | `11.92 GiB` |
+| Speculative decode, factual | `66.2 tok/s` | `20.1 tok/s` | `3.29x` | `12.09 GiB` |
+| Speculative decode, Python code | `75.8 tok/s` | `20.1 tok/s` | `3.77x` | `12.00 GiB` |
+| Speculative decode, RAG copy | `102.8 tok/s` | `20.1 tok/s` | `5.11x` | `11.93 GiB` |
+| `pp512` prefill (`step=256`) | `363.6 tok/s` | `285 tok/s` | `1.28x` | `11.66 GiB` |
+| `batch8` distinct prompts | `136.6 tok/s` | n/a | `6.80x` | `12.07 GiB` |
+| `batch16` distinct prompts | `149.1 tok/s` | n/a | `7.42x` | `12.54 GiB` |
+
+On 8,188 tokens of `eval/neutral` against the original checkpoint (`PPL = 4.9170`), the fast runner scores `KL = 0.04096` (`PPL = 5.0307`, `92.01%` top-1) at 8-bit attention and `KL = 0.04159` (`PPL = 5.0312`, `91.98%` top-1) at 6-bit attention, compared to `KL = 0.04070` (`PPL = 5.0260`, `92.20%` top-1) for stock `mlx_lm`.
 
 ## CLI and workspace
 

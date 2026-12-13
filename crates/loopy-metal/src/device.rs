@@ -203,22 +203,40 @@ impl MetalDevice {
             .map_err(|e| MetalError::ResidencySet {
                 message: e.localizedDescription().to_string(),
             })?;
-        Ok(ResidencySet { raw })
+        Ok(ResidencySet { raw: Some(raw) })
+    }
+
+    /// `new_residency_set`, or an empty set whose methods do nothing when the device cannot
+    /// create one (the paravirtual GPU of a macOS VM returns an error).
+    pub fn new_residency_set_or_null(&self, initial_capacity: usize, label: Option<&str>) -> ResidencySet {
+        match self.new_residency_set(initial_capacity, label) {
+            Ok(set) => set,
+            Err(e) => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| eprintln!("[loopy] residency sets unavailable ({e}), running without"));
+                ResidencySet { raw: None }
+            }
+        }
     }
 
     pub fn attach_residency_set(&self, set: &ResidencySet) {
-        self.queue.addResidencySet(set.raw());
+        if let Some(raw) = set.raw() {
+            self.queue.addResidencySet(raw);
+        }
     }
 
     pub fn detach_residency_set(&self, set: &ResidencySet) {
-        self.queue.removeResidencySet(set.raw());
+        if let Some(raw) = set.raw() {
+            self.queue.removeResidencySet(raw);
+        }
     }
 }
 
 /// Wrapper around `MTLResidencySet` (macOS 15+) to pin model weight buffers in unified memory.
+/// A set from `new_residency_set_or_null` may be empty: then every method is a no-op.
 #[derive(Clone)]
 pub struct ResidencySet {
-    raw: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    raw: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
 }
 
 unsafe impl Send for ResidencySet {}
@@ -226,49 +244,59 @@ unsafe impl Sync for ResidencySet {}
 
 impl ResidencySet {
     #[inline]
-    pub fn raw(&self) -> &ProtocolObject<dyn MTLResidencySet> {
-        &self.raw
+    pub fn raw(&self) -> Option<&ProtocolObject<dyn MTLResidencySet>> {
+        self.raw.as_deref()
     }
 
     pub fn add_buffer(&self, buffer: &MetalBuffer) {
-        self.raw.addAllocation(buffer.as_allocation());
+        if let Some(raw) = &self.raw {
+            raw.addAllocation(buffer.as_allocation());
+        }
     }
 
     pub fn add_buffers<'a>(&self, buffers: impl IntoIterator<Item = &'a MetalBuffer>) {
+        let Some(raw) = &self.raw else { return };
         let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = buffers
             .into_iter()
             .map(|b| NonNull::from(b.as_allocation()))
             .collect();
         if !ptrs.is_empty() {
             unsafe {
-                self.raw
-                    .addAllocations_count(NonNull::new_unchecked(ptrs.as_mut_ptr()), ptrs.len());
+                raw.addAllocations_count(NonNull::new_unchecked(ptrs.as_mut_ptr()), ptrs.len());
             }
         }
     }
 
     pub fn commit(&self) {
-        self.raw.commit();
+        if let Some(raw) = &self.raw {
+            raw.commit();
+        }
     }
 
     pub fn request_residency(&self) {
-        self.raw.requestResidency();
+        if let Some(raw) = &self.raw {
+            raw.requestResidency();
+        }
     }
 
     pub fn commit_and_pin(&self) {
-        self.raw.commit();
-        self.raw.requestResidency();
+        if let Some(raw) = &self.raw {
+            raw.commit();
+            raw.requestResidency();
+        }
     }
 
     pub fn end_residency(&self) {
-        self.raw.endResidency();
+        if let Some(raw) = &self.raw {
+            raw.endResidency();
+        }
     }
 
     pub fn allocated_size(&self) -> u64 {
-        self.raw.allocatedSize()
+        self.raw.as_ref().map_or(0, |raw| raw.allocatedSize())
     }
 
     pub fn allocation_count(&self) -> usize {
-        self.raw.allocationCount()
+        self.raw.as_ref().map_or(0, |raw| raw.allocationCount())
     }
 }

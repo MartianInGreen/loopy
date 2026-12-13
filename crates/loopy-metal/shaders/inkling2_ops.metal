@@ -1214,6 +1214,7 @@ struct Ink2AttnParams {
     uint is_swa;
     uint use_pos_arr;
     float kq_scale;
+    uint lpk_min_keys; // full-attention tokens with at least this many keys use the lpk kernel (0 = off)
 };
 
 // Decode / Verify Split-K Flash Attention (`ink2_attn_decode_split`).
@@ -1249,6 +1250,8 @@ kernel void ink2_attn_decode_split(
     uint n_keys = pos + 1u - first;
     uint n_splits_t = (n_keys + p.split_keys - 1u) / p.split_keys;
     if (sp >= n_splits_t) return;
+    // Long full-attention scans belong to ink2_attn_decode_split_lpk.
+    if (p.is_swa == 0u && p.lpk_min_keys != 0u && n_keys >= p.lpk_min_keys) return;
 
     uint j0 = first + sp * p.split_keys;
     uint j1 = min(pos + 1u, j0 + p.split_keys);
@@ -1376,6 +1379,353 @@ kernel void ink2_attn_decode_split(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+template <uint G, uint HD>
+inline void ink2_attn_split_fixed_body(
+    device const float* q, device const float* r, device const float* sinks,
+    device const float* gate, device const float* rel_bias, device const half* kv_k,
+    device const half* kv_v, device float* part, device float* out, device const uint* pos_arr,
+    constant Ink2AttnParams& p, threadgroup float* tg_m, threadgroup float* tg_l,
+    threadgroup float* tg_acc, uint3 tgpig, uint tid, uint sgid, uint lane)
+{
+    uint sp = tgpig.x;
+    uint hk = tgpig.y;
+    uint t = tgpig.z;
+    if (t >= p.n_tok || hk >= p.n_kv_heads) return;
+
+    // For batch (`use_pos_arr == 1`), reuse `pos_arr[3*t]` = pos and `pos_arr[3*t+2]` = kv row base
+    uint pos = p.use_pos_arr != 0u ? pos_arr[3u * t] : (p.pos0 + t);
+    uint kv_base = p.use_pos_arr != 0u ? pos_arr[3u * t + 2u] : 0u;
+
+    uint first = (p.is_swa != 0u && pos + 1u > p.sliding_window) ? (pos + 1u - p.sliding_window) : 0u;
+    uint n_keys = pos + 1u - first;
+    uint n_splits_t = (n_keys + p.split_keys - 1u) / p.split_keys;
+    if (sp >= n_splits_t) return;
+    // Long full-attention scans belong to ink2_attn_decode_split_lpk.
+    if (p.is_swa == 0u && p.lpk_min_keys != 0u && n_keys >= p.lpk_min_keys) return;
+
+    uint j0 = first + sp * p.split_keys;
+    uint j1 = min(pos + 1u, j0 + p.split_keys);
+    const uint group = G;
+    uint h0 = hk * group;
+    uint kv_dim = p.n_kv_heads * HD;
+
+    // Channels per lane = 4 (`lane * 4 + c < hd`).
+    float q_reg[G][4];
+    float r_reg[G];
+    float sink_reg[G];
+    float m_sg[G];
+    float l_sg[G];
+    float acc[G][4];
+
+    for (uint g = 0u; g < group; ++g) {
+        uint h = h0 + g;
+        device const float* qh = q + size_t(t) * p.q_stride + size_t(h) * HD;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint ch = lane * 4u + c;
+            q_reg[g][c] = (ch < HD) ? qh[ch] : 0.0f;
+            acc[g][c] = 0.0f;
+        }
+        r_reg[g] = (lane < p.rel_dim) ? r[size_t(t) * p.r_stride + size_t(h) * p.rel_dim + lane] : 0.0f;
+        sink_reg[g] = sinks[size_t(t) * p.sinks_stride + h];
+        m_sg[g] = -INFINITY;
+        l_sg[g] = 0.0f;
+    }
+
+    for (uint j = j0 + sgid; j < j1; j += 8u) {
+        uint kv_row = kv_base + (j % p.kv_cap);
+        device const half* kh = kv_k + size_t(kv_row) * kv_dim + size_t(hk) * HD;
+        device const half* vh = kv_v + size_t(kv_row) * kv_dim + size_t(hk) * HD;
+
+        float k_val[4], v_val[4];
+        if ((HD & 3u) == 0u && lane * 4u < HD) {
+            float4 hk = float4(*(device const half4*)(kh + lane * 4u));
+            float4 hv = float4(*(device const half4*)(vh + lane * 4u));
+            k_val[0] = hk.x; k_val[1] = hk.y; k_val[2] = hk.z; k_val[3] = hk.w;
+            v_val[0] = hv.x; v_val[1] = hv.y; v_val[2] = hv.z; v_val[3] = hv.w;
+        } else {
+            for (uint c = 0u; c < 4u; ++c) {
+                uint ch = lane * 4u + c;
+                k_val[c] = (ch < HD) ? float(kh[ch]) : 0.0f;
+                v_val[c] = (ch < HD) ? float(vh[ch]) : 0.0f;
+            }
+        }
+
+        uint dist = pos - j;
+        float rb_lane = (dist < p.rel_extent && lane < p.rel_dim)
+            ? rel_bias[size_t(dist) * p.rel_dim + lane]
+            : 0.0f;
+
+        for (uint g = 0u; g < group; ++g) {
+            float kd = 0.0f;
+            for (uint c = 0u; c < 4u; ++c) kd = fma(k_val[c], q_reg[g][c], kd);
+            kd = simd_sum(kd);
+            float b_dot = simd_sum(rb_lane * r_reg[g]);
+            float lgt = kd * p.kq_scale + (b_dot - sink_reg[g]);
+
+            float m_new = max(m_sg[g], lgt);
+            float alpha = (m_sg[g] == -INFINITY) ? 0.0f : exp(m_sg[g] - m_new);
+            float beta = exp(lgt - m_new);
+            l_sg[g] = l_sg[g] * alpha + beta;
+            for (uint c = 0u; c < 4u; ++c) acc[g][c] = acc[g][c] * alpha + beta * v_val[c];
+            m_sg[g] = m_new;
+        }
+    }
+
+
+    for (uint g = 0u; g < group; ++g) {
+        if (lane == 0u) {
+            tg_m[sgid] = m_sg[g];
+            tg_l[sgid] = l_sg[g];
+        }
+        for (uint c = 0u; c < 4u; ++c) {
+            uint ch = lane * 4u + c;
+            if (ch < HD) tg_acc[sgid * 128u + ch] = acc[g][c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgid == 0u) {
+            uint h = h0 + g;
+            float mk = -INFINITY, lk = 0.0f;
+            float ok[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint s = 0u; s < 8u; ++s) {
+                float ms = tg_m[s];
+                if (ms == -INFINITY) continue;
+                float ls = tg_l[s];
+                float m_new = max(mk, ms);
+                float fa = (mk == -INFINITY) ? 0.0f : exp(mk - m_new);
+                float fb = exp(ms - m_new);
+                lk = lk * fa + ls * fb;
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint ch = lane * 4u + c;
+                    if (ch < HD) ok[c] = ok[c] * fa + fb * tg_acc[s * 128u + ch];
+                }
+                mk = m_new;
+            }
+            if (n_splits_t == 1u) {
+                float m_tot = max(mk, 0.0f);
+                float sc = (mk == -INFINITY) ? 0.0f : exp(mk - m_tot);
+                float denom = lk * sc + exp(-m_tot);
+                float inv = sc / denom;
+                device const float* gh = gate + size_t(t) * p.gate_stride + size_t(h) * HD;
+                device float* oh = out + size_t(t) * p.out_stride + size_t(h) * HD;
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint ch = lane * 4u + c;
+                    if (ch < HD) oh[ch] = (ok[c] * inv) * ink2o_sigmoid(gh[ch]);
+                }
+            } else {
+                device float* dst = part + (size_t(t * p.n_heads + h) * p.max_splits + sp) * p.part_stride;
+                if (lane == 0u) {
+                    dst[0] = mk;
+                    dst[1] = lk;
+                }
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint ch = lane * 4u + c;
+                    if (ch < HD) dst[2u + ch] = ok[c];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// The G = 3, hd = 128 instance of ink2_attn_decode_split (Inkling 2 Mini). The arithmetic and
+// its order are those of the generic kernel; G and hd are compile-time so the per-head state
+// stays in registers.
+kernel void ink2_attn_decode_split_g3(
+    device const float* q [[buffer(0)]],
+    device const float* r [[buffer(1)]],
+    device const float* sinks [[buffer(2)]],
+    device const float* gate [[buffer(3)]],
+    device const float* rel_bias [[buffer(4)]],
+    device const half* kv_k [[buffer(5)]],
+    device const half* kv_v [[buffer(6)]],
+    device float* part [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    device const uint* pos_arr [[buffer(9)]],
+    constant Ink2AttnParams& p [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_acc[8 * 128];
+    ink2_attn_split_fixed_body<3u, 128u>(q, r, sinks, gate, rel_bias, kv_k, kv_v, part, out, pos_arr, p,
+                                         tg_m, tg_l, tg_acc, tgpig, tid, sgid, lane);
+}
+
+// Lane-per-key split for long full-attention scans (`ink2_attn_decode_split_lpk`).
+// Grid: (max_splits, n_kv_heads, n_tok), 128 threads (4 simdgroups), split_keys == 128.
+// Handles only full-attention tokens with n_keys >= lpk_min_keys; ink2_attn_decode_split returns
+// early for those. The scan is bound by memory latency, not arithmetic: a simdgroup waits for
+// each load step, so this kernel keeps many rows in flight per step.
+//   A. Thread i scores key j0 + i against the `group` query heads of its KV head. Its K row is
+//      read as 4 interleaved quarters, so the row's cache lines are all requested in step one.
+//   B/C. The split's max per head, then w = exp(logit - max) once per key and head.
+//   D. Simdgroup s sums w * V over keys s, s + 4, ... (lane l holds channels [4l, 4l + 4)),
+//      INK2_LPK_U rows per step, then the 4 simdgroup sums are added as (s0 + s1) + (s2 + s3).
+// It writes the same (m, l, acc) partial per split as ink2_attn_decode_split, relative to the
+// split's own max, so ink2_attn_decode_merge finishes both. The rounding differs from
+// ink2_attn_decode_split; a verify token still matches the decode of the same position because
+// the choice of kernel depends only on the token's own key count.
+// Needs hd % 16 == 0, hd <= 128 and G = n_heads / n_kv_heads query heads per KV head.
+#define INK2_LPK_U 8u
+template <uint G, uint HD>
+inline void ink2_attn_split_lpk_body(
+    device const float* q, device const float* r, device const float* sinks,
+    device const float* rel_bias, device const half* kv_k, device const half* kv_v,
+    device float* part, device const uint* pos_arr, constant Ink2AttnParams& p,
+    threadgroup float* tg_w, threadgroup float* tg_m, threadgroup float* tg_l,
+    threadgroup float* tg_acc, uint3 tgpig, uint tid, uint sgid, uint lane)
+{
+    uint sp = tgpig.x;
+    uint hk = tgpig.y;
+    uint t = tgpig.z;
+    if (t >= p.n_tok || hk >= p.n_kv_heads) return;
+
+    uint pos = p.use_pos_arr != 0u ? pos_arr[3u * t] : (p.pos0 + t);
+    uint kv_base = p.use_pos_arr != 0u ? pos_arr[3u * t + 2u] : 0u;
+    if (p.is_swa != 0u || p.lpk_min_keys == 0u) return;
+    uint n_keys = pos + 1u;
+    if (n_keys < p.lpk_min_keys) return;
+    uint n_splits_t = (n_keys + p.split_keys - 1u) / p.split_keys;
+    if (sp >= n_splits_t) return;
+
+    uint j0 = sp * p.split_keys;
+    uint j1 = min(pos + 1u, j0 + p.split_keys);
+    uint n_live = j1 - j0;
+    const uint group = G;
+    uint h0 = hk * group;
+    uint kv_dim = p.n_kv_heads * HD;
+
+    // Phase A: one key per thread, `group` logits.
+    float lgt[G];
+    bool live = tid < n_live;
+    if (live) {
+        uint j = j0 + tid;
+        uint kv_row = kv_base + (j % p.kv_cap);
+        device const half* kh = kv_k + size_t(kv_row) * kv_dim + size_t(hk) * HD;
+        float4 d[G];
+        for (uint g = 0u; g < group; ++g) d[g] = float4(0.0f);
+        device const float* qh0 = q + size_t(t) * p.q_stride + size_t(h0) * HD;
+        const uint seg = HD / 4u;
+        for (uint i = 0u; i < seg; i += 4u) {
+            float4 k4[4];
+            for (uint u = 0u; u < 4u; ++u) k4[u] = float4(*(device const half4*)(kh + u * seg + i));
+            for (uint u = 0u; u < 4u; ++u) {
+                for (uint g = 0u; g < group; ++g) {
+                    float4 q4 = *(device const float4*)(qh0 + size_t(g) * HD + u * seg + i);
+                    d[g] = fma(k4[u], q4, d[g]);
+                }
+            }
+        }
+        uint dist = pos - j;
+        for (uint g = 0u; g < group; ++g) {
+            uint h = h0 + g;
+            float kd = (d[g].x + d[g].y) + (d[g].z + d[g].w);
+            float b_dot = 0.0f;
+            if (dist < p.rel_extent) {
+                device const float* rb = rel_bias + size_t(dist) * p.rel_dim;
+                device const float* rh = r + size_t(t) * p.r_stride + size_t(h) * p.rel_dim;
+                for (uint i = 0u; i < p.rel_dim; ++i) b_dot = fma(rb[i], rh[i], b_dot);
+            }
+            lgt[g] = kd * p.kq_scale + (b_dot - sinks[size_t(t) * p.sinks_stride + h]);
+        }
+    } else {
+        for (uint g = 0u; g < group; ++g) lgt[g] = -INFINITY;
+    }
+
+    // Phase B: the split's max per head.
+    for (uint g = 0u; g < group; ++g) {
+        float mx = simd_max(lgt[g]);
+        if (lane == 0u) tg_m[g * 4u + sgid] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase C: weights relative to that max, and their sum.
+    float m_g[G];
+    for (uint g = 0u; g < group; ++g) {
+        m_g[g] = max(max(tg_m[g * 4u], tg_m[g * 4u + 1u]), max(tg_m[g * 4u + 2u], tg_m[g * 4u + 3u]));
+        float w = live ? exp(lgt[g] - m_g[g]) : 0.0f;
+        tg_w[g * 128u + tid] = w;
+        float ws = simd_sum(w);
+        if (lane == 0u) tg_l[g * 4u + sgid] = ws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase D: simdgroup s sums w * V over keys s, s + 4, ... in key order, U rows per step.
+    uint ch0 = lane * 4u;
+    if (ch0 >= HD) return;
+    {
+        float4 acc[G];
+        for (uint g = 0u; g < group; ++g) acc[g] = float4(0.0f);
+        device const half* vbase = kv_v + size_t(hk) * HD + ch0;
+        for (uint i = sgid; i < n_live; i += 4u * INK2_LPK_U) {
+            float4 v4[INK2_LPK_U];
+            for (uint u = 0u; u < INK2_LPK_U; ++u) {
+                uint ii = i + 4u * u;
+                uint kv_row = kv_base + ((j0 + min(ii, n_live - 1u)) % p.kv_cap);
+                v4[u] = float4(*(device const half4*)(vbase + size_t(kv_row) * kv_dim));
+            }
+            for (uint u = 0u; u < INK2_LPK_U; ++u) {
+                uint ii = i + 4u * u;
+                if (ii >= n_live) break;
+                for (uint g = 0u; g < group; ++g) acc[g] = fma(float4(tg_w[g * 128u + ii]), v4[u], acc[g]);
+            }
+        }
+        for (uint g = 0u; g < group; ++g) {
+            uint o = (g * 4u + sgid) * 128u + ch0;
+            tg_acc[o] = acc[g].x;
+            tg_acc[o + 1u] = acc[g].y;
+            tg_acc[o + 2u] = acc[g].z;
+            tg_acc[o + 3u] = acc[g].w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Simdgroup s finishes heads s, s + 4, ...
+    for (uint g = sgid; g < group; g += 4u) {
+        uint h = h0 + g;
+        device float* dst = part + (size_t(t * p.n_heads + h) * p.max_splits + sp) * p.part_stride;
+        if (lane == 0u) {
+            dst[0] = m_g[g];
+            dst[1] = (tg_l[g * 4u] + tg_l[g * 4u + 1u]) + (tg_l[g * 4u + 2u] + tg_l[g * 4u + 3u]);
+        }
+        for (uint c = 0u; c < 4u; ++c) {
+            uint o = g * 4u * 128u + ch0 + c;
+            dst[2u + ch0 + c] = (tg_acc[o] + tg_acc[o + 128u]) + (tg_acc[o + 256u] + tg_acc[o + 384u]);
+        }
+    }
+}
+
+// The G = 3, hd = 128 instance (Inkling 2 Mini). G and hd are compile-time so the per-head
+// state stays in registers and the loops unroll.
+kernel void ink2_attn_decode_split_lpk(
+    device const float* q [[buffer(0)]],
+    device const float* r [[buffer(1)]],
+    device const float* sinks [[buffer(2)]],
+    device const float* gate [[buffer(3)]],
+    device const float* rel_bias [[buffer(4)]],
+    device const half* kv_k [[buffer(5)]],
+    device const half* kv_v [[buffer(6)]],
+    device float* part [[buffer(7)]],
+    device float* out [[buffer(8)]],
+    device const uint* pos_arr [[buffer(9)]],
+    constant Ink2AttnParams& p [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_w[3 * 128];
+    threadgroup float tg_m[3 * 4];
+    threadgroup float tg_l[3 * 4];
+    threadgroup float tg_acc[3 * 4 * 128];
+    ink2_attn_split_lpk_body<3u, 128u>(q, r, sinks, rel_bias, kv_k, kv_v, part, pos_arr, p,
+                                       tg_w, tg_m, tg_l, tg_acc, tgpig, tid, sgid, lane);
 }
 
 kernel void ink2_attn_decode_merge(

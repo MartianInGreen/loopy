@@ -123,9 +123,24 @@ ENGINE owns the allocations. Kernels take views plus strides. All buffers are f3
 ### QSA (10 trunk layers + MTP)
 
 - K and V cache: **f16**, head-major `[2][cap][256]` each. Values are rounded once with round-to-nearest-even (`half(x)`) on store, after RMSNorm and RoPE for K, raw for V. Attention reads them back as f32. This matches the CUDA engine and `LOOPY_REF_KV_F16=1` in the CPU reference.
-- Indexer caches (when `compress_ratio > 0`): `k_raw` f32 `[cap][128]` (raw `indexer.k_proj` output, stored for every token) and `k_pool` f32 `[cap/4][128]`. `k_pool[b]` is written when position `4b+3` is processed: the mean of `k_raw[4b..4b+4]` times 0.25, then RMSNorm with `indexer.k_norm`, then RoPE at position `4b`.
-- `cap` = max context rounded up to a multiple of 4, fixed at engine creation (default 8192; 8192 costs 176 MiB of K/V for 11 layers). Positions past `seq_len` hold garbage after a rejected verify and are overwritten later. A block pool completed by rejected tokens is rewritten when its last position is processed again.
+- Indexer caches (when `compress_ratio > 0`): `k_raw` f32 `[rows][128]` (raw `indexer.k_proj` output) and `k_pool` f32 `[cap/4][128]`. `k_pool[b]` is written when position `4b+3` is processed: the mean of `k_raw[4b..4b+4]` times 0.25, then RMSNorm with `indexer.k_norm`, then RoPE at position `4b`. A pooled key only reads raw rows of its own block, at most 3 rows before a call's first position, so `k_raw` is a ring indexed by `pos % rows`, with `rows` = the largest call plus 64, rounded up to 128. It does not grow with the context.
+- `cap` = max context rounded up to a multiple of 128, fixed at engine creation (default 8192, `--ctx-size` or `LOOPY_QWEN4_KV_CAP`). Positions past `seq_len` hold garbage after a rejected verify and are overwritten later. A block pool completed by rejected tokens is rewritten when its last position is processed again.
 - MTP `blk.40` has its own K/V and indexer caches, indexed by its own positions.
+- Per position the caches cost 2 KiB of K/V per layer (22 KiB for 11 layers) plus 32 B of `k_pool` per layer. The prefill scratch adds `chunk` bytes per position for the indexer scores, which is why the default chunk drops from 2048 to 1024 above 49152 positions and to 512 above 131072.
+- With a selection, a token never has `sparse_min_len` (2052) keys or more: at most 512 blocks plus a tail shorter than a block. So a sparse attention call dispatches 17 splits however long the context is, and the split partials are sized for 17.
+
+### K/V offload (`--kv-offload [DIR]`)
+
+Sparse attention reads 2048 selected keys plus a tail per token, so the trunk K/V rows do not all have to sit in wired GPU memory. With offload on (single stream only):
+
+- The trunk rows live in a host store (`kv_offload.rs`): an unlinked temporary file in `DIR` mapped into memory, or anonymous memory with no `DIR`. The store is position-major, `[layer][pos][head]` with a K row then a V row, so one key block is 8 KiB of contiguous file.
+- The 10 trunk layers share one GPU scratch cache of the usual shape. Its rows are only valid for the layer that is running.
+- In `enc_qsa`, after prep and the indexer and before attention, the engine commits what it has encoded and waits for the GPU (`CommandBatch::sync_point`). It saves the rows prep just wrote, then copies in the rows the call's tokens read: rows `0..pos` for dense tokens, the selected blocks and the tail for sparse ones, each block once per call. Then attention runs on the scratch cache.
+- The kernels and their inputs are the same, so the tokens are the tokens of the in-GPU engine. `bench/mac/jobs/qwen4_offload_check.sh` compares both.
+- The MTP layer keeps its own resident cache, because a draft step would need a sync of its own.
+- Pipelined decode and the pre-encoded MTP step are off in this mode: a token has 10 sync points, one per attention layer.
+- Cost on the 16 GB Mac mini VM: plain decode goes from 59 to 52 tok/s at short context (the syncs) and from 49 to 41 at 12K (the syncs plus about 4 MiB of row copies per layer and token, on 4 threads). Prefill loses 3 to 8% up to 25K. Numbers up to 153K are in `bench/results/mac/long_ctx/qwen4_kv_offload_mac.json`.
+- Not done: a per-layer cache of recently selected blocks with the selection remapped to its slots. It would drop the shared scratch cache and most of the row copies.
 
 ### RoPE
 

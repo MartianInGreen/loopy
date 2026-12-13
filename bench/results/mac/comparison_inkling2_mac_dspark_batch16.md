@@ -1,6 +1,6 @@
 # loopy vs llama.cpp Benchmark Comparison
 
-- Timestamp (UTC): `2026-12-09T12:26:17.798511+00:00`
+- Timestamp (UTC): `2026-12-10T02:25:46.185308+00:00`
 - Model: `/Users/admin/.cache/loopy/models/Inkling-2-Mini-UD-IQ3_XXS.gguf`
 - Greedy parity reference: `live loopy:off`
 - Interleaved rounds: `5`
@@ -16,4 +16,4 @@
 
 | Engine | Slots | Total Wall (ms) | Aggregate Decode (tok/s) | E2E Gen (tok/s) | Aggregate Total (tok/s) | Per-Stream Decode (tok/s) | Mean TTFT (ms) | Eff GB/s | Peak RSS (GB) | Slot Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `loopy:batch16` | 16 | 38377.7 | 80.75 | 53.36 | 458.70 | 5.05 | 10850.6 | 16.4 | 3.06 | PASS 80/80 |
+| `loopy:batch16` | 16 | 36478.7 | 87.30 | 56.14 | 482.58 | 5.46 | 10849.0 | 17.7 | 3.06 | PASS 80/80 |

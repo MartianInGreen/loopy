@@ -55,11 +55,25 @@ pub struct RuntimeOpts {
     /// Opt-in load-time weight repack (`off`, `attn-coda`, or `all`); falls back to `LOOPY_INKLING2_REPACK`.
     #[arg(long, value_enum)]
     pub repack: Option<RepackArg>,
+
+    /// Keep Qwen4's attention K/V cache out of GPU memory (Metal, single stream). With no value
+    /// the cache lives in pageable host memory; with a directory it lives in a temporary file
+    /// there. Decode is slower, and a long context no longer has to fit beside the weights.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "memory")]
+    pub kv_offload: Option<String>,
 }
 
 impl RuntimeOpts {
     pub fn draft_shortlist_or(&self, default: usize) -> usize {
         self.draft_shortlist.unwrap_or(default)
+    }
+
+    /// Errors if `--kv-offload` was given for an engine that has no K/V offload.
+    pub fn reject_kv_offload(&self, engine: &str) -> anyhow::Result<()> {
+        if self.kv_offload.is_some() {
+            anyhow::bail!("--kv-offload is for single-stream Qwen4 on Metal, not {engine}");
+        }
+        Ok(())
     }
 }
 
@@ -70,6 +84,7 @@ impl Default for RuntimeOpts {
             draft_conf: DEFAULT_MTP_DRAFT_CONF,
             draft_shortlist: None,
             repack: None,
+            kv_offload: None,
         }
     }
 }
@@ -109,6 +124,8 @@ pub struct LoadedRuntime {
     pub tokenizer: Tokenizer,
     pub model_load_ms: f64,
     pub runtime_opts: RuntimeOpts,
+    /// MTP draft length of this model when `--draft-len` is not given (`None`: the family default).
+    pub default_draft_len: Option<usize>,
 }
 
 impl LoadedRuntime {
@@ -117,15 +134,51 @@ impl LoadedRuntime {
         assistant_path: Option<&Path>,
         fp16_acc: bool,
         profile: bool,
+        ctx_size: Option<usize>,
         opts: &RuntimeOpts,
     ) -> anyhow::Result<Self> {
+        opts.reject_kv_offload("Gemma 4")?;
         let t0 = Instant::now();
         let lw = open_weights(model_path, opts.no_pack)?;
+        let mut opts = opts.clone();
+        // The draft shortlist trades acceptance for a cheaper draft head. On the large dense
+        // models that run on the IQ kernels a verify pass costs over 100 ms, so a rejected draft
+        // costs far more than the full-vocabulary head saves: on Gemma 4 31B the default
+        // shortlist gave 2.8 tokens per verify pass and no shortlist 3.5. An explicit
+        // `--draft-shortlist` other than the default still wins.
+        if opts.draft_shortlist.is_none() && lw.weights.iq_dense() {
+            opts.draft_shortlist = Some(0);
+        }
+        // A MoE model with IQ experts pays about 30% of a decode step for each drafted token: every
+        // token of the verify window runs its own 8 experts, while the dense matrices are shared.
+        // Short drafts with the confidence cutoff of the shortlist waste the fewest of them. On
+        // Gemma 4 26B-A4B (M4 Pro, 4 prompts) 3 drafts averaged 79 tok/s, 4 gave 74 and 6 gave 73.
+        let default_draft_len = lw.weights.iq_experts().then_some(3);
         let device = lw.weights.device().clone();
+        // The full-attention K/V starts at this many tokens and grows past it on demand.
+        let kv_cap = ctx_size
+            .or_else(|| std::env::var("LOOPY_GEMMA4_KV_CAP").ok().and_then(|v| v.trim().parse::<usize>().ok()))
+            .unwrap_or(EngineConfig::default().initial_full_kv_capacity);
+        // Largest token window of one pass. The sliding-window K/V holds window + this many slots
+        // per layer, so a smaller value saves GPU memory at the cost of shorter prefill chunks.
+        let max_batch = std::env::var("LOOPY_GEMMA4_MAX_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        // Tokens per prefill pass, capped by the largest window. A MoE model spreads a window
+        // over its experts, so a longer chunk fills more of each expert's GEMM tiles.
+        let chunk = std::env::var("LOOPY_GEMMA4_CHUNK").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        // IQ experts decode their weights once per 32-token tile, so they gain the most from long
+        // windows: on Gemma 4 26B-A4B (M4 Pro) pp512 ran at 452 tok/s in 128-token windows, 509
+        // in 256 and 549 in 512, for about 80 MB more K/V slack.
+        let moe_window = lw.weights.iq_experts().then_some(512);
+        let (max_batch, chunk) = (max_batch.or(moe_window), chunk.or(moe_window));
+        let defaults = EngineConfig::default();
         let engine_cfg = EngineConfig {
             fp16_acc,
             profile,
-            ..EngineConfig::default()
+            initial_full_kv_capacity: kv_cap,
+            max_batch_tokens: max_batch.unwrap_or(defaults.max_batch_tokens),
+            swa_slack: max_batch.unwrap_or(defaults.swa_slack),
+            default_chunk_size: chunk.unwrap_or(defaults.default_chunk_size),
+            ..defaults
         };
         let engine = Gemma4Engine::from_weights(lw.weights, engine_cfg)?;
         let assistant = match assistant_path {
@@ -152,8 +205,14 @@ impl LoadedRuntime {
             assistant,
             tokenizer: lw.tokenizer,
             model_load_ms,
-            runtime_opts: opts.clone(),
+            runtime_opts: opts,
+            default_draft_len,
         })
+    }
+
+    /// `resolve_spec_mode` with this model's draft length when `--draft-len` is not given.
+    pub fn resolve_spec(&self, spec: SpecArg, draft_len: Option<usize>) -> anyhow::Result<(SpecMode, usize)> {
+        resolve_spec_mode(spec, draft_len.or(self.default_draft_len), self.assistant.is_some())
     }
     /// Builds a `GenerateConfig` populated with this runtime's tokenizer stop IDs and draft options.
     pub fn generate_config(
@@ -208,14 +267,32 @@ pub struct LoadedQwen4Runtime {
 }
 
 impl LoadedQwen4Runtime {
-    pub fn load(model_path: &Path, fp16_acc: bool, profile: bool, opts: &RuntimeOpts) -> anyhow::Result<Self> {
+    /// `ctx_size` is the single-stream context in positions. `None` reads `LOOPY_QWEN4_KV_CAP`
+    /// and falls back to 8192.
+    pub fn load(
+        model_path: &Path,
+        fp16_acc: bool,
+        profile: bool,
+        ctx_size: Option<usize>,
+        opts: &RuntimeOpts,
+    ) -> anyhow::Result<Self> {
         let t0 = Instant::now();
         let device = Device::system_default()?;
         let weights = Arc::new(Qwen4Weights::load_from_gguf(device, model_path)?);
         let tokenizer = Tokenizer::from_gguf(weights.gguf())?;
+        let kv_cap = ctx_size
+            .or_else(|| std::env::var("LOOPY_QWEN4_KV_CAP").ok().and_then(|v| v.trim().parse::<usize>().ok()))
+            .unwrap_or(EngineConfig::default().initial_full_kv_capacity);
+        #[cfg(not(target_os = "macos"))]
+        if opts.kv_offload.is_some() {
+            anyhow::bail!("--kv-offload needs the Metal engine (macOS)");
+        }
         let engine_cfg = EngineConfig {
             fp16_acc,
             profile,
+            initial_full_kv_capacity: kv_cap,
+            #[cfg(target_os = "macos")]
+            kv_offload: opts.kv_offload.as_deref().and_then(loopy_engine::KvOffloadTarget::parse),
             ..EngineConfig::default()
         };
         let engine = Qwen4EngineImpl::new(weights, engine_cfg)?;
@@ -269,6 +346,7 @@ impl LoadedInkling2Runtime {
         profile: bool,
         opts: &RuntimeOpts,
     ) -> anyhow::Result<Self> {
+        opts.reject_kv_offload("Inkling 2 (its attention reads the whole cache every token)")?;
         let t0 = Instant::now();
         let device = Device::system_default()?;
         let weights = if opts.no_pack {

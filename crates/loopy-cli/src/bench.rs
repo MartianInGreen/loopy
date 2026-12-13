@@ -82,6 +82,11 @@ pub struct BenchArgs {
     #[arg(long)]
     pub fp16_acc: bool,
 
+    /// Qwen4 single-stream context size in tokens, prompt plus output (default 8192).
+    /// For Gemma 4 it is the starting size of the full-attention K/V, which grows on demand.
+    #[arg(long)]
+    pub ctx_size: Option<usize>,
+
     /// Run parallel batched throughput benchmarks for one or more batch sizes (e.g. --batch 8 or --batch 4,8,16).
     #[arg(long, alias = "parallel", value_delimiter = ',')]
     pub batch: Vec<usize>,
@@ -237,6 +242,28 @@ fn synthetic_tokens(n: usize, vocab_size: usize, bos: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Token ids of a synthetic prefill case. The default is BOS and then consecutive ids.
+/// `LOOPY_BENCH_PP_TOKENS=random` (or `random:<seed>`) draws ids uniformly over the vocabulary
+/// after BOS, which is what llama-bench feeds its pp cases. Dense models run both at the same
+/// speed. A MoE model routes consecutive ids to fewer experts than random or natural text
+/// (64 of 128 on Gemma 4 26B-A4B at 512 tokens against 87 and about 100), so use random ids to
+/// compare its prefill with llama-bench.
+fn pp_tokens(n: usize, vocab_size: usize, bos: u32) -> Vec<u32> {
+    let mut tokens = synthetic_tokens(n, vocab_size, bos);
+    let mode = std::env::var("LOOPY_BENCH_PP_TOKENS").unwrap_or_default();
+    if let Some(rest) = mode.trim().strip_prefix("random") {
+        let seed: u64 = rest.strip_prefix(':').and_then(|v| v.parse().ok()).unwrap_or(1);
+        let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for t in tokens.iter_mut().skip(1) {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            *t = (st % vocab_size.max(1) as u64) as u32;
+        }
+    }
+    tokens
+}
+
 pub(crate) fn prepare_prompts(
     arch: ModelArch,
     tokenizer: &Tokenizer,
@@ -309,6 +336,34 @@ fn warmup_runtime(rt: &mut LoadedRuntime) -> anyhow::Result<()> {
     let _ = rt
         .engine
         .forward_window(&[out.next_token_id], 2, SamplingMode::Greedy)?;
+    // A full prefill chunk, two short ones and a verify window compile the pipelines of the longer
+    // token windows, so the first timed case does not pay for them. 56 tokens is a window between
+    // the short-window kernels and the 128-token tiles of the quant GEMM, which has its own.
+    let max_batch = rt.engine.engine_config().max_batch_tokens;
+    for n in [chunk_size.min(max_batch), 56, 12] {
+        if n < 3 {
+            continue;
+        }
+        let toks = synthetic_tokens(n, vocab, bos);
+        rt.engine.reset();
+        let out = rt.engine.prefill(&toks, chunk_size, SamplingMode::Greedy)?;
+        let _ = rt
+            .engine
+            .forward_window(&[out.next_token_id; 3], n, SamplingMode::Greedy)?;
+        // Every verify window size has its own pipelines, the chained greedy decode has its own
+        // attention kernels, and a long context picks other attention pipelines than a short one.
+        // A speculative run uses windows of 2 to draft length + 1 tokens. Compile all of them
+        // here, after a short and after a long prefill, and not inside the first timed prompt.
+        if n != 56 {
+            for w in (2..=8usize).filter(|&w| w != 3 && w <= max_batch) {
+                let _ = rt.engine.forward_window(&vec![out.next_token_id; w], n, SamplingMode::Greedy)?;
+            }
+            if rt.engine.supports_indirect_decode() {
+                rt.engine.truncate_to(n);
+                let _ = rt.engine.forward_chain_greedy(out.next_token_id, n, 8)?;
+            }
+        }
+    }
     rt.engine.reset();
     rt.engine.clear_profile();
     Ok(())
@@ -318,7 +373,7 @@ fn bench_pp(rt: &mut LoadedRuntime, n_prompt: usize) -> anyhow::Result<Synthetic
     let vocab = rt.engine.model_config().vocab_size;
     let bos = rt.tokenizer.bos_token_id();
     let chunk_size = rt.engine.engine_config().default_chunk_size;
-    let tokens = synthetic_tokens(n_prompt, vocab, bos);
+    let tokens = pp_tokens(n_prompt, vocab, bos);
 
     rt.engine.reset();
     let t0 = Instant::now();
@@ -355,12 +410,22 @@ fn bench_tg(
         let mut cur_tok = bos;
         let mut total_bytes = 0u64;
         let mut total_gpu_ms = 0.0f64;
+        // Greedy generation decodes up to 8 tokens per command buffer where the model allows it
+        // (see `next_step`), so the synthetic case times that path and not one wait per token.
+        let chain = if rt.engine.supports_indirect_decode() { 8 } else { 1 };
         let t0 = Instant::now();
-        for pos in 0..n_gen {
-            total_bytes = total_bytes.saturating_add(rt.engine.estimate_step_bytes(1, pos, true));
-            let out = rt.engine.forward_window(&[cur_tok], pos, SamplingMode::Greedy)?;
+        let mut pos = 0usize;
+        while pos < n_gen {
+            let steps = chain.min(n_gen - pos);
+            total_bytes = total_bytes.saturating_add(rt.engine.estimate_step_bytes(1, pos, true) * steps as u64);
+            let out = if steps > 1 {
+                rt.engine.forward_chain_greedy(cur_tok, pos, steps)?
+            } else {
+                rt.engine.forward_window(&[cur_tok], pos, SamplingMode::Greedy)?
+            };
             total_gpu_ms += out.gpu_ms;
-            cur_tok = out.token_ids[0];
+            cur_tok = *out.token_ids.last().expect("a decode step returns a token");
+            pos += steps;
         }
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let tok_per_sec = if wall_ms > 0.0 {
@@ -626,7 +691,9 @@ fn print_human_summary(out: &BenchOutput, profile_text: Option<&str>) {
             "  {:<8} {:>8} {:>8} {:>10} {:>11} {:>10}",
             "Case", "Prompt", "Gen", "Wall (ms)", "Tok/s", "Eff GB/s"
         );
-        for name in ["pp128", "pp512", "pp2048", "tg128", "tg256"] {
+        let fixed = ["pp128", "pp512", "pp2048", "tg128", "tg256"];
+        let extra = out.synthetic.keys().map(String::as_str).filter(|k| !fixed.contains(k));
+        for name in extra.chain(fixed) {
             if let Some(r) = out.synthetic.get(name) {
                 println!(
                     "  {:<8} {:>8} {:>8} {:>10.2} {:>11.2} {:>10.1}",
@@ -716,6 +783,7 @@ fn execute_qwen4_bench(
             &args.model,
             args.fp16_acc,
             args.profile,
+            args.ctx_size,
             &args.runtime_opts,
         )?;
         model_load_ms = rt.model_load_ms;
@@ -794,7 +862,7 @@ fn execute_qwen4_bench(
             pp_lens.extend([128usize, 512, 2048]);
             for n in pp_lens {
                 if n <= ctx_len && synthetic_case_enabled(&format!("pp{n}")) {
-                    let tokens = synthetic_tokens(n, vocab, seed_tok);
+                    let tokens = pp_tokens(n, vocab, seed_tok);
                     if bench_warm_pass() {
                         rt.engine.reset()?;
                         rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
@@ -1329,7 +1397,7 @@ fn execute_inkling2_bench(
             pp_lens.extend([128usize, 512, 2048]);
             for n in pp_lens {
                 if n <= ctx_len && synthetic_case_enabled(&format!("pp{n}")) {
-                    let tokens = synthetic_tokens(n, vocab, seed_tok);
+                    let tokens = pp_tokens(n, vocab, seed_tok);
                     if bench_warm_pass() {
                         rt.engine.reset()?;
                         rt.engine.prefill(&tokens, SamplingMode::Greedy)?;
@@ -2209,7 +2277,7 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
     let run_single = !args.skip_synthetic || !args.skip_prompts;
     let run_batches = !args.batch.is_empty();
 
-    let (spec_mode, draft_len) = resolve_spec_mode(
+    let (mut spec_mode, mut draft_len) = resolve_spec_mode(
         args.spec,
         args.draft_len,
         args.assistant.is_some(),
@@ -2229,21 +2297,32 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
             args.assistant.as_deref(),
             args.fp16_acc,
             args.profile,
+            args.ctx_size,
             &args.runtime_opts,
         )?;
         is_packed = rt.engine.weights().is_packed();
         model_load_ms = rt.model_load_ms;
+        (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
 
         warmup_runtime(&mut rt)?;
 
         if !args.skip_synthetic {
-            for n in [128usize, 512, 2048] {
-                if n <= rt.engine.model_config().context_length {
+            // `LOOPY_BENCH_PP_EXTRA=51,...` adds more prefill lengths (short-prompt TTFT).
+            let mut pp_lens: Vec<usize> = std::env::var("LOOPY_BENCH_PP_EXTRA")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            pp_lens.extend([128usize, 512, 2048]);
+            for n in pp_lens {
+                if n <= rt.engine.model_config().context_length && synthetic_case_enabled(&format!("pp{n}")) {
                     synthetic.insert(format!("pp{n}"), bench_pp(&mut rt, n)?);
                 }
             }
             for n in [128usize, 256] {
-                synthetic.insert(format!("tg{n}"), bench_tg(&mut rt, n, spec_mode, draft_len)?);
+                if synthetic_case_enabled(&format!("tg{n}")) {
+                    synthetic.insert(format!("tg{n}"), bench_tg(&mut rt, n, spec_mode, draft_len)?);
+                }
             }
         }
 

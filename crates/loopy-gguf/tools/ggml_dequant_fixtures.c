@@ -1,6 +1,6 @@
 // Writes dequantization fixtures for crates/loopy-gguf/tests/ggml_dequant.rs using ggml itself.
 //
-// For each of IQ2_XS, IQ2_S, IQ3_XXS, Q5_K, IQ2_XXS, IQ4_NL and NVFP4 it dumps raw blocks
+// For each of IQ2_XS, IQ2_S, IQ3_XXS, Q5_K, IQ2_XXS, IQ4_NL, NVFP4, IQ3_S, IQ4_XS and Q3_K it dumps raw blocks
 // plus ggml's to_float output:
 //   <type>_random: random block bytes (finite f16 scales), so every grid index and sign bit is hit
 //   <type>_quant:  random gaussian rows quantized by ggml_quantize_chunk
@@ -58,12 +58,13 @@ static void fix_scales(enum ggml_type t, uint8_t *blk, int b) {
         }
         return;
     }
-    // Q5_K has d and dmin at bytes 0..4; the IQ types have d at bytes 0..2.
+    // Q5_K has d and dmin at bytes 0..4; the IQ types have d at bytes 0..2; Q3_K ends with d.
     int nscale = t == GGML_TYPE_Q5_K ? 2 : 1;
+    int base = t == GGML_TYPE_Q3_K ? 108 : 0;
     for (int s = 0; s < nscale; s++) {
         // Finite, moderate f16: sign random, exponent 5..20, random mantissa.
         uint16_t h = (uint16_t)((next_u32() & 0x8000) | ((5 + next_u32() % 16) << 10) | (next_u32() & 0x3ff));
-        memcpy(blk + 2 * s, &h, 2);
+        memcpy(blk + base + 2 * s, &h, 2);
     }
 }
 
@@ -72,9 +73,11 @@ int main(int argc, char **argv) {
     const char *dir = argv[1];
     enum ggml_type types[] = {
         GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q5_K,
-        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_NVFP4
+        GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, GGML_TYPE_NVFP4,
+        GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K
     };
-    const char *names[] = {"iq2_xs", "iq2_s", "iq3_xxs", "q5_k", "iq2_xxs", "iq4_nl", "nvfp4"};
+    const char *names[] = {"iq2_xs", "iq2_s", "iq3_xxs", "q5_k", "iq2_xxs", "iq4_nl", "nvfp4",
+                           "iq3_s", "iq4_xs", "q3_k"};
     const int ntypes = (int)(sizeof(types) / sizeof(types[0]));
 
     for (int ti = 0; ti < ntypes; ti++) {
@@ -110,7 +113,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 3) return 0;
-    int found[7] = {0};
+    int found[16] = {0};
     for (int ai = 2; ai < argc; ai++) {
         struct ggml_context *meta = NULL;
         struct gguf_init_params p = {.no_alloc = true, .ctx = &meta};

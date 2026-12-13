@@ -1,9 +1,10 @@
 //! Bit-exact dequantization against ggml for IQ2_XS, IQ2_S, IQ3_XXS, Q5_K, IQ2_XXS, IQ4_NL,
-//! and NVFP4.
+//! NVFP4, IQ3_S, IQ4_XS and Q3_K.
 //!
 //! The fixtures in `tests/fixtures/ggml_dequant` come from `tools/ggml_dequant_fixtures.c`, built
 //! against llama.cpp 56354d96's libggml-base on the Mac box: random block bytes, ggml-quantized
-//! gaussian rows, and real model rows from Qwen4-35B-A3B and Inkling-2-Mini GGUFs per type. Each
+//! gaussian rows, and real model rows from Qwen4-35B-A3B, Inkling-2-Mini and Gemma-4-31B GGUFs per
+//! type. Each
 //! `.f32` file is ggml's own `to_float` output for the matching `.blocks` file.
 
 use std::path::PathBuf;
@@ -100,4 +101,19 @@ fn iq4_nl_matches_ggml() {
 #[test]
 fn nvfp4_matches_ggml() {
     check(GgmlType::NVFP4, "nvfp4");
+}
+
+#[test]
+fn iq3_s_matches_ggml() {
+    check(GgmlType::IQ3_S, "iq3_s");
+}
+
+#[test]
+fn iq4_xs_matches_ggml() {
+    check(GgmlType::IQ4_XS, "iq4_xs");
+}
+
+#[test]
+fn q3_k_matches_ggml() {
+    check(GgmlType::Q3_K, "q3_k");
 }

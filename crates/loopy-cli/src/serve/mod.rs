@@ -33,7 +33,7 @@ use tokio::sync::Mutex;
 #[cfg(not(target_os = "macos"))]
 use crate::common::{resolve_inkling2_repack, resolve_spec_mode_for_arch};
 use crate::common::{
-    detect_model_arch, open_weights, resolve_spec_mode, LoadedRuntime, RuntimeOpts,
+    detect_model_arch, open_weights, LoadedRuntime, RuntimeOpts,
 };
 use crate::models::{lookup_builtin_spec, resolve_model_arg};
 use crate::SpecArg;
@@ -382,6 +382,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         .map(|s| s.to_string());
 
     let arch = detect_model_arch(&model_path)?;
+    args.runtime_opts.reject_kv_offload("the server")?;
     let metrics = Arc::new(ServerMetrics::new());
 
     let (tokenizer, backend, max_batch, spec_name): (Arc<Tokenizer>, ServeBackend, usize, String) =
@@ -588,10 +589,10 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                         args.assistant.as_deref(),
                         args.fp16_acc,
                         false,
+                        None,
                         &args.runtime_opts,
                     )?;
-                    let (spec_mode, draft_len) =
-                        resolve_spec_mode(args.spec, args.draft_len, rt.assistant.is_some())?;
+                    let (spec_mode, draft_len) = rt.resolve_spec(args.spec, args.draft_len)?;
                     let tok = Arc::new(Tokenizer::from_gguf(rt.engine.weights().gguf())?);
                     let spec_label = spec_mode.name().to_string();
                     (
@@ -679,6 +680,7 @@ mod tests {
             tokenizer: rt_tokenizer,
             model_load_ms: 0.0,
             runtime_opts: RuntimeOpts::default(),
+            default_draft_len: None,
         };
         AppState {
             model_id: "gemma-4-mini".to_string(),

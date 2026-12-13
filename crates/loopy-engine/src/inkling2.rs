@@ -598,6 +598,8 @@ impl MetalInkling2Engine {
             "ink2_short_conv_resid",
             "ink2_attn_prep",
             "ink2_attn_decode_split",
+            "ink2_attn_decode_split_g3",
+            "ink2_attn_decode_split_lpk",
             "ink2_attn_decode_merge",
             "ink2_attn_prefill",
             "ink2_attn_prefill_mma",
@@ -2360,8 +2362,10 @@ impl MetalInkling2Engine {
 
     pub fn prefill(&mut self, tokens: &[u32], sampling: SamplingMode) -> Result<PrefillOutput> {
         self.warmup()?;
-        self.ensure_seq_capacity(0, tokens.len() + 128)?;
+        // Reset first: the DSpark drafter cannot grow its KV cache while it still holds the
+        // previous sequence.
         self.reset()?;
+        self.ensure_seq_capacity(0, tokens.len() + 128)?;
         self.prefill_seq_with_dspark(0, tokens, sampling, self.dspark.is_some())
     }
 
@@ -2672,12 +2676,20 @@ impl MetalInkling2Engine {
         let use_dspark = greedy
             && self.dspark.is_some()
             && matches!(cfg.spec_mode, SpecMode::Mtp { .. } | SpecMode::Auto);
-        self.ensure_seq_capacity(0, prompt_tokens.len() + cfg.max_tokens + 64)?;
+        self.reset()?;
+        // `LOOPY_INKLING2_TIMING_FAKE_CTX=N` (timing only, wrong output) continues decode at
+        // position N after the prefill, over whatever the KV cache holds, so long-context decode
+        // can be timed without a long prefill. Not for DSpark, whose drafter keeps its own cache.
+        let fake_ctx = env_usize("LOOPY_INKLING2_TIMING_FAKE_CTX", 0);
+        self.ensure_seq_capacity(0, prompt_tokens.len().max(fake_ctx) + cfg.max_tokens + 64)?;
 
         let t0 = Instant::now();
         self.warmup()?;
         self.reset()?;
         let pf = self.prefill_seq_with_dspark(0, prompt_tokens, mode, use_dspark)?;
+        if fake_ctx > self.seqs[0].seq_len && !use_dspark {
+            self.seqs[0].seq_len = fake_ctx;
+        }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_gpu_ms = pf.gpu_ms;
         if self.profiling {

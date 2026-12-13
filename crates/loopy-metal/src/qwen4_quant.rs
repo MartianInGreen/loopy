@@ -67,7 +67,8 @@ pub struct Q4qGemvParams {
     pub res_tok_stride: u32,
     pub res_stream_stride: u32,
     pub n_streams: u32,
-    pub _pad: [u32; 3],
+    pub k_split: u32,
+    pub _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -287,6 +288,50 @@ pub struct Q4MoeWeights {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Tile classes of the half-staged expert GEMM: (pairs per tile, bytes of staging memory).
+/// Class 64 stages 32 rows x 64 columns twice, class 32 stages 64 x 64, class 16 stages 128 x 32.
+const XMOE_CLASSES: [(u32, usize); 3] = [(64, 2 * 32 * 64 * 2), (32, 2 * 64 * 64 * 2), (16, 2 * 128 * 32 * 2)];
+
+/// Capacities of the plan of the half-staged expert GEMM (`xmoe_plan`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XmoeDims {
+    /// Tiles of class 64 the plan can list.
+    pub max64: u32,
+    /// Groups of 16 pairs the plan can hold.
+    pub max_groups: u32,
+}
+
+impl XmoeDims {
+    /// For windows of up to `max_pairs` pairs over `n_exp` experts. An expert rounds its pairs up
+    /// to whole groups and takes one tile of class 64 per 4 groups, plus one for 3 groups left.
+    pub fn new(max_pairs: usize, n_exp: usize) -> Self {
+        let groups = max_pairs.div_ceil(16) + n_exp;
+        Self { max64: ((groups + n_exp) / 4 + 1) as u32, max_groups: groups as u32 }
+    }
+
+    /// Bytes of the plan buffer.
+    pub fn plan_bytes(&self) -> usize {
+        (self.slot_off() as usize + 16 * self.max_groups as usize) * 4
+    }
+
+    /// Bytes of a per-group half copy of rows of `cols` values.
+    pub fn half_bytes(&self, cols: u32) -> usize {
+        self.max_groups as usize * cols as usize * 16 * 2
+    }
+
+    fn list_off(&self, class: usize) -> u32 {
+        40 + match class {
+            0 => 0,
+            1 => 4 * self.max64,
+            _ => 4 * self.max64 + 1024,
+        }
+    }
+
+    fn slot_off(&self) -> u32 {
+        40 + 4 * self.max64 + 2048
+    }
+}
+
 fn ggml_id(ty: QuantType) -> u32 {
     ty as u32
 }
@@ -301,7 +346,10 @@ fn check_ty(op: &str, ty: QuantType) -> Result<(), MetalError> {
         | QuantType::Q6K
         | QuantType::IQ2XS
         | QuantType::IQ2S
-        | QuantType::IQ3XXS => Ok(()),
+        | QuantType::IQ3XXS
+        | QuantType::IQ3S
+        | QuantType::IQ4XS
+        | QuantType::Q3K => Ok(()),
         other => Err(MetalError::InvalidParams(format!("{op}: unsupported weight type {other:?}"))),
     }
 }
@@ -312,6 +360,20 @@ pub fn grid_bytes(ty: QuantType) -> usize {
         QuantType::IQ2XS => 4096,
         QuantType::IQ2S => 8192,
         QuantType::IQ3XXS => 1024,
+        QuantType::IQ3S => 2048,
+        _ => 16,
+    }
+}
+
+/// Threadgroup bytes of the half-float table `q4q_load_hgrid` fills: 8 per uint grid word for
+/// IQ3_S and 16 for IQ3_XXS, a 2 KB value table plus 2 bytes per grid entry for the IQ2 types,
+/// 2 KB for Q3_K.
+fn hgrid_bytes(ty: QuantType) -> usize {
+    match ty {
+        QuantType::IQ2XS => 2048 + 2 * 512,
+        QuantType::IQ2S => 2048 + 2 * 1024,
+        QuantType::Q3K => 2048,
+        QuantType::IQ3XXS | QuantType::IQ3S => 4096,
         _ => 16,
     }
 }
@@ -440,7 +502,7 @@ fn n_tok_key(n_tok: u32) -> u32 {
 // Kernels
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Qwen4QuantKernels {
     pub cache: Arc<PipelineCache>,
     /// The per-token MoE kernels read the IQ grids from constant memory instead of copying them
@@ -460,6 +522,12 @@ pub struct Qwen4QuantKernels {
     /// Bits of experimental, bitwise-equal kernel variants for A/B runs, set as function constants
     /// 3 (bit 0), 1 (bit 1) and 6 (bit 2) on every pipeline of the suite. `LOOPY_Q4_EXP=<bits>`.
     pub exp: u32,
+    /// Long windows of the Gemma 4 linears run on the half-staged GEMM (`mmh_multi`), which
+    /// rounds the activations to f16. `LOOPY_Q4Q_PREFILL_F32=1` keeps them on the f32 MMA kernel.
+    pub half_prefill: bool,
+    /// Whether callers should split the columns of few-row matrices on `mmh_multi`
+    /// (`LOOPY_Q4Q_MMH_SPLIT=0` turns it off).
+    pub half_split: bool,
     dev_grid: BufferView,
 }
 
@@ -497,7 +565,9 @@ impl Qwen4QuantKernels {
             cmd.dispatch_threadgroups([13, 1, 1], [256, 1, 1]);
             cmd.commit_and_wait().expect("commit q4q_init_dev_grids");
         }
-        Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, dev_grid }
+        let half_prefill = !std::env::var("LOOPY_Q4Q_PREFILL_F32").is_ok_and(|v| v.trim() == "1");
+        let half_split = !std::env::var("LOOPY_Q4Q_MMH_SPLIT").is_ok_and(|v| v.trim() == "0");
+        Self { cache, grid_const, grid_dev, grouped_fit, par_epi_min, exp, half_prefill, half_split, dev_grid }
     }
 
     fn key(&self, fn_name: &'static str, qt: QuantType, qt2: QuantType, n_tok_key: u32) -> PipelineKey {
@@ -651,6 +721,38 @@ impl Qwen4QuantKernels {
         n_tok: u32,
         epi: &Q4Epilogue,
     ) -> Result<(), MetalError> {
+        self.gemv_multi_rows(cmd, mats, x, x_stride, n_tok, epi, 2)
+    }
+
+    /// `gemv_multi` for one token with `rows_per_half` (4, 8 or 16) rows per half instead of 2: a
+    /// lane loads its inputs once per that many decoded rows. The K split follows the wider half,
+    /// so the bits can differ from `gemv_multi`.
+    pub fn gemv_wide(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        x: &BufferView,
+        x_stride: u32,
+        rows_per_half: u32,
+    ) -> Result<(), MetalError> {
+        if !matches!(rows_per_half, 4 | 8 | 16) {
+            return Err(invalid(format!("gemv_wide: rows_per_half={rows_per_half} (4, 8 or 16)")));
+        }
+        self.gemv_multi_rows(cmd, mats, x, x_stride, 1, &Q4Epilogue::None, rows_per_half)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_multi_rows(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        epi: &Q4Epilogue,
+        rph: u32,
+    ) -> Result<(), MetalError> {
+        let wide = rph != 2;
         if mats.is_empty() || mats.len() > 4 {
             return Err(invalid(format!("gemv_multi: {} matrices (1..=4)", mats.len())));
         }
@@ -677,8 +779,8 @@ impl Qwen4QuantKernels {
         let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
         let mut tg = 0u32;
         for (i, m) in mats.iter().enumerate() {
-            let ks = gemv_ks(m.rows, m.cols);
-            let rows_per_tg = 2 * (8 / ks);
+            let ks = ks_for(m.rows, m.cols, rph);
+            let rows_per_tg = rph * (8 / ks);
             let count = m.rows.div_ceil(rows_per_tg);
             p.m[i] = Q4qMatDesc {
                 rows: m.rows,
@@ -707,7 +809,8 @@ impl Qwen4QuantKernels {
         }
         // The per-lane epilogue pays off for the HcCombine epilogue only (plain stores are cheap).
         let pe = self.par_epi(n_tok) && matches!(epi, Q4Epilogue::HcCombine { .. });
-        self.bind_fc27(cmd, "q4q_gemv_multi", qt, qt2, n_tok_key(n_tok), false, pe)?;
+        let key = if wide { rph } else { n_tok_key(n_tok) };
+        self.bind_fc27(cmd, "q4q_gemv_multi", qt, qt2, key, wide, pe)?;
         for i in 0..4 {
             let m = mats.get(i).unwrap_or(&mats[0]);
             cmd.set_view(i, &m.w);
@@ -716,7 +819,7 @@ impl Qwen4QuantKernels {
         cmd.set_view(4, x);
         cmd.set_view(9, hc_li_view.unwrap_or(x));
         cmd.set_bytes(10, &p);
-        cmd.set_threadgroup_memory(0, grid_bytes(qt).max(grid_bytes(qt2)));
+        cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
         cmd.dispatch_threadgroups([tg, 1, 1], TPG);
         Ok(())
     }
@@ -731,6 +834,451 @@ impl Qwen4QuantKernels {
         n_tok: u32,
     ) -> Result<(), MetalError> {
         self.gemv_multi(cmd, std::slice::from_ref(&mat), x, x_stride, n_tok, &Q4Epilogue::None)
+    }
+
+    // -----------------------------------------------------------------------
+    // mma
+    // -----------------------------------------------------------------------
+
+    /// Up to 4 matrices sharing the input `x[t]` on `simdgroup_float8x8` matrices that each lane
+    /// fills from its own registers (`q4q_mma`). The weights are decoded once per 8 * `rt` tokens,
+    /// so a few-token window costs little more than one token. `nr` (1, 2 or 4) is the number of
+    /// 8-row tiles per simdgroup, `rt` (1, 2, 4 or 8) the number of 8-token tiles, and the `nsg`
+    /// simdgroups of a threadgroup split K. Token `t` has the same bits for every window, `nr`
+    /// and `rt` at a fixed `nsg`, but not the bits of `gemv_multi`. `half` rounds weights and
+    /// inputs to f16 inside the matrices and keeps the sums in f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_multi_tiled(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        x: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        nr: u32,
+        rt: u32,
+        nsg: u32,
+        half: bool,
+    ) -> Result<(), MetalError> {
+        if mats.is_empty() || mats.len() > 4 {
+            return Err(invalid(format!("mma_multi: {} matrices (1..=4)", mats.len())));
+        }
+        if n_tok == 0 || !matches!(nr, 1 | 2 | 4) || !matches!(rt, 1 | 2 | 4 | 8) || nsg == 0 || nsg > 32 {
+            return Err(invalid(format!("mma_multi: n_tok={n_tok} nr={nr} rt={rt} nsg={nsg}")));
+        }
+        check_x("mma_multi", x, x_stride)?;
+        let qt = mats[0].ty;
+        let mut qt2 = qt;
+        for m in mats {
+            check_ty("mma_multi", m.ty)?;
+            check_cols("mma_multi", m.cols)?;
+            check_w("mma_multi", &m.w, m.ty)?;
+            if m.ty != qt {
+                if qt2 != qt && m.ty != qt2 {
+                    return Err(invalid("mma_multi: more than 2 weight types".into()));
+                }
+                qt2 = m.ty;
+            }
+            if m.cols > x_stride && n_tok > 1 {
+                return Err(invalid(format!("mma_multi: x_stride {x_stride} < cols {}", m.cols)));
+            }
+        }
+        let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, ..Default::default() };
+        let mut tg = 0u32;
+        for (i, m) in mats.iter().enumerate() {
+            let count = m.rows.div_ceil(8 * nr);
+            p.m[i] = Q4qMatDesc {
+                rows: m.rows,
+                cols: m.cols,
+                ty: ggml_id(m.ty),
+                ks: nsg,
+                row_bytes: row_bytes(m.ty, m.cols),
+                out_stride: m.out_stride,
+                tg_begin: tg,
+                tg_count: count,
+            };
+            tg += count;
+        }
+        self.bind_fc2_packed(cmd, "q4q_mma", qt, qt2, nr + 16 * rt, half, false)?;
+        for i in 0..4 {
+            let m = mats.get(i).unwrap_or(&mats[0]);
+            cmd.set_view(i, &m.w);
+            cmd.set_view(5 + i, &m.out);
+        }
+        cmd.set_view(4, x);
+        cmd.set_bytes(10, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
+        cmd.set_threadgroup_memory(1, (nsg * nr * rt * 64 * 4) as usize);
+        cmd.dispatch_threadgroups([tg, n_tok.div_ceil(8 * rt), 1], [32 * nsg, 1, 1]);
+        Ok(())
+    }
+
+    /// Whether the GEMV and MMA kernels of this suite decode weights of `ty`.
+    pub fn supports(ty: QuantType) -> bool {
+        check_ty("", ty).is_ok()
+    }
+
+    /// Whether `mmh_multi` takes weights of `ty`: the types with 16 contiguous weights per decoded
+    /// slice, Q6_K, which the kernel decodes 16 contiguous columns at a time, and Q8_0, which the
+    /// GEMV and MMA kernels of this suite do not take.
+    pub fn mmh_supports(ty: QuantType) -> bool {
+        matches!(
+            ty,
+            QuantType::IQ2XS
+                | QuantType::IQ2S
+                | QuantType::IQ3XXS
+                | QuantType::IQ3S
+                | QuantType::IQ4XS
+                | QuantType::Q4_0
+                | QuantType::BF16
+                | QuantType::F32
+                | QuantType::Q6K
+                | QuantType::Q8_0
+        )
+    }
+
+    /// Whether `mmh_multi` takes `cols` columns of `ty` on a tile that steps over 16 * `ks`
+    /// columns. Q8_0 has 32-weight blocks, so its columns only have to fill whole steps. The
+    /// other types have 256-weight blocks.
+    pub fn mmh_cols_ok(ty: QuantType, cols: u32, ks: u32) -> bool {
+        cols != 0 && if ty == QuantType::Q8_0 { cols % (16 * ks) == 0 } else { cols % 256 == 0 }
+    }
+
+    /// Halves the copy of the activations of an `n_tok`-token `mmh_multi` holds.
+    pub fn mmh_halves(x_stride: u32, n_tok: u32) -> usize {
+        n_tok.div_ceil(64) as usize * 64 * x_stride as usize
+    }
+
+    /// Writes the f16 copy (saturated) of `n_tok` rows of `x_stride` floats in the layout
+    /// `mmh_multi` reads: one block per 64 tokens, column-major inside the block. `y` holds
+    /// `mmh_halves(x_stride, n_tok)` halves.
+    pub fn to_half(&self, cmd: &CommandBatch<'_>, x: &BufferView, y: &BufferView, x_stride: u32, n_tok: u32) -> Result<(), MetalError> {
+        if x_stride % 4 != 0 || x.offset % 16 != 0 || y.offset % 16 != 0 || n_tok == 0 {
+            return Err(invalid(format!("to_half: stride {x_stride} must be a multiple of 4 and the views aligned")));
+        }
+        self.bind(cmd, "q4q_to_half", QuantType::F32, QuantType::F32, 0)?;
+        cmd.set_view(0, x);
+        cmd.set_view(1, y);
+        cmd.set_bytes(2, &[n_tok, x_stride]);
+        cmd.dispatch_threadgroups([(x_stride / 4).div_ceil(64), n_tok.div_ceil(4), 1], [64, 4, 1]);
+        Ok(())
+    }
+
+    /// `out[t] = W * x[t]` for `n_tok` tokens and up to 4 matrices of at most 2 types on the
+    /// half-staged GEMM (`q4q_mmh`), the fast path of long windows. `xh` is the f16 copy of the
+    /// activations from `to_half`. The inputs are rounded to f16, IQ weights are exact (IQ4_XS
+    /// nearly), other weights are rounded to f16, and products and sums are f32, so the bits
+    /// differ from `mma_multi_tiled` and from `gemv_multi`. The tile does not change the bits:
+    /// a threadgroup has `rg` (1 or 2) groups of 32 rows, steps over 16 * `ks` (4 or 8, `ks` 8
+    /// needs `rg` 1) columns and covers 64 * `tt` tokens (`tt` 2 needs `rg` 1 and `ks` 8). With
+    /// `tt` 2 a row of weights is decoded once per 128 tokens instead of once per 64.
+    ///
+    /// `split` = (scratch, n) cuts the columns of a single matrix into `n` chunks that separate
+    /// threadgroups sum into `scratch` (`mmh_split_bytes` bytes), and a second kernel adds the
+    /// chunks into the output. A matrix with few rows has few, long threadgroups, and the GPU
+    /// runs part idle while the last of them finish. On an M4 Pro the 5376 x 21504 down
+    /// projection of Gemma 4 31B takes 2975 us for 64 tokens unsplit and 2815 us in 4 chunks
+    /// (5387 and 5320 us for 128 tokens). The chunk sums change the rounding, so the bits depend
+    /// on `n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmh_multi(
+        &self,
+        cmd: &CommandBatch<'_>,
+        mats: &[Q4Mat],
+        xh: &BufferView,
+        x_stride: u32,
+        n_tok: u32,
+        rg: u32,
+        ks: u32,
+        tt: u32,
+        split: Option<(&BufferView, u32)>,
+    ) -> Result<(), MetalError> {
+        if !matches!((rg, ks, tt), (1, 4, 1) | (2, 4, 1) | (1, 8, 1) | (1, 8, 2)) {
+            return Err(invalid(format!("mmh_multi: rg={rg} ks={ks} tt={tt}")));
+        }
+        if let Some((parts, nk)) = split {
+            let m = &mats[0];
+            if mats.len() != 1 || !Self::mmh_can_split(m, nk) {
+                return Err(invalid(format!("mmh_multi: split {nk} of {} matrices, {} x {}", mats.len(), m.rows, m.cols)));
+            }
+            if parts.offset % 16 != 0 || parts.len < Self::mmh_split_bytes(m.rows, n_tok, nk) {
+                return Err(invalid(format!("mmh_multi: split scratch of {} bytes at {}", parts.len, parts.offset)));
+            }
+        }
+        if mats.is_empty() || mats.len() > 4 || n_tok == 0 {
+            return Err(invalid(format!("mmh_multi: {} matrices (1..=4), n_tok={n_tok}", mats.len())));
+        }
+        if xh.offset % 16 != 0 || x_stride % 8 != 0 {
+            return Err(invalid(format!("mmh_multi: activation offset {} / stride {x_stride}", xh.offset)));
+        }
+        let qt = mats[0].ty;
+        let mut qt2 = qt;
+        for m in mats {
+            check_w("mmh_multi", &m.w, m.ty)?;
+            if !Self::mmh_supports(m.ty) || !Self::mmh_cols_ok(m.ty, m.cols, ks) {
+                return Err(invalid(format!("mmh_multi: {:?} weights with {} columns on tile rg={rg} ks={ks}", m.ty, m.cols)));
+            }
+            if m.ty != qt {
+                if qt2 != qt && m.ty != qt2 {
+                    return Err(invalid("mmh_multi: more than 2 weight types".into()));
+                }
+                qt2 = m.ty;
+            }
+            if m.cols > x_stride {
+                return Err(invalid(format!("mmh_multi: x_stride {x_stride} < cols {}", m.cols)));
+            }
+        }
+        let nk = split.map_or(1, |s| s.1);
+        let mut p = Q4qGemvParams { n_mats: mats.len() as u32, n_tok, x_stride, k_split: nk, ..Default::default() };
+        let mut tg = 0u32;
+        for (i, m) in mats.iter().enumerate() {
+            let count = m.rows.div_ceil(32 * rg);
+            p.m[i] = Q4qMatDesc {
+                rows: m.rows,
+                cols: m.cols,
+                ty: ggml_id(m.ty),
+                ks: 0,
+                row_bytes: row_bytes(m.ty, m.cols),
+                out_stride: m.out_stride,
+                tg_begin: tg,
+                tg_count: count,
+            };
+            tg += count;
+        }
+        self.bind(cmd, "q4q_mmh", qt, qt2, rg + 16 * ks + 256 * (tt - 1))?;
+        for i in 0..4 {
+            let m = mats.get(i).unwrap_or(&mats[0]);
+            cmd.set_view(i, &m.w);
+            cmd.set_view(5 + i, split.map_or(&m.out, |s| s.0));
+        }
+        cmd.set_view(4, xh);
+        cmd.set_bytes(10, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(qt).max(hgrid_bytes(qt2)));
+        cmd.set_threadgroup_memory(1, (2 * 32 * rg * 16 * ks * 2) as usize);
+        cmd.dispatch_threadgroups([tg, n_tok.div_ceil(64 * tt), nk], [128 * rg * tt, 1, 1]);
+        if let Some((parts, nk)) = split {
+            let m = &mats[0];
+            cmd.memory_barrier_buffers();
+            self.bind(cmd, "q4q_sum_parts", QuantType::F32, QuantType::F32, 0)?;
+            cmd.set_view(0, parts);
+            cmd.set_view(1, &m.out);
+            cmd.set_bytes(2, &[m.rows, m.out_stride, n_tok, nk]);
+            cmd.dispatch_threadgroups([(m.rows / 4).div_ceil(64), n_tok.div_ceil(4), 1], [64, 4, 1]);
+        }
+        Ok(())
+    }
+
+    /// Whether `mmh_multi` can cut the columns of `m` into `nk` chunks: whole 256-column blocks
+    /// per chunk, and rows the adding kernel can take 4 at a time.
+    pub fn mmh_can_split(m: &Q4Mat, nk: u32) -> bool {
+        matches!(nk, 2 | 4 | 8) && m.cols % (256 * nk) == 0 && m.rows % 4 == 0 && m.out_stride % 4 == 0 && m.out.offset % 16 == 0
+    }
+
+    /// Bytes of the scratch a split `mmh_multi` needs.
+    pub fn mmh_split_bytes(rows: u32, n_tok: u32, nk: u32) -> usize {
+        nk as usize * n_tok as usize * rows as usize * 4
+    }
+
+    // -----------------------------------------------------------------------
+    // Half-staged expert GEMM of prefill windows (Gemma 4 grouped MoE)
+    // -----------------------------------------------------------------------
+
+    /// Whether the half-staged expert kernels (`xmoe_gate_up`, `xmoe_down`) take a matrix of
+    /// `ty` with `cols` columns.
+    pub fn xmoe_type_ok(ty: QuantType, cols: u32) -> bool {
+        match ty {
+            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols % 256 == 0,
+            QuantType::IQ4NL | QuantType::Q8_0 => cols % 64 == 0,
+            _ => false,
+        }
+    }
+
+    /// Groups the pairs of a window by expert and writes the tile lists of the half-staged
+    /// expert GEMM into `xp` (`dims.plan_bytes()`), the indirect grids of the kernels that
+    /// follow, and into `iplan` (an `Ink2MoePrefillPlan`), `pair_tok` and `pair_kslot` the lists
+    /// of the experts with at most `gv_max` pairs, which the Inkling 2 GEMV kernels run on grids
+    /// (experts, `gv_gu_y`) and (experts, `gv_dn_y`). `exp_ids` holds `n_tok * top_k` expert ids
+    /// below `n_exp` (at most 256), distinct per token.
+    ///
+    /// One threadgroup, one thread per expert, pairs in window order inside an expert.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmoe_plan(
+        &self,
+        cmd: &CommandBatch<'_>,
+        exp_ids: &BufferView,
+        iplan: &BufferView,
+        pair_tok: &BufferView,
+        pair_kslot: &BufferView,
+        xp: &BufferView,
+        dims: XmoeDims,
+        n_tok: u32,
+        n_exp: u32,
+        top_k: u32,
+        gv_max: u32,
+        d: u32,
+        ff: u32,
+        gv_gu_y: u32,
+        gv_dn_y: u32,
+    ) -> Result<(), MetalError> {
+        let pairs = n_tok as usize * top_k as usize;
+        let need = XmoeDims::new(pairs, n_exp as usize);
+        if n_exp > 256 || n_tok == 0 || need.max64 > dims.max64 || need.max_groups > dims.max_groups || xp.len < dims.plan_bytes() {
+            return Err(invalid(format!("xmoe_plan: n_tok={n_tok} top_k={top_k} n_exp={n_exp} does not fit {dims:?}")));
+        }
+        let p = [
+            n_tok,
+            n_exp,
+            top_k,
+            gv_max,
+            ff.div_ceil(16),
+            ff.div_ceil(32),
+            ff.div_ceil(64),
+            d.div_ceil(32),
+            d.div_ceil(64),
+            d.div_ceil(128),
+            gv_gu_y,
+            gv_dn_y,
+            d.div_ceil(256),
+            dims.max64,
+            dims.max_groups,
+        ];
+        self.bind(cmd, "q4q_xplan", QuantType::F32, QuantType::F32, 0)?;
+        cmd.set_view(0, exp_ids);
+        cmd.set_view(1, iplan);
+        cmd.set_view(2, pair_tok);
+        cmd.set_view(3, pair_kslot);
+        cmd.set_view(4, xp);
+        cmd.set_bytes(5, &p);
+        cmd.dispatch_threadgroups([1, 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
+    /// Half copy of the inputs of the planned tiles: `xg[(group * d + k) * 16 + slot]`
+    /// (`dims.half_bytes(d)`), from `x` with `x_stride` floats per token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmoe_gather(
+        &self,
+        cmd: &CommandBatch<'_>,
+        x: &BufferView,
+        xp: &BufferView,
+        xg: &BufferView,
+        dims: XmoeDims,
+        d: u32,
+        x_stride: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        check_x("xmoe_gather", x, x_stride)?;
+        if d % 4 != 0 || xg.offset % 16 != 0 || xg.len < dims.half_bytes(d) {
+            return Err(invalid(format!("xmoe_gather: d={d}, {} bytes of halves", xg.len)));
+        }
+        let p = [d, 0, top_k, 0, 0, 0, dims.slot_off(), x_stride];
+        self.bind(cmd, "q4q_xgather", QuantType::F32, QuantType::F32, 0)?;
+        cmd.set_view(0, x);
+        cmd.set_view(1, xp);
+        cmd.set_view(2, xg);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_indirect(&xp.buffer, xp.offset, [64, 4, 1]);
+        Ok(())
+    }
+
+    /// Gate/up of the planned tiles on raw GGUF rows (`[n_exp][2 ff][d]`, gate rows first):
+    /// `ih[(group * ff + j) * 16 + slot] = gelu(Wg[e] x) * (Wu[e] x)` as halves
+    /// (`dims.half_bytes(ff)`), the input layout of `xmoe_down`. Weights are staged as in
+    /// `mmh_multi`: IQ weights exact, inputs rounded to f16, products and sums f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmoe_gate_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ty: QuantType,
+        gu_exps: &BufferView,
+        xg: &BufferView,
+        xp: &BufferView,
+        ih: &BufferView,
+        dims: XmoeDims,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        check_w("xmoe_gate_up", gu_exps, ty)?;
+        if !Self::xmoe_type_ok(ty, d) || ff == 0 || xg.offset % 16 != 0 || ih.offset % 16 != 0 || ih.len < dims.half_bytes(ff) {
+            return Err(invalid(format!("xmoe_gate_up: {ty:?} experts of 2 x {ff} x {d}")));
+        }
+        let rb = row_bytes(ty, d);
+        for (i, class) in XMOE_CLASSES.iter().enumerate() {
+            let p = [d, ff, top_k, rb, 2 * ff * rb, dims.list_off(i), dims.slot_off(), 0];
+            self.bind(cmd, "q4q_xgate_up", ty, ty, class.0)?;
+            cmd.set_view(0, gu_exps);
+            cmd.set_view(1, xg);
+            cmd.set_view(2, xp);
+            cmd.set_view(3, ih);
+            cmd.set_bytes(4, &p);
+            cmd.set_threadgroup_memory(0, hgrid_bytes(ty));
+            cmd.set_threadgroup_memory(1, class.1);
+            cmd.dispatch_indirect(&xp.buffer, xp.offset + 16 * (1 + i), TPG);
+        }
+        Ok(())
+    }
+
+    /// Down of the planned tiles on raw GGUF rows (`[n_exp][d][ff]`):
+    /// `out[(t * top_k + k) * d + row] = Wd[e] ih`, unweighted, for every pair of a planned tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmoe_down(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ty: QuantType,
+        down_exps: &BufferView,
+        ih: &BufferView,
+        xp: &BufferView,
+        out: &BufferView,
+        dims: XmoeDims,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        check_w("xmoe_down", down_exps, ty)?;
+        if !Self::xmoe_type_ok(ty, ff) || d == 0 || ih.offset % 16 != 0 || out.offset % 4 != 0 {
+            return Err(invalid(format!("xmoe_down: {ty:?} experts of {d} x {ff}")));
+        }
+        let rb = row_bytes(ty, ff);
+        for (i, class) in XMOE_CLASSES.iter().enumerate() {
+            let p = [ff, d, top_k, rb, d * rb, dims.list_off(i), dims.slot_off(), 0];
+            self.bind(cmd, "q4q_xdown", ty, ty, class.0)?;
+            cmd.set_view(0, down_exps);
+            cmd.set_view(1, ih);
+            cmd.set_view(2, xp);
+            cmd.set_view(3, out);
+            cmd.set_bytes(4, &p);
+            cmd.set_threadgroup_memory(0, hgrid_bytes(ty));
+            cmd.set_threadgroup_memory(1, class.1);
+            cmd.dispatch_indirect(&xp.buffer, xp.offset + 16 * (4 + i), TPG);
+        }
+        Ok(())
+    }
+
+    /// `out[t * out_stride + i]` = the sum over `k` of `partial[(t * top_k + k) * d + i] *
+    /// wts[t * top_k + k]` in slot order, four columns per thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xmoe_combine(
+        &self,
+        cmd: &CommandBatch<'_>,
+        partial: &BufferView,
+        wts: &BufferView,
+        out: &BufferView,
+        n_tok: u32,
+        d: u32,
+        top_k: u32,
+        out_stride: u32,
+    ) -> Result<(), MetalError> {
+        if d % 4 != 0 || out_stride % 4 != 0 || partial.offset % 16 != 0 || out.offset % 16 != 0 || n_tok == 0 {
+            return Err(invalid(format!("xmoe_combine: d={d} out_stride={out_stride} must be multiples of 4 and the views aligned")));
+        }
+        self.bind(cmd, "q4q_xcombine", QuantType::F32, QuantType::F32, 0)?;
+        cmd.set_view(0, partial);
+        cmd.set_view(1, wts);
+        cmd.set_view(2, out);
+        cmd.set_bytes(3, &[n_tok, d, top_k, out_stride]);
+        cmd.dispatch_threadgroups([(d / 4).div_ceil(64), n_tok.div_ceil(4), 1], [64, 4, 1]);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2356,7 +2904,69 @@ impl Qwen4QuantKernels {
     // Test helper
     // -----------------------------------------------------------------------
 
+    /// Gemma 4 grouped expert gate/up on raw GGUF rows (`[n_exp][2 ff][d]`, gate rows first):
+    /// `moe_inter[t][k] = gelu(Wg[e] x[t]) * (Wu[e] x[t])`. `plan` is a `MoePlan` built slot-major
+    /// with a gate/up grid of (active experts, `ceil(ff / (2 * 8 / ks))`). The decode is the one
+    /// of `gemv_multi`: on an M4 Pro, 8 IQ2_S experts of 1408 x 2816 take 106 us for one token,
+    /// against 138 us on the Inkling 2 kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gmoe_gate_up(
+        &self,
+        cmd: &CommandBatch<'_>,
+        ty: QuantType,
+        gu_exps: &BufferView,
+        x: &BufferView,
+        plan: &BufferView,
+        moe_inter: &BufferView,
+        n_tok: u32,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+        ks: u32,
+    ) -> Result<(), MetalError> {
+        check_ty("gmoe_gate_up", ty)?;
+        check_cols("gmoe_gate_up", d)?;
+        check_w("gmoe_gate_up", gu_exps, ty)?;
+        if !matches!(ks, 1 | 2 | 4 | 8) || n_tok == 0 || ff == 0 {
+            return Err(invalid(format!("gmoe_gate_up: ks={ks} n_tok={n_tok} ff={ff}")));
+        }
+        let rb = row_bytes(ty, d);
+        let p = [d, ff, top_k, rb, 2 * ff * rb, ks, 0u32, 0];
+        self.bind(cmd, "q4q_gmoe_gate_up", ty, ty, n_tok_key(n_tok).min(4))?;
+        cmd.set_view(0, gu_exps);
+        cmd.set_view(1, x);
+        cmd.set_view(2, plan);
+        cmd.set_view(3, moe_inter);
+        cmd.set_bytes(4, &p);
+        cmd.set_threadgroup_memory(0, hgrid_bytes(ty));
+        cmd.dispatch_indirect(&plan.buffer, plan.offset, TPG);
+        Ok(())
+    }
+
     /// `out[r][c]` = exact dequant of the weight rows (the prefill GEMM's dequant path).
+    /// `out[i] = gelu_pytorch_tanh(gate[i]) * up[i]` for `i < n` (Gemma dense MLP). `out` may be
+    /// the `gate` view.
+    pub fn gelu_mul(
+        &self,
+        cmd: &CommandBatch<'_>,
+        gate: &BufferView,
+        up: &BufferView,
+        out: &BufferView,
+        n: u32,
+    ) -> Result<(), MetalError> {
+        if n == 0 || gate.len < n as usize * 4 || up.len < n as usize * 4 || out.len < n as usize * 4 {
+            return Err(invalid(format!("gelu_mul: n={n} does not fit the views")));
+        }
+        let p = [n, 0u32, 0, 0];
+        self.bind(cmd, "q4q_gelu_mul", QuantType::F32, QuantType::F32, 1)?;
+        cmd.set_view(0, gate);
+        cmd.set_view(1, up);
+        cmd.set_view(2, out);
+        cmd.set_bytes(3, &p);
+        cmd.dispatch_threadgroups([n.div_ceil(256), 1, 1], [256, 1, 1]);
+        Ok(())
+    }
+
     pub fn dequant_rows(
         &self,
         cmd: &CommandBatch<'_>,
