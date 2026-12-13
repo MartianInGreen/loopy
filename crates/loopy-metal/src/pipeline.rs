@@ -30,7 +30,9 @@ pub enum QuantType {
     IQ2XS = 17,
     IQ3XXS = 18,
     IQ4NL = 20,
+    IQ3S = 21,
     IQ2S = 22,
+    IQ4XS = 23,
     BF16 = 30,
     NVFP4 = 40,
 }
@@ -51,7 +53,9 @@ impl QuantType {
             17 => Ok(Self::IQ2XS),
             18 => Ok(Self::IQ3XXS),
             20 => Ok(Self::IQ4NL),
+            21 => Ok(Self::IQ3S),
             22 => Ok(Self::IQ2S),
+            23 => Ok(Self::IQ4XS),
             30 => Ok(Self::BF16),
             40 => Ok(Self::NVFP4),
             other => Err(MetalError::UnsupportedQuantType(other)),
@@ -71,7 +75,9 @@ impl QuantType {
             | Self::IQ2XXS
             | Self::IQ2XS
             | Self::IQ3XXS
-            | Self::IQ2S => 256,
+            | Self::IQ3S
+            | Self::IQ2S
+            | Self::IQ4XS => 256,
         }
     }
 
@@ -91,6 +97,8 @@ impl QuantType {
             Self::IQ3XXS => 98,
             Self::IQ4NL => 18,
             Self::IQ2S => 82,
+            Self::IQ3S => 110,
+            Self::IQ4XS => 136,
             Self::NVFP4 => 36,
         }
     }

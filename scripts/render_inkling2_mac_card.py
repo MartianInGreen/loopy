@@ -99,7 +99,11 @@ def render_card(card: dict) -> str:
     top = max(vals.values()) if vals else 1.0
     next_best = max((v for eng, v in vals.items() if eng != "loopy"), default=0.0)
     speedup = (vals["loopy"] / next_best) if (next_best and "loopy" in vals) else 0.0
-    use_decimal = any(v < 10.0 for v in vals.values())
+    # Cards with close numbers set "ratio_digits": 2 and "decimals": True.
+    ratio_digits = int(card.get("ratio_digits", 1))
+    ratio_txt = f"{speedup:.{ratio_digits}f}"
+    ratio_style = "" if float(ratio_txt) >= 1.0 else ' style="color:#9c9c9c"'
+    use_decimal = bool(card.get("decimals")) or any(v < 10.0 for v in vals.values())
 
     row_html = []
     for eng, v in rows:
@@ -125,7 +129,7 @@ def render_card(card: dict) -> str:
         f'<div class="chead">'
         f'<div><div class="ctitle">{html.escape(card["title"])}</div>'
         f'<div class="csub">{html.escape(card["sub"])}</div></div>'
-        f'<div class="ratio">{speedup:.1f}x vs llama.cpp</div>'
+        f'<div class="ratio"{ratio_style}>{ratio_txt}x vs llama.cpp</div>'
         f'</div>'
         f'<div class="rows">{"".join(row_html)}</div>'
         f'</section>'

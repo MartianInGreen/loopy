@@ -449,9 +449,68 @@ pub struct LoopyKernels {
     shortlist_partial_vals: std::sync::Arc<MetalBuffer>,
     shortlist_partial_idxs: std::sync::Arc<MetalBuffer>,
     shortlist_partial_sum_exp: std::sync::Arc<MetalBuffer>,
+    q4q: std::sync::Arc<std::sync::OnceLock<crate::qwen4_quant::Qwen4QuantKernels>>,
+    ink2: std::sync::Arc<std::sync::OnceLock<crate::inkling2_quant::Inkling2QuantKernels>>,
+}
+
+/// Bit 31 of `MoeRouterParams::gu_rows_per_tg`: the plan's indirect grids are (active experts,
+/// row threadgroups) for the Inkling 2 expert kernels (`MOE_PLAN_SLOT_MAJOR` in moe.metal).
+const MOE_PLAN_SLOT_MAJOR: u32 = 0x8000_0000;
+
+/// The inputs of `LoopyKernels::moe_prefill_route`, kept together for `moe_route_step`.
+pub struct MoeRoute<'a> {
+    pub router_qtype: QuantType,
+    pub attn_out: &'a BufferView,
+    pub gate_inp_weight: &'a BufferView,
+    pub gate_inp_scale: &'a BufferView,
+    pub down_exps_scale: &'a BufferView,
+    pub topk_experts: &'a MetalBuffer,
+    pub topk_weights: &'a MetalBuffer,
+    /// Scratch for the router logits, `n_tok * n_experts` floats.
+    pub inter_bucket: &'a MetalBuffer,
+    /// Scratch for the normed router input, `n_tok * hidden_size` floats.
+    pub moe_partial: &'a MetalBuffer,
+    pub hidden_size: u32,
+    pub moe_ff: u32,
+    pub n_experts: u32,
+    pub top_k: u32,
+    pub n_tok: u32,
+    pub eps: f32,
+}
+
+impl MoeRoute<'_> {
+    fn params(&self) -> MoePrefillRouterParams {
+        MoePrefillRouterParams {
+            hidden_size: self.hidden_size,
+            n_experts: self.n_experts,
+            top_k: self.top_k,
+            n_tok: self.n_tok,
+            moe_ff: self.moe_ff,
+            eps: self.eps,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
 }
 
 impl LoopyKernels {
+    /// The Inkling 2 quant kernels on this pipeline cache, built on first use. Gemma MoE models
+    /// whose expert tensors use IQ types run the experts through them.
+    pub fn ink2(&self) -> Result<&crate::inkling2_quant::Inkling2QuantKernels, MetalError> {
+        if let Some(k) = self.ink2.get() {
+            return Ok(k);
+        }
+        let k = crate::inkling2_quant::Inkling2QuantKernels::new(std::sync::Arc::clone(&self.cache))?;
+        Ok(self.ink2.get_or_init(|| k))
+    }
+
+    /// The Qwen4 quant kernels on this pipeline cache, built on first use. Gemma models whose
+    /// matrices use IQ types run their weight multiplies through them.
+    pub fn q4q(&self) -> &crate::qwen4_quant::Qwen4QuantKernels {
+        self.q4q
+            .get_or_init(|| crate::qwen4_quant::Qwen4QuantKernels::new(std::sync::Arc::clone(&self.cache)))
+    }
+
     fn validate_verify_n_tok(op: &str, n_tok: u32) -> Result<(), MetalError> {
         if n_tok == 0 || n_tok as usize > MOE_MAX_VERIFY_TOKENS {
             return Err(MetalError::InvalidParams(format!(
@@ -503,6 +562,8 @@ impl LoopyKernels {
             shortlist_partial_vals,
             shortlist_partial_idxs,
             shortlist_partial_sum_exp,
+            q4q: std::sync::Arc::new(std::sync::OnceLock::new()),
+            ink2: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1333,6 +1394,36 @@ impl LoopyKernels {
         if params.n_tok > 8 {
             // Batched prefill FlashAttention: GQA-packed simdgroup_half8x8 MMA when hd in {256, 512}.
             let gqa_ratio = params.n_q_heads / params.n_kv_heads;
+            // Long windows take the wide kernels: (kernel, threadgroup bytes, query rows per
+            // threadgroup). LOOPY_ATTN_WIDE=0 keeps the narrower kernels below.
+            let wide_on = std::env::var("LOOPY_ATTN_WIDE").map(|v| v != "0").unwrap_or(true);
+            let wide = match params.head_dim {
+                256 if wide_on => Some(("attn_prefill_wide_256_q64", 27136, 64u32)),
+                512 if wide_on => Some(("attn_prefill_wide_512_q32", 21248, 32)),
+                _ => None,
+            };
+            if let Some((fn_name, tg_bytes, bq)) = wide {
+                if gqa_ratio > 0 && bq.is_multiple_of(gqa_ratio) && params.n_tok >= 64 {
+                    let pso = self.cache.get_pipeline(PipelineKey {
+                        suite: ShaderSuite::Attention,
+                        fn_name,
+                        is_swa,
+                        ..Default::default()
+                    })?;
+                    cmd.set_pipeline(&pso);
+                    cmd.set_view(0, q);
+                    cmd.set_view(1, k_cache);
+                    cmd.set_view(2, v_cache);
+                    cmd.set_view(3, out_final);
+                    cmd.set_bytes(4, &params);
+                    cmd.set_threadgroup_memory(0, tg_bytes);
+                    cmd.dispatch_threadgroups(
+                        [params.n_kv_heads, params.n_tok.div_ceil(bq / gqa_ratio), 1],
+                        [512, 1, 1],
+                    );
+                    return Ok(());
+                }
+            }
             if params.head_dim == 512
                 && params.n_tok >= 64
                 && gqa_ratio > 0
@@ -2275,6 +2366,82 @@ impl LoopyKernels {
         )
     }
 
+    /// Stage 3 of MoE routing for the Inkling 2 expert kernels (`ink2().gmoe_gate_up` and
+    /// `gmoe_down`): the plan's grids are (active experts, `gu_row_tgs`) and (active experts,
+    /// `down_row_tgs`). `n_tok = 1..=16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_build_plan_from_logits_slot_major(
+        &self,
+        cmd: &CommandBatch<'_>,
+        logits_in: Option<&BufferView>,
+        down_exps_scale: &BufferView,
+        plan: &MetalBuffer,
+        hidden_size: u32,
+        n_experts: u32,
+        top_k: u32,
+        n_tok: u32,
+        moe_ff: u32,
+        eps: f32,
+        gu_row_tgs: u32,
+        down_row_tgs: u32,
+    ) -> Result<(), MetalError> {
+        self.moe_build_plan_from_logits_inner(
+            cmd,
+            logits_in,
+            down_exps_scale,
+            plan,
+            hidden_size,
+            n_experts,
+            top_k,
+            n_tok,
+            moe_ff,
+            eps,
+            gu_row_tgs | MOE_PLAN_SLOT_MAJOR,
+            down_row_tgs,
+            MOE_PLAN_MAX_TOKENS,
+        )
+    }
+
+    /// `moe_router_and_plan` with the slot-major grids of `moe_build_plan_from_logits_slot_major`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_and_plan_slot_major(
+        &self,
+        cmd: &CommandBatch<'_>,
+        router_qtype: QuantType,
+        attn_out: &BufferView,
+        gate_inp_weight: &BufferView,
+        gate_inp_scale: &BufferView,
+        down_exps_scale: &BufferView,
+        plan: &MetalBuffer,
+        hidden_size: u32,
+        n_experts: u32,
+        top_k: u32,
+        n_tok: u32,
+        moe_ff: u32,
+        eps: f32,
+        gu_row_tgs: u32,
+        down_row_tgs: u32,
+    ) -> Result<(), MetalError> {
+        self.moe_router_and_plan_inner(
+            cmd,
+            router_qtype,
+            attn_out,
+            gate_inp_weight,
+            gate_inp_scale,
+            down_exps_scale,
+            plan,
+            hidden_size,
+            n_experts,
+            top_k,
+            n_tok,
+            moe_ff,
+            eps,
+            gu_row_tgs | MOE_PLAN_SLOT_MAJOR,
+            down_row_tgs,
+            MOE_PLAN_MAX_TOKENS,
+        )
+    }
+
     /// Stage 3 of MoE routing for `LoopyMoeQ4_0` packed kernels (`gu_rows_per_tg = 32`, `down_rows_per_tg = 32`, `n_tok = 1..=16`).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_build_plan_from_logits_packed(
@@ -2560,12 +2727,24 @@ impl LoopyKernels {
         n_tok: u32,
         eps: f32,
     ) -> Result<(), MetalError> {
-        if (n_tok as usize) * (top_k as usize) > MOE_PREFILL_MAX_PAIRS {
-            return Err(MetalError::InvalidParams(format!(
-                "moe_prefill_forward requires n_tok*top_k <= {MOE_PREFILL_MAX_PAIRS}, got {}",
-                n_tok * top_k
-            )));
-        }
+        self.moe_prefill_route(
+            cmd,
+            router_qtype,
+            attn_out,
+            gate_inp_weight,
+            gate_inp_scale,
+            down_exps_scale,
+            topk_experts_buf,
+            topk_weights_buf,
+            inter_bucket,
+            moe_partial,
+            hidden_size,
+            moe_ff,
+            n_experts,
+            top_k,
+            n_tok,
+            eps,
+        )?;
         let rp = MoePrefillRouterParams {
             hidden_size,
             n_experts,
@@ -2576,69 +2755,6 @@ impl LoopyKernels {
             _pad0: 0,
             _pad1: 0,
         };
-        let tmp_bytes = (n_tok as usize) * (hidden_size as usize) * 4;
-        let logits_bytes = (n_tok as usize) * (n_experts as usize) * 4;
-        let use_gemm_router = n_tok >= 16
-            && hidden_size >= 32
-            && hidden_size.is_multiple_of(32)
-            && moe_partial.len() >= tmp_bytes
-            && inter_bucket.len() >= logits_bytes;
-        if use_gemm_router {
-            let p_prep = self.cache.get_pipeline(PipelineKey::simple(
-                ShaderSuite::Prefill,
-                "moe_prefill_router_prep",
-            ))?;
-            cmd.set_pipeline(&p_prep);
-            cmd.set_view(0, attn_out);
-            cmd.set_view(1, gate_inp_scale);
-            cmd.set_buffer(2, moe_partial, 0);
-            cmd.set_bytes(3, &rp);
-            cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
-            cmd.memory_barrier_buffers();
-
-            self.dispatch_prefill_gemm_raw(
-                cmd,
-                router_qtype,
-                gate_inp_weight,
-                moe_partial,
-                0,
-                inter_bucket,
-                0,
-                n_experts,
-                hidden_size,
-                n_tok,
-            )?;
-            cmd.memory_barrier_buffers();
-
-            let p_topk = self.cache.get_pipeline(PipelineKey::simple(
-                ShaderSuite::Prefill,
-                "moe_prefill_router_topk",
-            ))?;
-            cmd.set_pipeline(&p_topk);
-            cmd.set_buffer(0, inter_bucket, 0);
-            cmd.set_view(1, down_exps_scale);
-            cmd.set_buffer(2, topk_experts_buf, 0);
-            cmd.set_buffer(3, topk_weights_buf, 0);
-            cmd.set_bytes(4, &rp);
-            cmd.dispatch_threadgroups([n_tok, 1, 1], [32, 1, 1]);
-            cmd.memory_barrier_buffers();
-        } else {
-            let p_router = self.cache.get_pipeline(PipelineKey::with_quant(
-                ShaderSuite::Prefill,
-                "moe_prefill_router",
-                router_qtype,
-            ))?;
-            cmd.set_pipeline(&p_router);
-            cmd.set_view(0, attn_out);
-            cmd.set_view(1, gate_inp_weight);
-            cmd.set_view(2, gate_inp_scale);
-            cmd.set_view(3, down_exps_scale);
-            cmd.set_buffer(4, topk_experts_buf, 0);
-            cmd.set_buffer(5, topk_weights_buf, 0);
-            cmd.set_bytes(6, &rp);
-            cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
-            cmd.memory_barrier_buffers();
-        }
 
         let p_build = self.cache.get_pipeline(PipelineKey::simple(
             ShaderSuite::Prefill,
@@ -2694,6 +2810,139 @@ impl LoopyKernels {
         cmd.set_buffer(3, moe_partial, 0);
         cmd.set_bytes(4, &gp);
         cmd.dispatch_indirect(prefill_plan, 16, [256, 1, 1]);
+        Ok(())
+    }
+
+    /// The router of a prefill window: writes the chosen experts and their weights (softmax over
+    /// all experts, renormalized over the top k, times `down_exps_scale`) at `[t * top_k + k]`.
+    /// `inter_bucket` and `moe_partial` are scratch here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_prefill_route(
+        &self,
+        cmd: &CommandBatch<'_>,
+        router_qtype: QuantType,
+        attn_out: &BufferView,
+        gate_inp_weight: &BufferView,
+        gate_inp_scale: &BufferView,
+        down_exps_scale: &BufferView,
+        topk_experts_buf: &MetalBuffer,
+        topk_weights_buf: &MetalBuffer,
+        inter_bucket: &MetalBuffer,
+        moe_partial: &MetalBuffer,
+        hidden_size: u32,
+        moe_ff: u32,
+        n_experts: u32,
+        top_k: u32,
+        n_tok: u32,
+        eps: f32,
+    ) -> Result<(), MetalError> {
+        let r = MoeRoute {
+            router_qtype,
+            attn_out,
+            gate_inp_weight,
+            gate_inp_scale,
+            down_exps_scale,
+            topk_experts: topk_experts_buf,
+            topk_weights: topk_weights_buf,
+            inter_bucket,
+            moe_partial,
+            hidden_size,
+            moe_ff,
+            n_experts,
+            top_k,
+            n_tok,
+            eps,
+        };
+        if (n_tok as usize) * (top_k as usize) > MOE_PREFILL_MAX_PAIRS {
+            return Err(MetalError::InvalidParams(format!(
+                "moe_prefill_forward requires n_tok*top_k <= {MOE_PREFILL_MAX_PAIRS}, got {}",
+                n_tok * top_k
+            )));
+        }
+        if self.moe_route_in_steps(&r) {
+            for step in 0..3 {
+                self.moe_route_step(cmd, &r, step)?;
+                cmd.memory_barrier_buffers();
+            }
+        } else {
+            let p_router = self.cache.get_pipeline(PipelineKey::with_quant(
+                ShaderSuite::Prefill,
+                "moe_prefill_router",
+                router_qtype,
+            ))?;
+            cmd.set_pipeline(&p_router);
+            cmd.set_view(0, attn_out);
+            cmd.set_view(1, gate_inp_weight);
+            cmd.set_view(2, gate_inp_scale);
+            cmd.set_view(3, down_exps_scale);
+            cmd.set_buffer(4, topk_experts_buf, 0);
+            cmd.set_buffer(5, topk_weights_buf, 0);
+            cmd.set_bytes(6, &r.params());
+            cmd.dispatch_threadgroups([n_tok, 1, 1], [256, 1, 1]);
+            cmd.memory_barrier_buffers();
+        }
+
+        Ok(())
+    }
+
+    /// Whether `moe_prefill_route` runs this window as three steps (`moe_route_step`): the norm
+    /// of the router input, the router GEMM and the top-k pick.
+    pub fn moe_route_in_steps(&self, r: &MoeRoute<'_>) -> bool {
+        (r.n_tok as usize) * (r.top_k as usize) <= MOE_PREFILL_MAX_PAIRS
+            && r.n_tok >= 16
+            && r.hidden_size >= 32
+            && r.hidden_size.is_multiple_of(32)
+            && r.moe_partial.len() >= (r.n_tok as usize) * (r.hidden_size as usize) * 4
+            && r.inter_bucket.len() >= (r.n_tok as usize) * (r.n_experts as usize) * 4
+    }
+
+    /// One step of `moe_prefill_route` with no barrier around it: 0 writes the normed router
+    /// input into `moe_partial`, 1 the logits into `inter_bucket`, 2 the picked experts and
+    /// their weights. Each step reads what the one before wrote, so the caller puts a barrier
+    /// between them and may issue other work that leaves those buffers alone next to a step.
+    pub fn moe_route_step(&self, cmd: &CommandBatch<'_>, r: &MoeRoute<'_>, step: u32) -> Result<(), MetalError> {
+        let rp = r.params();
+        match step {
+            0 => {
+                let p_prep = self.cache.get_pipeline(PipelineKey::simple(
+                    ShaderSuite::Prefill,
+                    "moe_prefill_router_prep",
+                ))?;
+                cmd.set_pipeline(&p_prep);
+                cmd.set_view(0, r.attn_out);
+                cmd.set_view(1, r.gate_inp_scale);
+                cmd.set_buffer(2, r.moe_partial, 0);
+                cmd.set_bytes(3, &rp);
+                cmd.dispatch_threadgroups([r.n_tok, 1, 1], [256, 1, 1]);
+            }
+            1 => {
+                self.dispatch_prefill_gemm_raw(
+                    cmd,
+                    r.router_qtype,
+                    r.gate_inp_weight,
+                    r.moe_partial,
+                    0,
+                    r.inter_bucket,
+                    0,
+                    r.n_experts,
+                    r.hidden_size,
+                    r.n_tok,
+                )?;
+            }
+            _ => {
+                let p_topk = self.cache.get_pipeline(PipelineKey::simple(
+                    ShaderSuite::Prefill,
+                    "moe_prefill_router_topk",
+                ))?;
+                cmd.set_pipeline(&p_topk);
+                cmd.set_buffer(0, r.inter_bucket, 0);
+                cmd.set_view(1, r.down_exps_scale);
+                cmd.set_buffer(2, r.topk_experts, 0);
+                cmd.set_buffer(3, r.topk_weights, 0);
+                cmd.set_bytes(4, &rp);
+                cmd.dispatch_threadgroups([r.n_tok, 1, 1], [32, 1, 1]);
+            }
+        }
         Ok(())
     }
 

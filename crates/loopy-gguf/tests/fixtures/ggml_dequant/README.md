@@ -9,3 +9,7 @@ libggml-base on the Mac box. `<name>.blocks` is raw GGUF block bytes, `<name>.f3
   - iq2_s: `blk.0.ffn_gate_exps.weight` (ne0 2048)
   - iq3_xxs: `blk.0.ffn_down_exps.weight` (ne0 512)
   - q5_k: `blk.0.hc_attn_down_inject.weight` (ne0 8192)
+- `iq3_s_*`, `iq4_xs_*`, `q3_k_*`: same three kinds. The model rows come from gemma-4-31B-it-UD-IQ3_XXS.gguf:
+  - iq3_s: `blk.0.attn_output.weight` (ne0 8192)
+  - iq4_xs: `blk.1.ffn_down.weight` (ne0 21504)
+  - q3_k: `token_embd.weight` (ne0 5376)

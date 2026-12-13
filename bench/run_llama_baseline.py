@@ -51,6 +51,12 @@ def main() -> int:
     )
     parser.add_argument("--draft-len", type=int, default=3)
     parser.add_argument("--ctx-size", type=int, default=8192)
+    parser.add_argument(
+        "--server-arg",
+        action="append",
+        default=[],
+        help="Extra llama-server arguments, split on spaces (repeatable), e.g. --server-arg='-ctxcp 0'",
+    )
     parser.add_argument("--bench-reps", type=int, default=3)
     parser.add_argument(
         "--lengths",
@@ -84,6 +90,7 @@ def main() -> int:
 
     prompts = load_prompts(args.prompts_json)
     llama_ver = get_llama_version()
+    server_extra = [tok for a in args.server_arg for tok in a.split()]
     print(f"llama.cpp: {llama_ver}")
     print(f"Model:     {args.model}")
     print(f"Assistant: {args.assistant} (exists={args.assistant.exists()})")
@@ -98,6 +105,7 @@ def main() -> int:
             spec_mode="none",
             ctx_size=ctx_total,
             n_parallel=batch_n,
+            extra_args=server_extra,
         ) as srv:
             srv.warmup()
             for r in range(1, args.batch_rounds + 1):
@@ -133,6 +141,7 @@ def main() -> int:
             "llama_version": llama_ver,
             "model": str(args.model),
             "ctx_size": ctx_total,
+            "server_extra_args": server_extra,
             "summary": summary,
             "runs": rounds_out,
         }
@@ -204,6 +213,7 @@ def main() -> int:
             spec_mode=mode,
             draft_len=args.draft_len,
             ctx_size=args.ctx_size,
+            extra_args=server_extra,
         ) as srv:
             srv.warmup()
             for n_gen in args.lengths:
@@ -269,6 +279,7 @@ def main() -> int:
         "dspark_model": str(args.dspark) if args.dspark is not None else None,
         "draft_len": args.draft_len,
         "ctx_size": args.ctx_size,
+        "server_extra_args": server_extra,
         "synthetic": synthetic,
         "tokenization": tokenization,
         "reference_prompts": reference_prompts,

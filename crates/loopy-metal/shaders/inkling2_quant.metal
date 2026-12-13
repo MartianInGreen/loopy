@@ -20,6 +20,7 @@
 #define INK2_QT_IQ2XS  17u
 #define INK2_QT_IQ3XXS 18u
 #define INK2_QT_IQ4NL  20u
+#define INK2_QT_IQ3S   21u
 #define INK2_QT_IQ2S   22u
 #define INK2_QT_BF16   30u
 #define INK2_QT_NVFP4  40u
@@ -43,6 +44,7 @@
         case INK2_QT_IQ2XS:  { MACRO(INK2_QT_IQ2XS); }  break; \
         case INK2_QT_IQ3XXS: { MACRO(INK2_QT_IQ3XXS); } break; \
         case INK2_QT_IQ4NL:  { MACRO(INK2_QT_IQ4NL); }  break; \
+        case INK2_QT_IQ3S:   { MACRO(INK2_QT_IQ3S); }   break; \
         case INK2_QT_IQ2S:   { MACRO(INK2_QT_IQ2S); }   break; \
         case INK2_QT_BF16:   { MACRO(INK2_QT_BF16); }   break; \
         case INK2_QT_NVFP4:  { MACRO(INK2_QT_NVFP4); }  break; \
@@ -555,6 +557,75 @@ constant int ink2_kvalues_mxfp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
+// IQ3_S grid, ported from ggml (ggml/src/ggml-common.h, MIT license). Gemma 4 26B-A4B UD files
+// keep one expert gate/up tensor in IQ3_S.
+constant uint ink2_iq3s_grid[512] = {
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
+};
+
 // ============================================================================
 // Low-level helpers (all 16-bit safe for 2B-aligned GGML blocks)
 // ============================================================================
@@ -629,6 +700,7 @@ inline uint ink2_grid_words(uint qt) {
          : qt == INK2_QT_IQ2XS  ? 1024u
          : qt == INK2_QT_IQ2S   ? 2048u
          : qt == INK2_QT_IQ3XXS ? 256u
+         : qt == INK2_QT_IQ3S   ? 512u
          : 0u;
 }
 
@@ -641,6 +713,8 @@ inline void ink2_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
         for (uint i = tid; i < 2048u; i += nthr) g[i] = ink2_iq2s_grid[i];
     } else if (qt == INK2_QT_IQ3XXS) {
         for (uint i = tid; i < 256u; i += nthr) g[i] = ink2_iq3xxs_grid[i];
+    } else if (qt == INK2_QT_IQ3S) {
+        for (uint i = tid; i < 512u; i += nthr) g[i] = ink2_iq3s_grid[i];
     }
     if (ink2_grid_words(qt) != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -651,6 +725,7 @@ inline constant uint* ink2_cgrid(uint qt) {
     return qt == INK2_QT_IQ2XXS ? ink2_iq2xxs_grid
          : qt == INK2_QT_IQ2S   ? ink2_iq2s_grid
          : qt == INK2_QT_IQ3XXS ? ink2_iq3xxs_grid
+         : qt == INK2_QT_IQ3S   ? ink2_iq3s_grid
          : ink2_iq2xs_grid;
 }
 
@@ -666,6 +741,7 @@ inline uint ink2_bb() {
          : QT == INK2_QT_IQ2XS  ? 74u
          : QT == INK2_QT_IQ2S   ? 82u
          : QT == INK2_QT_IQ3XXS ? 98u
+         : QT == INK2_QT_IQ3S   ? 110u
          : QT == INK2_QT_Q4K    ? 144u
          : QT == INK2_QT_Q5K    ? 176u
          : QT == INK2_QT_Q6K    ? 210u
@@ -843,6 +919,21 @@ inline void ink2_deq8(device const uchar* row, uint k, uint cols, GP grid, threa
         uint g0 = grid[q01 & 0xFFu], g1 = grid[q01 >> 8];
         float4 v0 = ink2_signed4(ink2_bytes4(g0) * db, sgn);
         float4 v1 = ink2_signed4(ink2_bytes4(g1) * db, sgn >> 4);
+        y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
+        y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
+    } else if (QT == INK2_QT_IQ3S) {
+        uint ib = e >> 5, l = (e >> 3) & 3u;
+        float d = ink2_f16(blk);
+        uint sc = blk[106u + (ib >> 1)];
+        uint scn = (ib & 1u) != 0u ? (sc >> 4) : (sc & 0x0Fu);
+        float db = d * float(1u + 2u * scn);
+        uint qh = blk[66u + ib];
+        uint q01 = *(device const ushort*)(blk + 2u + 8u * ib + 2u * l);
+        uint i0 = (q01 & 0xFFu) | ((qh << (8u - 2u * l)) & 256u);
+        uint i1 = (q01 >> 8) | ((qh << (7u - 2u * l)) & 256u);
+        uint sgn = blk[74u + 4u * ib + l];
+        float4 v0 = ink2_signed4(ink2_bytes4(grid[i0]) * db, sgn);
+        float4 v1 = ink2_signed4(ink2_bytes4(grid[i1]) * db, sgn >> 4);
         y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
         y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
     }
@@ -1130,6 +1221,25 @@ inline void ink2_decode256(device const uchar* blk, uint sub, GP grid, thread In
         w.q[2] = ink2_signed4(ink2_bytes4(grid[q23 & 0xFFu]), sb);
         w.q[3] = ink2_signed4(ink2_bytes4(grid[q23 >> 8]), sb >> 4);
         w.s[0] = s;
+    } else if (QT == INK2_QT_IQ3S) {
+        uint ib = sub >> 1, hh = sub & 1u;
+        float d = ink2_f16(blk);
+        uint qs4 = ink2_ld32(blk + 2u + 8u * ib + 4u * hh);
+        uint qh = blk[66u + ib];
+        uint sg = *(device const ushort*)(blk + 74u + 4u * ib + 2u * hh);
+        uint sc = blk[106u + (ib >> 1)];
+        uint scn = (ib & 1u) != 0u ? (sc >> 4) : (sc & 0x0Fu);
+        uint l0 = 2u * hh;
+        uint i0 = (qs4 & 0xFFu) | ((qh << (8u - 2u * l0)) & 256u);
+        uint i1 = ((qs4 >> 8) & 0xFFu) | ((qh << (7u - 2u * l0)) & 256u);
+        uint i2 = ((qs4 >> 16) & 0xFFu) | ((qh << (6u - 2u * l0)) & 256u);
+        uint i3 = (qs4 >> 24) | ((qh << (5u - 2u * l0)) & 256u);
+        uint sa = sg & 0xFFu, sb = sg >> 8;
+        w.q[0] = ink2_signed4(ink2_bytes4(grid[i0]), sa);
+        w.q[1] = ink2_signed4(ink2_bytes4(grid[i1]), sa >> 4);
+        w.q[2] = ink2_signed4(ink2_bytes4(grid[i2]), sb);
+        w.q[3] = ink2_signed4(ink2_bytes4(grid[i3]), sb >> 4);
+        w.s[0] = d * float(1u + 2u * scn);
     }
 }
 
@@ -1198,7 +1308,8 @@ inline void ink2_gemv_core(
     for (uint i = 0u; i < R * NT; ++i) acc[i] = 0.0f;
 
     if (QT == INK2_QT_Q4K || QT == INK2_QT_Q5K || QT == INK2_QT_Q6K ||
-        QT == INK2_QT_IQ2XXS || QT == INK2_QT_IQ2XS || QT == INK2_QT_IQ2S || QT == INK2_QT_IQ3XXS)
+        QT == INK2_QT_IQ2XXS || QT == INK2_QT_IQ2XS || QT == INK2_QT_IQ2S || QT == INK2_QT_IQ3XXS ||
+        QT == INK2_QT_IQ3S)
     {
         const uint bb = ink2_bb<QT>();
         uint nblk = cols >> 8;
@@ -2416,7 +2527,11 @@ struct Ink2MoeParams {
     float situ_lin_beta;
 };
 
+// beta == 0 selects the Gemma 4 expert activation, gelu(gate) * up.
 inline float ink2_situ(float g, float u, float beta, float lin_beta) {
+    if (beta == 0.0f) {
+        return gelu_pytorch_tanh(g) * u;
+    }
     float inv_b = 1.0f / beta;
     float a = tanh(clamp(g * inv_b, -40.0f, 40.0f)) * beta * ink2_sigmoid(g);
     float ua = (lin_beta > 0.0f) ? (tanh(clamp(u * (1.0f / lin_beta), -40.0f, 40.0f)) * lin_beta) : u;
@@ -2791,7 +2906,12 @@ inline void ink2_moe_down_body(
                 float sv = ink2_exp_scale_val(down_scale, p.scale_mode, eid, row, p.d);
                 for (uint pt = 0u; pt < chunk; ++pt) {
                     uint dst = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.d + row;
-                    moe_partial[dst] = acc[r * NT + pt] * sv;
+                    float v = acc[r * NT + pt] * sv;
+                    // Gemma 4: the plan's routing weight goes into the partial (situ_lin_beta != 0).
+                    if (p.situ_lin_beta != 0.0f) {
+                        v = v * plan->expert_tok_weights[slot * INK2_MOE_PLAN_MAX_TOK + p0 + pt];
+                    }
+                    moe_partial[dst] = v;
                 }
             }
         }
@@ -2952,8 +3072,17 @@ inline void ink2_moe_down_body_x4_iq4nl(
         float acc[4][NT];
         for (uint g = 0u; g < 4u; ++g) for (uint pt = 0u; pt < NT; ++pt) acc[g][pt] = 0.0f;
         for (uint b = 0u; b < nblk; ++b) {
-            uint q4 = *(device const uint*)(qrow + b * 16u);
-            float dd = ink2_f16(drow + b * 2u);
+            uint q4;
+            float dd;
+            if (INK2_MOE_PACKED) {
+                q4 = *(device const uint*)(qrow + b * 16u);
+                dd = ink2_f16(drow + b * 2u);
+            } else {
+                // Raw GGUF rows: 18-byte blocks, the f16 scale then 16 nibble bytes.
+                device const uchar* blk = w_exp + size_t(row0) * p.row_bytes + b * 18u;
+                dd = ink2_f16(blk);
+                q4 = ink2_ld32(blk + 2u + h * 4u);
+            }
             uint kb = b << 5;
             for (uint pt = 0u; pt < NT; ++pt) {
                 device const float* xt = moe_inter + slot_off[pt] + kb + h * 4u;
@@ -2981,7 +3110,12 @@ inline void ink2_moe_down_body_x4_iq4nl(
             float sv = ink2_exp_scale_val(down_scale, p.scale_mode, eid, row0, p.d);
             for (uint pt = 0u; pt < chunk; ++pt) {
                 uint dst = (tok_id[pt] * p.top_k + kslot_id[pt]) * p.d + row0;
-                moe_partial[dst] = res[pt] * sv;
+                float v = res[pt] * sv;
+                // Gemma 4: the plan's routing weight goes into the partial (situ_lin_beta != 0).
+                if (p.situ_lin_beta != 0.0f) {
+                    v = v * plan->expert_tok_weights[slot * INK2_MOE_PLAN_MAX_TOK + p0 + pt];
+                }
+                moe_partial[dst] = v;
             }
         }
     }
@@ -3097,7 +3231,19 @@ inline void ink2_moe_pf_gu_gv_body(
             rp[1] = w_exp + size_t(min(j0 + 1u, p.ff - 1u)) * p.row_bytes;
             rp[2] = w_exp + size_t(p.ff + j0) * p.row_bytes;
             rp[3] = w_exp + size_t(p.ff + min(j0 + 1u, p.ff - 1u)) * p.row_bytes;
-            ink2_gemv_core<QT, 4u, 4u>(rp, p.d, kidx, ks, x, tok_idx, chunk, sub, (threadgroup const uint*)grid, acc);
+            // One or two pairs skip the dot products of the unused token slots. A pair's sum
+            // takes the same steps in the same order on each path.
+            if (chunk == 1u) {
+                float a1[4];
+                ink2_gemv_core<QT, 1u, 4u>(rp, p.d, kidx, ks, x, tok_idx, chunk, sub, (threadgroup const uint*)grid, a1);
+                for (uint i = 0u; i < 16u; ++i) acc[i] = (i & 3u) == 0u ? a1[i >> 2] : 0.0f;
+            } else if (chunk == 2u) {
+                float a2[8];
+                ink2_gemv_core<QT, 2u, 4u>(rp, p.d, kidx, ks, x, tok_idx, chunk, sub, (threadgroup const uint*)grid, a2);
+                for (uint i = 0u; i < 16u; ++i) acc[i] = (i & 3u) < 2u ? a2[(i >> 2) * 2u + (i & 3u)] : 0.0f;
+            } else {
+                ink2_gemv_core<QT, 4u, 4u>(rp, p.d, kidx, ks, x, tok_idx, chunk, sub, (threadgroup const uint*)grid, acc);
+            }
         }
         ink2_reduce_ks<4u, 4u>(acc, ks, hid, sub, part);
         if (kidx == 0u && sub == 0u) {
@@ -3333,7 +3479,17 @@ inline void ink2_moe_pf_dn_gv_body(
             device const uchar* rp[2];
             rp[0] = w_exp + size_t(row0) * p.row_bytes;
             rp[1] = w_exp + size_t(min(row0 + 1u, p.d - 1u)) * p.row_bytes;
-            ink2_gemv_core<QT, 4u, 2u>(rp, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, (threadgroup const uint*)grid, acc);
+            if (chunk == 1u) {
+                float a1[2];
+                ink2_gemv_core<QT, 1u, 2u>(rp, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, (threadgroup const uint*)grid, a1);
+                for (uint i = 0u; i < 8u; ++i) acc[i] = (i & 3u) == 0u ? a1[i >> 2] : 0.0f;
+            } else if (chunk == 2u) {
+                float a2[4];
+                ink2_gemv_core<QT, 2u, 2u>(rp, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, (threadgroup const uint*)grid, a2);
+                for (uint i = 0u; i < 8u; ++i) acc[i] = (i & 3u) < 2u ? a2[(i >> 2) * 2u + (i & 3u)] : 0.0f;
+            } else {
+                ink2_gemv_core<QT, 4u, 2u>(rp, p.ff, kidx, ks, moe_inter, slot_off, chunk, sub, (threadgroup const uint*)grid, acc);
+            }
         }
         ink2_reduce_ks<2u, 4u>(acc, ks, hid, sub, part);
         if (kidx == 0u && sub == 0u) {

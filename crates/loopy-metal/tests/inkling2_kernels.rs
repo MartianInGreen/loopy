@@ -96,6 +96,8 @@ fn to_ggml(ty: QuantType) -> GgmlType {
         QuantType::IQ3XXS => GgmlType::IQ3_XXS,
         QuantType::IQ4NL => GgmlType::IQ4_NL,
         QuantType::IQ2S => GgmlType::IQ2_S,
+        QuantType::IQ3S => GgmlType::IQ3_S,
+        QuantType::IQ4XS => GgmlType::IQ4_XS,
         QuantType::NVFP4 => GgmlType::NVFP4,
         QuantType::Q2K => GgmlType::Q2_K,
         QuantType::Q3K => GgmlType::Q3_K,
@@ -107,6 +109,7 @@ fn fixture_stem(ty: QuantType) -> Option<&'static str> {
         QuantType::IQ2XXS => Some("iq2_xxs"),
         QuantType::IQ2XS => Some("iq2_xs"),
         QuantType::IQ2S => Some("iq2_s"),
+        QuantType::IQ3S => Some("iq3_s"),
         QuantType::IQ3XXS => Some("iq3_xxs"),
         QuantType::Q5K => Some("q5_k"),
         QuantType::IQ4NL => Some("iq4_nl"),
@@ -222,7 +225,7 @@ fn cpu_rms_norm(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
     }
 }
 
-const ALL_13_QUANTS: [QuantType; 13] = [
+const ALL_QUANTS: [QuantType; 14] = [
     QuantType::F32,
     QuantType::F16,
     QuantType::BF16,
@@ -236,6 +239,7 @@ const ALL_13_QUANTS: [QuantType; 13] = [
     QuantType::IQ4NL,
     QuantType::IQ2S,
     QuantType::NVFP4,
+    QuantType::IQ3S,
 ];
 
 #[test]
@@ -249,7 +253,7 @@ fn gemv_multi_all_13_quants_and_scales() {
     let c = ctx();
     let mut rng = Rng::new(101);
 
-    for (qi, &ty) in ALL_13_QUANTS.iter().enumerate() {
+    for (qi, &ty) in ALL_QUANTS.iter().enumerate() {
         let cols = match ty {
             QuantType::NVFP4 | QuantType::IQ4NL | QuantType::Q8_0 | QuantType::F32 | QuantType::BF16 => 1152usize,
             QuantType::F16 => 80usize, // not divisible by 64: tests 16-elem dense tail path
@@ -400,7 +404,7 @@ fn gemm_prefill_all_13_quants() {
     let mut rng = Rng::new(202);
     let n_tok = 40usize; // non-multiple of 32
 
-    for (qi, &ty) in ALL_13_QUANTS.iter().enumerate() {
+    for (qi, &ty) in ALL_QUANTS.iter().enumerate() {
         let cols = if matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL | QuantType::Q8_0) {
             320usize.max(if ty == QuantType::NVFP4 { 1152 } else { 320 })
         } else {

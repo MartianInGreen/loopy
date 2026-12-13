@@ -227,9 +227,14 @@ struct MappedChunk {
 unsafe impl Send for MmapWeightBacking {}
 unsafe impl Sync for MmapWeightBacking {}
 
+/// Upper bound on one no-copy weight buffer; the mapping stays one page under it. The paravirtual
+/// GPU of a macOS VM reports an 8 GiB `maxBufferLength`, but a no-copy buffer of exactly that size
+/// reads as zeros in a kernel there.
+const MAX_NOCOPY_CHUNK: usize = 8 << 30;
+
 impl MmapWeightBacking {
     /// Wrap a page-aligned `mmap` region starting at `base_ptr` (`total_len` bytes).
-    /// If `total_len <= max_buffer_length`, maps the entire region as one `MetalBuffer`.
+    /// If `total_len` fits `max_buffer_length` and `MAX_NOCOPY_CHUNK`, maps the entire region as one `MetalBuffer`.
     /// Otherwise, maps page-aligned windows on demand via `view_range`.
     pub fn new(
         device: MetalDevice,
@@ -238,7 +243,8 @@ impl MmapWeightBacking {
         owner: Arc<dyn Any + Send + Sync>,
         label: Option<&str>,
     ) -> Result<Self, MetalError> {
-        let max_buf_len = align_down(device.max_buffer_length(), device.page_size());
+        let page = device.page_size();
+        let max_buf_len = align_down(device.max_buffer_length().min(MAX_NOCOPY_CHUNK), page).saturating_sub(page);
         Self::new_with_max_buf(device, base_ptr, total_len, max_buf_len, owner, label)
     }
 
@@ -285,6 +291,51 @@ impl MmapWeightBacking {
             });
         }
         Ok(backing)
+    }
+
+    /// Maps chunks that cover the byte ranges in `spans` and share at most a boundary page, so
+    /// `view_range` finds every span in one of them and never adds a window that overlaps another
+    /// buffer by a whole tensor. Does nothing when the region is already one buffer.
+    pub fn map_spans(&mut self, spans: &[(usize, usize)]) -> Result<(), MetalError> {
+        if !self.chunks.is_empty() {
+            return Ok(());
+        }
+        let page = self.page_size;
+        let mut spans: Vec<(usize, usize)> = spans.iter().copied().filter(|&(s, e)| s < e).collect();
+        spans.sort_unstable();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in spans {
+            if e > self.total_len {
+                return Err(MetalError::RangeOutOfBounds {
+                    offset: s,
+                    end: e,
+                    total_len: self.total_len,
+                    max_buffer_len: self.max_buf_len,
+                });
+            }
+            match ranges.last_mut() {
+                Some((cs, ce)) if align_up(e, page) - align_down(*cs, page) <= self.max_buf_len => {
+                    *ce = (*ce).max(e);
+                }
+                _ => ranges.push((s, e)),
+            }
+        }
+        for (i, (s, e)) in ranges.into_iter().enumerate() {
+            let start = align_down(s, page);
+            let len = align_up(e, page).min(align_up(self.total_len, page)) - start;
+            let label = format!("loopy_mmap_span_{i}");
+            // Safety: the mapping is read-only and lives as long as `owner`.
+            let buffer = unsafe {
+                self.device.wrap_bytes_nocopy_raw(
+                    self.base_ptr.as_ptr().add(start),
+                    len,
+                    Some(Arc::clone(&self.owner)),
+                    Some(&label),
+                )?
+            };
+            self.chunks.push(MappedChunk { start_offset: start, byte_len: len, buffer });
+        }
+        Ok(())
     }
 
     /// Return a `BufferView` for `[abs_offset .. abs_offset + len)` with zero copy.

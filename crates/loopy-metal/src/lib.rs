@@ -27,7 +27,7 @@ pub use kernels::{
     CopySliceParams, EmbedIndirectParams,
     EmbedParams, IndirectDispatchArgs, LmHeadParams, LoopyKernels, MlpGateUpParams,
     MoeGroupedParams, MoePlan, MoePrefillPlan, MoePrefillRouterParams, MoePrefillTile,
-    MoeReduceParams, MoeRouterParams, PackedLinearParams, PackedMoeGroupedParams,
+    MoeReduceParams, MoeRoute, MoeRouterParams, PackedLinearParams, PackedMoeGroupedParams,
     PackedMoeQ4_0View, PackedQ4_0View, PackedQ6KView, PackedQkvParams, PrefillGemmParams,
     QkNormRopeParams, QkvProjParams, QuantGemvParams, RmsNormAddResScaleParams, RmsNormParams,
     ScaleAddResParams, LM_ARGMAX_ROWS_PER_TG, LM_PACKED_ROWS_PER_TG, MOE_MAX_EXPERTS,

@@ -225,6 +225,7 @@ pub fn check_supported_qt(op: &str, ty: QuantType) -> Result<(), MetalError> {
         | QuantType::IQ2XS
         | QuantType::IQ3XXS
         | QuantType::IQ4NL
+        | QuantType::IQ3S
         | QuantType::IQ2S
         | QuantType::BF16
         | QuantType::NVFP4 => Ok(()),
@@ -240,6 +241,7 @@ pub fn grid_bytes(ty: QuantType) -> usize {
         QuantType::IQ2XS => 4096,
         QuantType::IQ2S => 8192,
         QuantType::IQ3XXS => 1024,
+        QuantType::IQ3S => 2048,
         _ => 16,
     }
 }
@@ -262,7 +264,7 @@ pub fn step_elems(cols: u32, ty: QuantType) -> u32 {
                 16
             }
         }
-        QuantType::Q4_0 | QuantType::Q2K | QuantType::Q3K => 256,
+        QuantType::Q4_0 | QuantType::Q2K | QuantType::Q3K | QuantType::IQ3S | QuantType::IQ4XS => 256,
     }
 }
 
@@ -310,6 +312,16 @@ fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: 
         && matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL)
         && moe_ks(d, ff, ty, top_k) == 1
         && ff % 64 == 0
+}
+
+/// Gemma 4 expert down on raw IQ4_NL rows takes the same 4-lane kernel, for every grouped window:
+/// 128 experts leave one or two tokens per expert, so the wider windows that lose on Inkling 2 do
+/// not lose here. On Gemma 4 26B-A4B (M4 Pro) it took one-token decode from 57.2 to 59.3 tok/s.
+/// `LOOPY_GEMMA4_DOWN_X4=0` turns it off.
+fn gmoe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, n_tok: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LOOPY_GEMMA4_DOWN_X4").map_or(true, |v| v != "0"));
+    on && n_tok as usize <= INK2_MOE_PLAN_MAX_TOK && ty == QuantType::IQ4NL && moe_ks(d, ff, ty, top_k) == 1 && ff % 64 == 0
 }
 
 /// Row threadgroups of the decode MoE down kernel `moe_down` picks.
@@ -414,6 +426,7 @@ fn dispatch_indirect_with_shmem<T: Copy>(
     batch.dispatch_indirect(&indirect_view.buffer, indirect_view.offset + indirect_offset, tpg);
 }
 
+#[derive(Debug)]
 pub struct Inkling2QuantKernels {
     pipelines: Arc<PipelineCache>,
     dummy: BufferView,
@@ -987,6 +1000,111 @@ impl Inkling2QuantKernels {
         Ok(())
     }
 
+    /// Whether the expert kernels decode weights of `ty` (the types of `check_supported_qt`).
+    pub fn moe_supports(ty: QuantType) -> bool {
+        check_supported_qt("", ty).is_ok()
+    }
+
+    /// Row threadgroups (gate/up, down) of `gmoe_gate_up` and `gmoe_down`: the y sizes of the
+    /// plan's two indirect grids.
+    pub fn gmoe_row_tgs(d: u32, ff: u32, gu_ty: QuantType, dn_ty: QuantType, top_k: u32, n_tok: u32) -> (u32, u32) {
+        let dn = if gmoe_down_x4(d, ff, dn_ty, top_k, n_tok) {
+            d.div_ceil(INK2_DOWN_X4_ROWS)
+        } else {
+            moe_row_tgs(d, ff, dn_ty, top_k)
+        };
+        (moe_row_tgs(ff, d, gu_ty, top_k), dn)
+    }
+
+    /// K split of the gate/up grid `gmoe_row_tgs` sizes.
+    pub fn gmoe_gu_ks(d: u32, ff: u32, gu_ty: QuantType, top_k: u32) -> u32 {
+        moe_ks(ff, d, gu_ty, top_k)
+    }
+
+    /// Gemma 4 grouped expert gate/up on raw GGUF rows (`[n_exp][2 ff][d]`, gate rows first):
+    /// `moe_inter[t][k] = gelu(Wg[e] x[t]) * (Wu[e] x[t])`. `plan` is a `MoePlan` built slot-major
+    /// (grid x = active experts, y = `gmoe_row_tgs().0`).
+    pub fn gmoe_gate_up(
+        &self,
+        batch: &CommandBatch<'_>,
+        ty: QuantType,
+        gu_exps: &BufferView,
+        x: &BufferView,
+        plan: &BufferView,
+        moe_inter: &BufferView,
+        n_tok: u32,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        self.moe_gate_up(
+            batch,
+            ty,
+            false,
+            gu_exps,
+            &Ink2ScaleView::none(),
+            x,
+            plan,
+            moe_inter,
+            n_tok,
+            d,
+            ff,
+            top_k,
+            d,
+            0,
+            0,
+            0.0,
+            0.0,
+        )
+    }
+
+    /// Gemma 4 grouped expert down on raw GGUF rows (`[n_exp][d][ff]`):
+    /// `moe_partial[t][k] = (Wd[e] moe_inter[t][k]) * w`, with `w` the plan's routing weight.
+    pub fn gmoe_down(
+        &self,
+        batch: &CommandBatch<'_>,
+        ty: QuantType,
+        down_exps: &BufferView,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        moe_partial: &BufferView,
+        n_tok: u32,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        check_supported_qt("ink2_gmoe_down", ty)?;
+        check_cols("ink2_gmoe_down", ff, ty)?;
+        let row_bytes = ty.row_bytes(ff as usize) as u32;
+        let name = if gmoe_down_x4(d, ff, ty, top_k, n_tok) { "ink2_moe_down_x4" } else { "ink2_moe_down" };
+        let pso = self.pso(name, ty, n_tok_bucket(n_tok).min(4), false)?;
+        let p = Ink2MoeParams {
+            n_tok,
+            d,
+            ff,
+            top_k,
+            row_bytes,
+            expert_stride: d * row_bytes,
+            d_plane_stride: 0,
+            ks: moe_ks(d, ff, ty, top_k),
+            x_stride: ff,
+            scale_mode: ScaleMode::None as u32,
+            situ_beta: 1.0,
+            situ_lin_beta: 1.0,
+        };
+        dispatch_indirect_with_shmem(
+            batch,
+            &pso,
+            &[down_exps, &self.dummy, moe_inter, plan, moe_partial],
+            &p,
+            &[grid_bytes(ty)],
+            plan,
+            16,
+            TPG_128,
+        );
+        Ok(())
+    }
+
     pub fn moe_combine(
         &self,
         batch: &CommandBatch<'_>,
@@ -1017,6 +1135,147 @@ impl Inkling2QuantKernels {
             [64, 1, 1],
         );
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pf_gu_gv(
+        &self,
+        batch: &CommandBatch<'_>,
+        gu_ty: QuantType,
+        gu_packed: bool,
+        gu_exps: &BufferView,
+        gu_scale: &Ink2ScaleView,
+        gu_p: &Ink2MoeParams,
+        x: &BufferView,
+        plan: &BufferView,
+        pair_tok: &BufferView,
+        pair_kslot: &BufferView,
+        moe_inter: &BufferView,
+    ) -> Result<(), MetalError> {
+        let pso = self.pso("ink2_moe_prefill_gate_up_gv", gu_ty, 1, gu_packed)?;
+        dispatch_indirect_with_shmem(
+            batch,
+            &pso,
+            &[gu_exps, self.scale_view(gu_scale), x, plan, pair_tok, pair_kslot, moe_inter],
+            gu_p,
+            &[grid_bytes(gu_ty)],
+            plan,
+            0,
+            TPG_128,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pf_dn_gv(
+        &self,
+        batch: &CommandBatch<'_>,
+        dn_ty: QuantType,
+        dn_packed: bool,
+        down_exps: &BufferView,
+        down_scale: &Ink2ScaleView,
+        dn_p: &Ink2MoeParams,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        pair_tok: &BufferView,
+        pair_kslot: &BufferView,
+        moe_partial: &BufferView,
+    ) -> Result<(), MetalError> {
+        let pso = self.pso("ink2_moe_prefill_down_gv", dn_ty, 1, dn_packed)?;
+        dispatch_indirect_with_shmem(
+            batch,
+            &pso,
+            &[down_exps, self.scale_view(down_scale), moe_inter, plan, pair_tok, pair_kslot, moe_partial],
+            dn_p,
+            &[grid_bytes(dn_ty)],
+            plan,
+            32,
+            TPG_128,
+        );
+        Ok(())
+    }
+
+    /// Grid heights of the GEMV class of a prefill plan: (gate/up, down) threadgroups per expert.
+    pub fn moe_prefill_gv_tgs(d: u32, ff: u32, gu_ty: QuantType, dn_ty: QuantType, top_k: u32) -> (u32, u32) {
+        (moe_row_tgs(ff, d, gu_ty, top_k), moe_row_tgs(d, ff, dn_ty, top_k))
+    }
+
+    /// Gate/up of the GEMV class alone, on raw GGUF rows with the GELU activation: the experts
+    /// a plan lists in `gv_exp_id` (an `Ink2MoePrefillPlan` with the grid at offset 0), with
+    /// `moe_inter[(t * top_k + k) * ff + j] = gelu(gate) * up`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_prefill_gv_gate_up(
+        &self,
+        batch: &CommandBatch<'_>,
+        gu_ty: QuantType,
+        gu_exps: &BufferView,
+        x: &BufferView,
+        plan: &BufferView,
+        pair_tok: &BufferView,
+        pair_kslot: &BufferView,
+        moe_inter: &BufferView,
+        n_tok: u32,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+        x_stride: u32,
+    ) -> Result<(), MetalError> {
+        check_supported_qt("ink2_moe_prefill_gu", gu_ty)?;
+        let rb = gu_ty.row_bytes(d as usize) as u32;
+        let none = Ink2ScaleView::none();
+        let p = Ink2MoeParams {
+            n_tok,
+            d,
+            ff,
+            top_k,
+            row_bytes: rb,
+            expert_stride: 2 * ff * rb,
+            d_plane_stride: 0,
+            ks: moe_ks(ff, d, gu_ty, top_k),
+            x_stride,
+            scale_mode: none.mode as u32,
+            situ_beta: 0.0,
+            situ_lin_beta: 0.0,
+        };
+        self.pf_gu_gv(batch, gu_ty, false, gu_exps, &none, &p, x, plan, pair_tok, pair_kslot, moe_inter)
+    }
+
+    /// Down of the GEMV class alone (grid at offset 32 of the plan):
+    /// `moe_partial[(t * top_k + k) * d + row]`, unweighted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_prefill_gv_down(
+        &self,
+        batch: &CommandBatch<'_>,
+        dn_ty: QuantType,
+        down_exps: &BufferView,
+        moe_inter: &BufferView,
+        plan: &BufferView,
+        pair_tok: &BufferView,
+        pair_kslot: &BufferView,
+        moe_partial: &BufferView,
+        n_tok: u32,
+        d: u32,
+        ff: u32,
+        top_k: u32,
+    ) -> Result<(), MetalError> {
+        check_supported_qt("ink2_moe_prefill_dn", dn_ty)?;
+        let rb = dn_ty.row_bytes(ff as usize) as u32;
+        let none = Ink2ScaleView::none();
+        let p = Ink2MoeParams {
+            n_tok,
+            d,
+            ff,
+            top_k,
+            row_bytes: rb,
+            expert_stride: d * rb,
+            d_plane_stride: 0,
+            ks: moe_ks(d, ff, dn_ty, top_k),
+            x_stride: ff,
+            scale_mode: none.mode as u32,
+            situ_beta: 1.0,
+            situ_lin_beta: 0.0,
+        };
+        self.pf_dn_gv(batch, dn_ty, false, down_exps, &none, &p, moe_inter, plan, pair_tok, pair_kslot, moe_partial)
     }
 
     pub fn moe_prefill(
@@ -1070,25 +1329,7 @@ impl Inkling2QuantKernels {
             situ_beta,
             situ_lin_beta,
         };
-        let p_gu_gv = self.pso("ink2_moe_prefill_gate_up_gv", gu_ty, 1, gu_packed)?;
-        dispatch_indirect_with_shmem(
-            batch,
-            &p_gu_gv,
-            &[
-                gu_exps,
-                self.scale_view(gu_scale),
-                x,
-                plan,
-                pair_tok,
-                pair_kslot,
-                moe_inter,
-            ],
-            &gu_p,
-            &[grid_bytes(gu_ty)],
-            plan,
-            0,
-            TPG_128,
-        );
+        self.pf_gu_gv(batch, gu_ty, gu_packed, gu_exps, gu_scale, &gu_p, x, plan, pair_tok, pair_kslot, moe_inter)?;
         let p_gu_mm = self.pso("ink2_moe_prefill_gate_up_mm", gu_ty, 1, gu_packed)?;
         dispatch_indirect_with_shmem(
             batch,
@@ -1127,25 +1368,7 @@ impl Inkling2QuantKernels {
             situ_beta: 1.0,
             situ_lin_beta: 0.0,
         };
-        let p_dn_gv = self.pso("ink2_moe_prefill_down_gv", dn_ty, 1, dn_packed)?;
-        dispatch_indirect_with_shmem(
-            batch,
-            &p_dn_gv,
-            &[
-                down_exps,
-                self.scale_view(down_scale),
-                moe_inter,
-                plan,
-                pair_tok,
-                pair_kslot,
-                moe_partial,
-            ],
-            &dn_p,
-            &[grid_bytes(dn_ty)],
-            plan,
-            32,
-            TPG_128,
-        );
+        self.pf_dn_gv(batch, dn_ty, dn_packed, down_exps, down_scale, &dn_p, moe_inter, plan, pair_tok, pair_kslot, moe_partial)?;
         let p_dn_mm = self.pso("ink2_moe_prefill_down_mm", dn_ty, 1, dn_packed)?;
         dispatch_indirect_with_shmem(
             batch,

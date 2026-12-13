@@ -26,13 +26,25 @@ impl WeightBacking {
         let page_size = device.page_size();
         if addr.is_multiple_of(page_size) && !raw.is_empty() {
             let owner: Arc<dyn Any + Send + Sync> = gguf.clone();
-            let mmap = MmapWeightBacking::new(
+            let mut mmap = MmapWeightBacking::new(
                 device.clone(),
                 raw.as_ptr(),
                 raw.len(),
                 owner,
                 Some(label),
             )?;
+            // A file larger than one buffer: map the tensor data as chunks that do not overlap,
+            // instead of one window per out-of-range tensor.
+            let data_off = gguf.data_offset();
+            let spans: Vec<(usize, usize)> = gguf
+                .tensors()
+                .iter()
+                .map(|t| {
+                    let s = data_off + t.byte_offset as usize;
+                    (s, s + t.byte_size)
+                })
+                .collect();
+            mmap.map_spans(&spans)?;
             Ok(Self::Mmap(mmap))
         } else {
             let buf = device.alloc_shared_init(raw, Some(label))?;
@@ -203,6 +215,90 @@ impl PackedMoeQ4_0Parts {
     }
 }
 
+/// Weight types the Gemma kernels cannot decode. Matrices of these types run on the Qwen4 quant
+/// kernels (`LoopyKernels::q4q`).
+pub(crate) fn q4q_only(qt: QuantType) -> bool {
+    matches!(
+        qt,
+        QuantType::IQ2XS
+            | QuantType::IQ2S
+            | QuantType::IQ3XXS
+            | QuantType::IQ3S
+            | QuantType::IQ4XS
+            | QuantType::Q5K
+    )
+}
+
+/// Expert weight types the Gemma MoE kernels decode. Experts of other types run on the Inkling 2
+/// kernels.
+pub(crate) fn gemma_moe_type(qt: QuantType) -> bool {
+    matches!(
+        qt,
+        QuantType::F32
+            | QuantType::F16
+            | QuantType::BF16
+            | QuantType::Q4_0
+            | QuantType::Q8_0
+            | QuantType::Q2K
+            | QuantType::Q3K
+            | QuantType::Q4K
+            | QuantType::Q6K
+    )
+}
+
+/// Moves windows of two or more tokens of the Q6_K dense matrices onto the Qwen4 quant kernels in
+/// models whose MoE experts have an IQ type. Those models already miss the packed fast paths, and
+/// the Qwen4 kernels decode a window's weights once: at the Gemma 4 26B-A4B q projection
+/// (4096x2816) on an M4 Pro an 8-token verify window takes 78 us there against 306 us on the
+/// Gemma kernel. One token stays on the Gemma kernels: both families read the weights at memory
+/// bandwidth, and inside a decode step the Gemma q/k/v, o and gate/up kernels took 5.9 ms per
+/// token against 6.2 ms. A group moves only when every matrix in it is Q6_K with whole
+/// 256-column blocks, since one dispatch runs the group. Other models keep their kernels and
+/// their token streams. `LOOPY_GEMMA4_Q6K_Q4Q=0|1` overrides the model check.
+fn route_q6k_to_q4q(layers: &mut [MainLayerWeights]) {
+    let on = match std::env::var("LOOPY_GEMMA4_Q6K_Q4Q").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => has_iq_experts(layers),
+    };
+    if !on {
+        return;
+    }
+    let ok = |w: &QuantWeight| w.qtype == QuantType::Q6K && w.packed_q4.is_none() && w.ne0 % 256 == 0;
+    for l in layers {
+        let qkv = ok(&l.attn_q) && l.attn_k.as_ref().is_none_or(&ok) && l.attn_v.as_ref().is_none_or(&ok);
+        if qkv {
+            l.attn_q.q4q = Q4qRoute::Windows;
+            for w in [l.attn_k.as_mut(), l.attn_v.as_mut()].into_iter().flatten() {
+                w.q4q = Q4qRoute::Windows;
+            }
+        }
+        if ok(&l.attn_output) {
+            l.attn_output.q4q = Q4qRoute::Windows;
+        }
+        if ok(&l.ffn_gate) && ok(&l.ffn_up) {
+            l.ffn_gate.q4q = Q4qRoute::Windows;
+            l.ffn_up.q4q = Q4qRoute::Windows;
+        }
+        if ok(&l.ffn_down) {
+            l.ffn_down.q4q = Q4qRoute::Windows;
+        }
+    }
+}
+
+/// True when the MoE experts have a type the Gemma MoE kernels cannot decode.
+fn has_iq_experts(layers: &[MainLayerWeights]) -> bool {
+    layers.iter().any(|l| {
+        l.moe.as_ref().is_some_and(|m| {
+            let gu = match &m.gate_up {
+                MoeGateUpWeight::Fused(w) => w.qtype,
+                MoeGateUpWeight::Split { gate, .. } => gate.qtype,
+            };
+            m.packed_moe.is_none() && !(gemma_moe_type(gu) && gemma_moe_type(m.down_exps.qtype))
+        })
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct QuantWeight {
     pub view: BufferView,
@@ -212,6 +308,39 @@ pub struct QuantWeight {
     pub ne2: usize,
     pub byte_size: usize,
     pub packed_q4: Option<PackedQ4_0Parts>,
+    /// Which windows of this matrix run on the Qwen4 quant kernels.
+    pub q4q: Q4qRoute,
+}
+
+impl QuantWeight {
+    /// Whether an `n_tok`-token window of this matrix runs on the Qwen4 quant kernels.
+    pub(crate) fn on_q4q(&self, n_tok: u32) -> bool {
+        match self.q4q {
+            Q4qRoute::Never => false,
+            Q4qRoute::Windows => n_tok > 1,
+            Q4qRoute::Always => true,
+        }
+    }
+}
+
+/// Windows of a matrix that run on the Qwen4 quant kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q4qRoute {
+    Never,
+    /// Windows of two or more tokens (`route_q6k_to_q4q`). One token stays on the Gemma kernels.
+    Windows,
+    /// Every window: only the Qwen4 quant kernels decode the type (`q4q_only`).
+    Always,
+}
+
+impl Q4qRoute {
+    fn of(qt: QuantType) -> Self {
+        if q4q_only(qt) {
+            Q4qRoute::Always
+        } else {
+            Q4qRoute::Never
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -730,9 +859,10 @@ impl ModelWeights {
             });
         }
 
+        route_q6k_to_q4q(&mut layers);
         let backing_bufs = backing.buffers();
         let cap = (backing_bufs.len() + extra_f32_bufs.len()).max(4);
-        let residency = device.new_residency_set(cap, Some("loopy_model_residency"))?;
+        let residency = device.new_residency_set_or_null(cap, Some("loopy_model_residency"));
         residency.add_buffers(backing_bufs.iter().map(|b| b.as_ref()));
         residency.add_buffers(extra_f32_bufs.iter().map(|b| b.as_ref()));
         residency.commit_and_pin();
@@ -1041,6 +1171,7 @@ impl ModelWeights {
                         ne2: pm.n_experts,
                         byte_size: gu_bytes,
                         packed_q4: None,
+                        q4q: Q4qRoute::Never,
                     };
                     let down_placeholder = QuantWeight {
                         view: stub_view,
@@ -1050,6 +1181,7 @@ impl ModelWeights {
                         ne2: pm.n_experts,
                         byte_size: down_bytes,
                         packed_q4: None,
+                        q4q: Q4qRoute::Never,
                     };
                     Some(MoeLayerWeights {
                         gate_inp_scale,
@@ -1162,12 +1294,13 @@ impl ModelWeights {
             });
         }
 
+        route_q6k_to_q4q(&mut layers);
         let mut all_bufs: Vec<Arc<MetalBuffer>> = pack_backing.buffers();
         for eb in &extra_backings {
             all_bufs.extend(eb.buffers());
         }
         all_bufs.extend(extra_f32_bufs.iter().cloned());
-        let residency = device.new_residency_set(all_bufs.len().max(4), Some("loopy_model_pack_residency"))?;
+        let residency = device.new_residency_set_or_null(all_bufs.len().max(4), Some("loopy_model_pack_residency"));
         residency.add_buffers(all_bufs.iter().map(|b| b.as_ref()));
         residency.commit_and_pin();
         device.attach_residency_set(&residency);
@@ -1227,6 +1360,33 @@ impl ModelWeights {
 
     pub fn lm_head(&self) -> &QuantWeight {
         self.output_weight.as_ref().unwrap_or(&self.token_embd)
+    }
+
+    /// True when a layer matrix runs on the Qwen4 quant kernels.
+    pub fn uses_q4q(&self) -> bool {
+        self.layers.iter().any(|l| {
+            [Some(&l.attn_q), l.attn_k.as_ref(), l.attn_v.as_ref(), Some(&l.attn_output)]
+                .into_iter()
+                .flatten()
+                .chain([&l.ffn_gate, &l.ffn_up, &l.ffn_down])
+                .any(|w| w.q4q != Q4qRoute::Never)
+        })
+    }
+
+    /// True when a dense layer matrix has a type only the Qwen4 quant kernels decode.
+    pub fn iq_dense(&self) -> bool {
+        self.layers.iter().any(|l| {
+            [Some(&l.attn_q), l.attn_k.as_ref(), l.attn_v.as_ref(), Some(&l.attn_output)]
+                .into_iter()
+                .flatten()
+                .chain([&l.ffn_gate, &l.ffn_up, &l.ffn_down])
+                .any(|w| w.q4q == Q4qRoute::Always)
+        })
+    }
+
+    /// True when the MoE experts have an IQ type and run on the Inkling 2 kernels.
+    pub fn iq_experts(&self) -> bool {
+        has_iq_experts(&self.layers)
     }
 
     pub fn pinned_bytes(&self) -> u64 {
@@ -1450,7 +1610,7 @@ impl AssistantWeights {
 
         let backing_bufs = backing.buffers();
         let cap = (backing_bufs.len() + extra_f32_bufs.len()).max(4);
-        let residency = device.new_residency_set(cap, Some("loopy_assistant_residency"))?;
+        let residency = device.new_residency_set_or_null(cap, Some("loopy_assistant_residency"));
         residency.add_buffers(backing_bufs.iter().map(|b| b.as_ref()));
         residency.add_buffers(extra_f32_bufs.iter().map(|b| b.as_ref()));
         residency.commit_and_pin();
@@ -1620,7 +1780,7 @@ impl AssistantWeights {
 
         let new_res = self
             .device
-            .new_residency_set(live_bufs.len().max(4), Some("loopy_assistant_residency"))?;
+            .new_residency_set_or_null(live_bufs.len().max(4), Some("loopy_assistant_residency"));
         new_res.add_buffers(live_bufs.iter().map(|b| b.as_ref()));
         new_res.commit_and_pin();
         self.residency.end_residency();
@@ -1835,6 +1995,7 @@ fn load_gguf_raw_slice_weight(
         ne2: info.dims[2] as usize,
         byte_size: info.byte_size,
         packed_q4: None,
+        q4q: Q4qRoute::of(qtype),
     })
 }
 
@@ -1967,6 +2128,7 @@ fn load_pack_quant_weight(
                         n_cols,
                         byte_size,
                     }),
+                    q4q: Q4qRoute::Never,
                 });
             }
             PackedLayout::RouterF16 {
@@ -1984,6 +2146,7 @@ fn load_pack_quant_weight(
                     ne2: 1,
                     byte_size,
                     packed_q4: None,
+                    q4q: Q4qRoute::Never,
                 });
             }
             PackedLayout::Raw {
@@ -2003,6 +2166,7 @@ fn load_pack_quant_weight(
                     ne2: dims[2] as usize,
                     byte_size,
                     packed_q4: None,
+                    q4q: Q4qRoute::of(qtype),
                 });
             }
             PackedLayout::LoopyQ6_K { .. }
@@ -2063,6 +2227,7 @@ fn load_quant_weight(
         ne2: info.dims[2] as usize,
         byte_size: info.byte_size,
         packed_q4: None,
+        q4q: Q4qRoute::of(qtype),
     })
 }
 

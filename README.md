@@ -117,12 +117,12 @@ Both engines run the same `dspark-Inkling-2-Mini-Q8_0.gguf` drafter with at most
 
 | Metric | loopy | llama.cpp |
 | --- | ---: | ---: |
-| Single-user DSpark 4-prompt mean | `37.6 tok/s` | `14.1 tok/s` |
-| Plain decode 4-prompt mean | `31.9 tok/s` | `7.6 tok/s` |
+| Single-user DSpark 4-prompt mean | `39.8 tok/s` | `14.1 tok/s` |
+| Plain decode 4-prompt mean | `33.6 tok/s` | `7.6 tok/s` |
 | `pp512` prefill | `350.3 tok/s` | `259.8 tok/s` |
-| `tg128` raw decode | `33.7 tok/s` | `9.1 tok/s` |
-| `batch8` aggregate decode | `70.3 tok/s` | `2.4 tok/s` (swapping) |
-| `batch16` aggregate decode | `80.8 tok/s` | not run |
+| `tg128` raw decode | `34.5 tok/s` | `9.1 tok/s` |
+| `batch8` aggregate decode | `75.9 tok/s` | `2.4 tok/s` (swapping) |
+| `batch16` aggregate decode | `87.3 tok/s` | not run |
 
 DSpark output equals plain loopy output on 2560/2560 tokens. Against the f64 CPU reference over all 128 tokens, loopy matches on `short_qa`, `long_context` and `story_gen` and leaves `code_refactor` at token 84, where the reference's top two logits differ by 0.03. llama.cpp leaves the reference on all 4 prompts.
 

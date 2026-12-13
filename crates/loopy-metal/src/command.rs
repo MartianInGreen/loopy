@@ -84,7 +84,9 @@ impl<'a> CommandBatch<'a> {
     pub fn add_residency_set(&mut self, set: &'a ResidencySet) {
         self.extra_residency = Some(set);
         if let Some(ref cb) = self.cb {
-            cb.useResidencySet(set.raw());
+            if let Some(raw) = set.raw() {
+                cb.useResidencySet(raw);
+            }
         }
     }
 
@@ -138,7 +140,9 @@ impl<'a> CommandBatch<'a> {
             cb.setLabel(Some(&s));
         }
         if let Some(rs) = residency_set {
-            cb.useResidencySet(rs.raw());
+            if let Some(raw) = rs.raw() {
+                cb.useResidencySet(raw);
+            }
         }
         let enc = if concurrent {
             cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
@@ -303,7 +307,9 @@ impl<'a> CommandBatch<'a> {
             self.concurrent,
         )?;
         if let Some(extra) = self.extra_residency {
-            cb.useResidencySet(extra.raw());
+            if let Some(raw) = extra.raw() {
+                cb.useResidencySet(raw);
+            }
         }
         self.cb = Some(cb);
         self.enc = Some(enc);
@@ -332,7 +338,9 @@ impl<'a> CommandBatch<'a> {
         }
         let (cb, enc) = Self::new_cb_and_encoder(self.device, self.residency_set, Some(label), self.concurrent)?;
         if let Some(extra) = self.extra_residency {
-            cb.useResidencySet(extra.raw());
+            if let Some(raw) = extra.raw() {
+                cb.useResidencySet(raw);
+            }
         }
         self.cb = Some(cb);
         self.enc = Some(enc);

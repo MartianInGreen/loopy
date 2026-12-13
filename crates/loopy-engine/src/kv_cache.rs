@@ -171,7 +171,7 @@ impl KvCache {
 
     fn build_residency(device: &MetalDevice, layers: &[Option<LayerKv>]) -> Result<ResidencySet> {
         let count = layers.iter().flatten().count() * 2;
-        let rs = device.new_residency_set(count.max(4), Some("loopy_kv_residency"))?;
+        let rs = device.new_residency_set_or_null(count.max(4), Some("loopy_kv_residency"));
         for lkv in layers.iter().flatten() {
             rs.add_buffer(&lkv.k_buf);
             rs.add_buffer(&lkv.v_buf);
@@ -460,7 +460,7 @@ impl BatchedKvCache {
             }
         }
 
-        let residency = device.new_residency_set(unique_bufs.max(2), Some("loopy_batch_kv"))?;
+        let residency = device.new_residency_set_or_null(unique_bufs.max(2), Some("loopy_batch_kv"));
         for lkv in layers.iter().flatten() {
             residency.add_buffers([&*lkv.k_buf, &*lkv.v_buf]);
         }
@@ -606,7 +606,7 @@ impl BatchedKvCache {
         let count = self.layers.iter().flatten().count() * 2;
         let new_residency = self
             .device
-            .new_residency_set(count.max(2), Some("loopy_batch_kv"))?;
+            .new_residency_set_or_null(count.max(2), Some("loopy_batch_kv"));
         for lkv in self.layers.iter().flatten() {
             new_residency.add_buffers([&*lkv.k_buf, &*lkv.v_buf]);
         }

@@ -50,6 +50,8 @@ fn to_ggml(ty: QuantType) -> GgmlType {
         QuantType::IQ3XXS => GgmlType::IQ3_XXS,
         QuantType::IQ4NL => GgmlType::IQ4_NL,
         QuantType::IQ2S => GgmlType::IQ2_S,
+        QuantType::IQ3S => GgmlType::IQ3_S,
+        QuantType::IQ4XS => GgmlType::IQ4_XS,
         QuantType::NVFP4 => GgmlType::NVFP4,
         QuantType::Q2K => GgmlType::Q2_K,
         QuantType::Q3K => GgmlType::Q3_K,
@@ -732,6 +734,188 @@ fn test_attention_decode_split_and_prefill_flash() {
         let err = max_abs_diff(&got, &expected);
         assert!(err < 1e-3, "attn case is_swa={is_swa} n_tok={n_tok} n_splits={n_splits} err={err}");
     }
+}
+
+/// CPU reference for prefill attention. Q is scaled and rounded to half first, as the kernels do.
+#[allow(clippy::too_many_arguments)]
+fn attn_prefill_reference(
+    is_swa: bool,
+    p: &AttnParams,
+    q_f: &[f32],
+    k_rt: &[f32],
+    v_rt: &[f32],
+) -> Vec<f32> {
+    let (n_q, n_kv, hd) = (p.n_q_heads as usize, p.n_kv_heads as usize, p.head_dim as usize);
+    let gqa = n_q / n_kv;
+    let mut expected = vec![0.0f32; p.n_tok as usize * n_q * hd];
+    for t in 0..p.n_tok as usize {
+        let q_pos = p.start_pos as usize + t;
+        let k_end = if p.kv_valid_len > 0 { (q_pos + 1).min(p.kv_valid_len as usize) } else { q_pos + 1 };
+        let k_start = if is_swa && q_pos >= p.window_size as usize { q_pos - p.window_size as usize + 1 } else { 0 };
+        for h in 0..n_q {
+            let kv_h = h / gqa;
+            let qh: Vec<f64> = q_f[(t * n_q + h) * hd..][..hd]
+                .iter()
+                .map(|&v| f16::from_f32(v * p.scale).to_f32() as f64)
+                .collect();
+            let slot_of = |pos: usize| if is_swa { pos % p.kv_capacity as usize } else { pos };
+            let scores: Vec<f64> = (k_start..k_end)
+                .map(|pos| {
+                    let kh = &k_rt[(slot_of(pos) * n_kv + kv_h) * hd..][..hd];
+                    qh.iter().zip(kh).map(|(a, &b)| a * b as f64).sum()
+                })
+                .collect();
+            let m = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let w: Vec<f64> = scores.iter().map(|s| (s - m).exp()).collect();
+            let l: f64 = w.iter().sum();
+            let out_h = &mut expected[(t * n_q + h) * hd..][..hd];
+            let mut acc = vec![0.0f64; hd];
+            for (si, pos) in (k_start..k_end).enumerate() {
+                let vh = &v_rt[(slot_of(pos) * n_kv + kv_h) * hd..][..hd];
+                for d in 0..hd {
+                    acc[d] += w[si] * vh[d] as f64;
+                }
+            }
+            for d in 0..hd {
+                out_h[d] = if l > 0.0 { (acc[d] / l) as f32 } else { 0.0 };
+            }
+        }
+    }
+    expected
+}
+
+/// The wide prefill kernels against the CPU reference: ring wrap, a window shorter and
+/// longer than a key block, a ragged last threadgroup, kv_valid_len, and a score scale large
+/// enough that the running reference moves and the output rescale runs.
+#[test]
+fn test_attention_prefill_wide() {
+    let (dev, _cache, kernels) = setup();
+    // (is_swa, n_q, n_kv, hd, n_tok, start_pos, kv_cap, window, kv_valid_len, scale)
+    let cases = [
+        (true, 16u32, 8u32, 256u32, 75u32, 128u32, 128u32, 32u32, 0u32, 1.0f32),
+        (true, 16, 8, 256, 70, 0, 201, 96, 0, 1.0),
+        (true, 16, 8, 256, 93, 301, 203, 150, 0, 14.0),
+        (true, 16, 8, 256, 150, 3, 264, 40, 0, 14.0),
+        (true, 16, 8, 256, 80, 20, 104, 48, 37, 14.0),
+        (false, 16, 2, 512, 66, 0, 96, 1024, 0, 1.0),
+        (false, 16, 2, 512, 131, 77, 209, 1024, 0, 9.0),
+        (false, 16, 2, 512, 70, 20, 96, 1024, 37, 9.0),
+    ];
+    for (is_swa, n_q, n_kv, hd, n_tok, start_pos, kv_cap, win, kv_valid_len, scale) in cases {
+        let q_elems = (n_tok * n_q * hd) as usize;
+        let kv_elems = (kv_cap * n_kv * hd) as usize;
+        let q_f = lcg_vec(151 + start_pos as u64, q_elems, 0.4);
+        let k_h: Vec<f16> = lcg_vec(152 + start_pos as u64, kv_elems, 0.4).iter().map(|&v| f16::from_f32(v)).collect();
+        let v_h: Vec<f16> = lcg_vec(153 + start_pos as u64, kv_elems, 0.4).iter().map(|&v| f16::from_f32(v)).collect();
+        let k_rt: Vec<f32> = k_h.iter().map(|&v| v.to_f32()).collect();
+        let v_rt: Vec<f32> = v_h.iter().map(|&v| v.to_f32()).collect();
+        let q_b = dev.alloc_shared_init(&q_f, None).unwrap();
+        let kc_b = dev.alloc_shared_init(&k_h, None).unwrap();
+        let vc_b = dev.alloc_shared_init(&v_h, None).unwrap();
+        let out_b = dev.alloc_shared_zeroed(q_elems * 4, None).unwrap();
+        let part_o = dev.alloc_shared_zeroed(q_elems * 4, None).unwrap();
+        let part_ml = dev.alloc_shared_zeroed((n_tok * n_q * 2) as usize * 4, None).unwrap();
+        let params = AttnParams {
+            n_tok,
+            n_q_heads: n_q,
+            n_kv_heads: n_kv,
+            head_dim: hd,
+            start_pos,
+            kv_capacity: kv_cap,
+            window_size: win,
+            n_splits: 1,
+            scale,
+            kv_valid_len,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+        kernels
+            .attention_forward(&cmd, is_swa, &q_b.full_view(), &kc_b.full_view(), &vc_b.full_view(), &out_b.full_view(), &part_o, &part_ml, params)
+            .unwrap();
+        cmd.commit_and_wait().unwrap();
+        let got = out_b.read_vec::<f32>(q_elems);
+        let expected = attn_prefill_reference(is_swa, &params, &q_f, &k_rt, &v_rt);
+        let err = max_abs_diff(&got, &expected);
+        assert!(err < 1e-3, "wide attn swa={is_swa} hd={hd} n_tok={n_tok} start={start_pos} scale={scale} err={err}");
+    }
+}
+
+/// Prefill attention at the Gemma 4 26B-A4B shapes, one 512-token window deep in a 2048-token
+/// prompt (LOOPY_G26_BENCH=1). Prints time and TFLOPS over the keys each row attends to.
+#[test]
+fn bench_attn_prefill_26b() {
+    if std::env::var("LOOPY_G26_BENCH").is_err() {
+        eprintln!("set LOOPY_G26_BENCH=1 to run");
+        return;
+    }
+    let (dev, _cache, kernels) = setup();
+    let cases = [
+        ("swa 16:8 hd256 win1024", true, 16u32, 8u32, 256u32, 1536u32, 1536u32, 1024u32),
+        ("full 16:2 hd512", false, 16, 2, 512, 1536, 2304, 1024),
+        ("swa first window", true, 16, 8, 256, 0, 1536, 1024),
+        ("full first window", false, 16, 2, 512, 0, 2304, 1024),
+    ];
+    for (name, is_swa, n_q, n_kv, hd, start_pos, kv_cap, win) in cases {
+        let n_tok = 512u32;
+        let q_elems = (n_tok * n_q * hd) as usize;
+        let kv_elems = (kv_cap * n_kv * hd) as usize;
+        let q_f = lcg_vec(7, q_elems, 0.4);
+        let k_h: Vec<f16> = lcg_vec(8, kv_elems, 0.4).iter().map(|&v| f16::from_f32(v)).collect();
+        let v_h: Vec<f16> = lcg_vec(9, kv_elems, 0.4).iter().map(|&v| f16::from_f32(v)).collect();
+        let q_b = dev.alloc_shared_init(&q_f, None).unwrap();
+        let kc_b = dev.alloc_shared_init(&k_h, None).unwrap();
+        let vc_b = dev.alloc_shared_init(&v_h, None).unwrap();
+        let part_o = dev.alloc_shared_zeroed(q_elems * 4, None).unwrap();
+        let part_ml = dev.alloc_shared_zeroed((n_tok * n_q * 2) as usize * 4, None).unwrap();
+        let mut keys = 0u64;
+        for t in 0..n_tok {
+            let q_pos = start_pos + t;
+            let k_start = if is_swa && q_pos >= win { q_pos - win + 1 } else { 0 };
+            keys += (q_pos + 1 - k_start) as u64;
+        }
+        let flops = 4.0 * keys as f64 * n_q as f64 * hd as f64;
+        let mut base: Option<Vec<f32>> = None;
+        for wide in ["0", "1"] {
+            std::env::set_var("LOOPY_ATTN_WIDE", wide);
+            let out_b = dev.alloc_shared_zeroed(q_elems * 4, None).unwrap();
+            let params = AttnParams {
+                n_tok,
+                n_q_heads: n_q,
+                n_kv_heads: n_kv,
+                head_dim: hd,
+                start_pos,
+                kv_capacity: kv_cap,
+                window_size: win,
+                n_splits: 1,
+                scale: 6.0,
+                kv_valid_len: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let iters = 5;
+                let cmd = CommandBatch::begin(&dev, None, None).unwrap();
+                for _ in 0..iters {
+                    kernels
+                        .attention_forward(&cmd, is_swa, &q_b.full_view(), &kc_b.full_view(), &vc_b.full_view(), &out_b.full_view(), &part_o, &part_ml, params)
+                        .unwrap();
+                    cmd.memory_barrier_buffers();
+                }
+                let t0 = std::time::Instant::now();
+                cmd.commit_and_wait().unwrap();
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+            }
+            let got = out_b.read_vec::<f32>(q_elems);
+            let diff = base.as_ref().map(|b| max_abs_diff(b, &got)).unwrap_or(0.0);
+            if base.is_none() {
+                base = Some(got);
+            }
+            eprintln!("{name:<26} wide={wide} {best:8.3} ms  {:6.2} TFLOPS  diff_vs_narrow {diff:.2e}", flops / best / 1e9);
+        }
+    }
+    std::env::remove_var("LOOPY_ATTN_WIDE");
 }
 
 #[test]
@@ -1972,6 +2156,10 @@ fn test_ntok_verify_and_large_moe_optimizations() {
     for (is_swa, head_dim, n_qh, n_kvh, window, kv_cap, start_pos, n_tok) in [
         (true, 256usize, 4usize, 2usize, 12usize, 24usize, 18usize, 10usize),
         (false, 512usize, 4, 1, 0, 32, 0, 10),
+        // Long enough for the MMA kernels, with a last tile that is partly empty.
+        (true, 256, 4, 2, 40, 128, 30, 70),
+        (false, 256, 4, 2, 0, 128, 5, 70),
+        (false, 512, 8, 1, 0, 128, 3, 70),
     ] {
         let total_kv_len = start_pos + n_tok;
         let k_all: Vec<f16> = lcg_vec(901 + head_dim as u64, total_kv_len * n_kvh * head_dim, 0.5)

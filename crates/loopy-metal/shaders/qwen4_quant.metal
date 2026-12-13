@@ -17,12 +17,15 @@
 
 #define Q4T_F32    0u
 #define Q4T_Q4_0   2u
+#define Q4T_Q3K   11u
 #define Q4T_Q4K   12u
 #define Q4T_Q5K   13u
 #define Q4T_Q6K   14u
 #define Q4T_IQ2XS 17u
 #define Q4T_IQ3XXS 18u
+#define Q4T_IQ3S  21u
 #define Q4T_IQ2S  22u
+#define Q4T_IQ4XS 23u
 #define Q4T_BF16  30u
 
 // Rows per half of hc_down (host: HC_DOWN_R). Per-row arithmetic does not depend on it.
@@ -44,12 +47,15 @@
     switch (QTV) {                                      \
         case Q4T_F32:    { MACRO(Q4T_F32); } break;     \
         case Q4T_Q4_0:   { MACRO(Q4T_Q4_0); } break;    \
+        case Q4T_Q3K:    { MACRO(Q4T_Q3K); } break;     \
         case Q4T_Q4K:    { MACRO(Q4T_Q4K); } break;     \
         case Q4T_Q5K:    { MACRO(Q4T_Q5K); } break;     \
         case Q4T_Q6K:    { MACRO(Q4T_Q6K); } break;     \
         case Q4T_IQ2XS:  { MACRO(Q4T_IQ2XS); } break;   \
         case Q4T_IQ3XXS: { MACRO(Q4T_IQ3XXS); } break;  \
         case Q4T_IQ2S:   { MACRO(Q4T_IQ2S); } break;    \
+        case Q4T_IQ3S:   { MACRO(Q4T_IQ3S); } break;    \
+        case Q4T_IQ4XS:  { MACRO(Q4T_IQ4XS); } break;   \
         case Q4T_BF16:   { MACRO(Q4T_BF16); } break;    \
         default: break;                                 \
     }
@@ -487,12 +493,87 @@ constant uint q4q_iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
+// IQ3_S grid (ggml iq3s_grid): four odd magnitudes in 1..15, one per byte.
+constant uint q4q_iq3s_grid[512] = {
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
+};
+
+// IQ4_NL / IQ4_XS non-linear values (ggml kvalues_iq4nl).
+constant float q4q_kv_iq4nl[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f,
+};
+
 // ============================================================================
 // Small helpers
 // ============================================================================
 
 inline uint q4q_grid_words(uint qt) {
-    return qt == Q4T_IQ2XS ? 1024u : (qt == Q4T_IQ2S ? 2048u : (qt == Q4T_IQ3XXS ? 256u : 0u));
+    return qt == Q4T_IQ2XS ? 1024u
+         : (qt == Q4T_IQ2S ? 2048u : (qt == Q4T_IQ3XXS ? 256u : (qt == Q4T_IQ3S ? 512u : 0u)));
 }
 
 // Copy the IQ grid of `qt` into threadgroup memory. Every thread of the threadgroup must call it
@@ -504,6 +585,8 @@ inline void q4q_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
         for (uint i = tid; i < 2048u; i += nthr) g[i] = q4q_iq2s_grid[i];
     } else if (qt == Q4T_IQ3XXS) {
         for (uint i = tid; i < 256u; i += nthr) g[i] = q4q_iq3xxs_grid[i];
+    } else if (qt == Q4T_IQ3S) {
+        for (uint i = tid; i < 512u; i += nthr) g[i] = q4q_iq3s_grid[i];
     }
     if (q4q_grid_words(qt) != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -512,7 +595,8 @@ inline void q4q_load_grid(uint qt, threadgroup uint* g, uint tid, uint nthr) {
 
 // The IQ grid of `qt` read straight from constant memory (no threadgroup copy).
 inline constant uint* q4q_cgrid(uint qt) {
-    return qt == Q4T_IQ2S ? q4q_iq2s_grid : (qt == Q4T_IQ3XXS ? q4q_iq3xxs_grid : q4q_iq2xs_grid);
+    return qt == Q4T_IQ2S ? q4q_iq2s_grid
+         : (qt == Q4T_IQ3XXS ? q4q_iq3xxs_grid : (qt == Q4T_IQ3S ? q4q_iq3s_grid : q4q_iq2xs_grid));
 }
 
 // The IQ grid of `qt` from a device-memory copy (`dev_grid`: iq2xs[1024], iq2s[2048], iq3xxs[256]).
@@ -554,6 +638,151 @@ inline float4 q4q_bytes4(uint v) {
 
 inline float4 q4q_signed4(float4 a, uint sgn) {
     return select(a, -a, bool4((sgn & 1u) != 0u, (sgn & 2u) != 0u, (sgn & 4u) != 0u, (sgn & 8u) != 0u));
+}
+
+// Half-float grid tables in threadgroup memory, for q4q_gemv_multi and q4q_mma. On an M4 Pro a
+// byte to float conversion per weight was about 40% of the IQ3_XXS GEMV time and the float sign
+// select another 20%. A half to float conversion and a half select cost far less, and float
+// tables are slower than either (16-byte threadgroup loads). Grid values are small integers, so
+// the half path gives the same floats as the uint path and results keep their bits.
+// Entry w is the 4 bytes of word w of the uint grid as a half4.
+struct Q4qHGrid {
+    threadgroup const half4* h;
+    // IQ2 only: entry i holds the 16-bit code of grid entry i (see q4q_load_hgrid).
+    threadgroup const ushort* c;
+};
+
+inline half4 q4q_hbytes4(uint v) {
+    return half4(half(v & 0xFFu), half((v >> 8) & 0xFFu), half((v >> 16) & 0xFFu), half(v >> 24));
+}
+
+inline half4 q4q_hsel4(half4 a, uint sgn) {
+    return select(a, -a, bool4((sgn & 1u) != 0u, (sgn & 2u) != 0u, (sgn & 4u) != 0u, (sgn & 8u) != 0u));
+}
+
+inline float4 q4q_hsigned4(half4 a, uint sgn) {
+    return float4(q4q_hsel4(a, sgn));
+}
+
+// 2-bit level indices of the 4 bytes of an IQ2 grid word (8, 25 or 43, so byte >> 4 is 0, 1, 2)
+// packed into one byte.
+inline uint q4q_iq2_code4(uint g) {
+    uint c = (g >> 4) & 0x03030303u;
+    return (c & 3u) | ((c >> 6) & 0x0Cu) | ((c >> 12) & 0x30u) | ((c >> 18) & 0xC0u);
+}
+
+// Fill the half table of `qt`. Every thread of the threadgroup must call it (it ends with a
+// barrier when the type has a table). IQ3_S takes 8 bytes per uint grid word and IQ3_XXS 16. A
+// table of 8 bytes per word for IQ2_S would be 16 KB, and a table that large slows every lookup (the IQ3_XXS GEMV
+// loses 41% with its 2 KB table spread over 16 KB). The IQ2 grids only hold the bytes 8, 25 and
+// 43, so their table has two levels: `c` maps a grid entry to two bytes of four 2-bit level
+// indices, and `h` maps such a byte to its four values. 3 KB for IQ2_XS, 4 KB for IQ2_S.
+inline Q4qHGrid q4q_load_hgrid(uint qt, threadgroup uint* gu, uint tid, uint nthr) {
+    threadgroup half4* h = (threadgroup half4*)gu;
+    threadgroup ushort* c = (threadgroup ushort*)(gu + 512u);
+    if (qt == Q4T_IQ2XS || qt == Q4T_IQ2S) {
+        const half lv[4] = {8.0h, 25.0h, 43.0h, 0.0h};
+        for (uint i = tid; i < 256u; i += nthr) {
+            h[i] = half4(lv[i & 3u], lv[(i >> 2) & 3u], lv[(i >> 4) & 3u], lv[i >> 6]);
+        }
+        uint n = qt == Q4T_IQ2XS ? 512u : 1024u;
+        for (uint i = tid; i < n; i += nthr) {
+            uint g0 = qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i] : q4q_iq2s_grid[2u * i];
+            uint g1 = qt == Q4T_IQ2XS ? q4q_iq2xs_grid[2u * i + 1u] : q4q_iq2s_grid[2u * i + 1u];
+            c[i] = ushort(q4q_iq2_code4(g0) | (q4q_iq2_code4(g1) << 8));
+        }
+    } else if (qt == Q4T_IQ3XXS) {
+        // One entry per 16 bytes (q4q_g4x).
+        for (uint i = tid; i < 256u; i += nthr) h[2u * i] = q4q_hbytes4(q4q_iq3xxs_grid[i]);
+    } else if (qt == Q4T_IQ3S) {
+        for (uint i = tid; i < 512u; i += nthr) h[i] = q4q_hbytes4(q4q_iq3s_grid[i]);
+    } else if (qt == Q4T_Q3K) {
+        // Entry i: the four 2-bit fields of byte i, minus 4 (q4q_q3k_vals).
+        for (uint i = tid; i < 256u; i += nthr) {
+            h[i] = half4(half(i & 3u), half((i >> 2) & 3u), half((i >> 4) & 3u), half(i >> 6)) - 4.0h;
+        }
+    }
+    if (q4q_grid_words(qt) != 0u || qt == Q4T_Q3K) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    Q4qHGrid g;
+    g.h = h;
+    g.c = c;
+    return g;
+}
+
+// 4 signed IQ3 grid values: grid entry i with the low 4 bits of sgn.
+template <typename GP>
+inline float4 q4q_g4(GP grid, uint i, uint sgn) {
+    return q4q_signed4(q4q_bytes4(grid[i]), sgn);
+}
+
+inline float4 q4q_g4(Q4qHGrid grid, uint i, uint sgn) {
+    return q4q_hsigned4(grid.h[i], sgn);
+}
+
+// q4q_g4 for IQ3_XXS. Its half table has one entry per 16 bytes: on an M4 Pro the GEMV of the
+// Gemma 4 31B gate and up matrices takes 495 us with that spacing and 521 us with 8 bytes
+// (16 KB of table costs 735 us, and the other types gain nothing from the wider spacing).
+template <typename GP>
+inline float4 q4q_g4x(GP grid, uint i, uint sgn) {
+    return q4q_g4(grid, i, sgn);
+}
+
+inline float4 q4q_g4x(Q4qHGrid grid, uint i, uint sgn) {
+    return q4q_hsigned4(grid.h[2u * i], sgn);
+}
+
+// 8 signed IQ2 grid values: grid entry i with the 8 bits of sgn.
+template <typename GP>
+inline void q4q_g8(GP grid, uint i, uint sgn, thread float4& a, thread float4& b) {
+    uint2 g = q4q_grid_ld2(grid, i);
+    a = q4q_signed4(q4q_bytes4(g.x), sgn);
+    b = q4q_signed4(q4q_bytes4(g.y), sgn >> 4);
+}
+
+inline void q4q_g8(Q4qHGrid grid, uint i, uint sgn, thread float4& a, thread float4& b) {
+    uint code = grid.c[i];
+    a = q4q_hsigned4(grid.h[code & 0xFFu], sgn);
+    b = q4q_hsigned4(grid.h[code >> 8], sgn >> 4);
+}
+
+// Q3_K values of a lane slice: q[j] holds the weights whose low bits sit at bit 2j of the 4 bytes
+// of qv and whose high bit is bit j + sh of the 4 bytes of hm. Values are (low | high << 2) - 4.
+template <typename GP>
+inline void q4q_q3k_vals(GP grid, uint qv, uint hm, uint sh, thread float4* q) {
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+        uint lo = (qv >> (2u * j)) & 0x03030303u;
+        uint hb = (hm >> (sh + j)) & 0x01010101u;
+        q[j] = q4q_bytes4(lo | (hb << 2)) - 4.0f;
+    }
+}
+
+// The same values from the half table of q4q_load_hgrid: one entry per byte of qv gives its
+// four fields, and the high bit adds 4.
+inline void q4q_q3k_vals(Q4qHGrid grid, uint qv, uint hm, uint sh, thread float4* q) {
+    half4 t0 = grid.h[qv & 0xFFu], t1 = grid.h[(qv >> 8) & 0xFFu];
+    half4 t2 = grid.h[(qv >> 16) & 0xFFu], t3 = grid.h[qv >> 24];
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+        uint hb = hm >> (sh + j);
+        half4 lo = half4(t0[j], t1[j], t2[j], t3[j]);
+        bool4 hi = bool4((hb & 1u) != 0u, (hb & 0x100u) != 0u, (hb & 0x10000u) != 0u, (hb & 0x1000000u) != 0u);
+        q[j] = float4(select(lo, lo + 4.0h, hi));
+    }
+}
+
+// The 4 IQ4 values of the low nibbles of the 4 bytes of v.
+inline float4 q4q_kv4(uint v) {
+    return float4(q4q_kv_iq4nl[v & 15u], q4q_kv_iq4nl[(v >> 8) & 15u],
+                  q4q_kv_iq4nl[(v >> 16) & 15u], q4q_kv_iq4nl[(v >> 24) & 15u]);
+}
+
+// Q3_K 6-bit scale k (0..15) from the 12 packed scale bytes (s0, s1, s2 = bytes 0..3, 4..7, 8..11).
+inline uint q4q_q3k_scale(uint s0, uint s1, uint s2, uint k) {
+    uint b = 8u * (k & 3u), wd = k >> 2;
+    uint lo = (((wd & 1u) != 0u ? s1 : s0) >> (b + 4u * (wd >> 1))) & 0x0Fu;
+    uint hi = (s2 >> (b + 2u * wd)) & 3u;
+    return lo | (hi << 4);
 }
 
 inline float q4q_sigmoid(float x) {
@@ -622,6 +851,9 @@ inline uint q4q_bb() {
          : QT == Q4T_IQ2XS ? 74u
          : QT == Q4T_IQ2S ? 82u
          : QT == Q4T_IQ3XXS ? 98u
+         : QT == Q4T_IQ3S ? 110u
+         : QT == Q4T_IQ4XS ? 136u
+         : QT == Q4T_Q3K ? 110u
          : QT == Q4T_Q4_0 ? 144u
          : QT == Q4T_BF16 ? 512u
          : 1024u;
@@ -641,7 +873,7 @@ struct Q4qW {
 
 template <uint QT>
 inline void q4q_offsets(uint sub, thread uint* off) {
-    if (QT == Q4T_Q6K) {
+    if (QT == Q4T_Q6K || QT == Q4T_Q3K) {
         uint h = sub >> 3, lg = sub & 7u;
         uint b = h * 128u + lg * 4u;
         off[0] = b; off[1] = b + 32u; off[2] = b + 64u; off[3] = b + 96u;
@@ -750,13 +982,8 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         uint sc = blk[66u + ib];
         uint scn = hh != 0u ? (sc >> 4) : (sc & 0x0Fu);
         float s = d * (0.5f + float(scn)) * 0.25f;
-        uint2 g0 = q4q_grid_ld2(grid, q0 & 511u);
-        uint2 g1 = q4q_grid_ld2(grid, q1 & 511u);
-        uint s0 = q4q_sign8(q0 >> 9), s1 = q4q_sign8(q1 >> 9);
-        w.q[0] = q4q_signed4(q4q_bytes4(g0.x), s0);
-        w.q[1] = q4q_signed4(q4q_bytes4(g0.y), s0 >> 4);
-        w.q[2] = q4q_signed4(q4q_bytes4(g1.x), s1);
-        w.q[3] = q4q_signed4(q4q_bytes4(g1.y), s1 >> 4);
+        q4q_g8(grid, q0 & 511u, q4q_sign8(q0 >> 9), w.q[0], w.q[1]);
+        q4q_g8(grid, q1 & 511u, q4q_sign8(q1 >> 9), w.q[2], w.q[3]);
         w.s[0] = s;
     } else if (QT == Q4T_IQ2S) {
         uint ib = sub >> 1, hh = sub & 1u;
@@ -772,12 +999,8 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         float s = d * (0.5f + float(scn)) * 0.25f;
         uint ia = qa | ((qh << (8u - 2u * l0)) & 0x300u);
         uint ibx = qb | ((qh << (6u - 2u * l0)) & 0x300u);
-        uint2 ga = q4q_grid_ld2(grid, ia);
-        uint2 gb = q4q_grid_ld2(grid, ibx);
-        w.q[0] = q4q_signed4(q4q_bytes4(ga.x), sa);
-        w.q[1] = q4q_signed4(q4q_bytes4(ga.y), sa >> 4);
-        w.q[2] = q4q_signed4(q4q_bytes4(gb.x), sb);
-        w.q[3] = q4q_signed4(q4q_bytes4(gb.y), sb >> 4);
+        q4q_g8(grid, ia, sa, w.q[0], w.q[1]);
+        q4q_g8(grid, ibx, sb, w.q[2], w.q[3]);
         w.s[0] = s;
     } else if (QT == Q4T_IQ3XXS) {
         uint ib = sub >> 1, hh = sub & 1u;
@@ -789,11 +1012,54 @@ inline void q4q_decode(device const uchar* blk, uint sub, GP grid, thread Q4qW& 
         uint l0 = 2u * hh;
         uint sa = q4q_sign8((aux >> (7u * l0)) & 127u);
         uint sb = q4q_sign8((aux >> (7u * l0 + 7u)) & 127u);
-        w.q[0] = q4q_signed4(q4q_bytes4(grid[q01 & 0xFFu]), sa);
-        w.q[1] = q4q_signed4(q4q_bytes4(grid[q01 >> 8]), sa >> 4);
-        w.q[2] = q4q_signed4(q4q_bytes4(grid[q23 & 0xFFu]), sb);
-        w.q[3] = q4q_signed4(q4q_bytes4(grid[q23 >> 8]), sb >> 4);
+        w.q[0] = q4q_g4x(grid, q01 & 0xFFu, sa);
+        w.q[1] = q4q_g4x(grid, q01 >> 8, sa >> 4);
+        w.q[2] = q4q_g4x(grid, q23 & 0xFFu, sb);
+        w.q[3] = q4q_g4x(grid, q23 >> 8, sb >> 4);
         w.s[0] = s;
+    } else if (QT == Q4T_IQ3S) {
+        uint ib = sub >> 1, hh = sub & 1u;
+        float d = q4q_f16(blk);
+        uint qs4 = q4q_ld32(blk + 2u + 8u * ib + 4u * hh);
+        uint qh = blk[66u + ib];
+        uint sg = *(device const ushort*)(blk + 74u + 4u * ib + 2u * hh);
+        uint sc = blk[106u + (ib >> 1)];
+        uint scn = (ib & 1u) != 0u ? (sc >> 4) : (sc & 0x0Fu);
+        uint l0 = 2u * hh;
+        uint i0 = (qs4 & 0xFFu) | ((qh << (8u - 2u * l0)) & 256u);
+        uint i1 = ((qs4 >> 8) & 0xFFu) | ((qh << (7u - 2u * l0)) & 256u);
+        uint i2 = ((qs4 >> 16) & 0xFFu) | ((qh << (6u - 2u * l0)) & 256u);
+        uint i3 = (qs4 >> 24) | ((qh << (5u - 2u * l0)) & 256u);
+        uint sa = sg & 0xFFu, sb = sg >> 8;
+        w.q[0] = q4q_g4(grid, i0, sa);
+        w.q[1] = q4q_g4(grid, i1, sa >> 4);
+        w.q[2] = q4q_g4(grid, i2, sb);
+        w.q[3] = q4q_g4(grid, i3, sb >> 4);
+        w.s[0] = d * float(1u + 2u * scn);
+    } else if (QT == Q4T_IQ4XS) {
+        uint ib = sub >> 1, hh = sub & 1u;
+        float d = q4q_f16(blk);
+        uint sh16 = *(device const ushort*)(blk + 2u);
+        uint sl = blk[4u + (ib >> 1)];
+        uint ls = ((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((sh16 >> (2u * ib)) & 3u) << 4);
+        device const uchar* q = blk + 8u + 16u * ib;
+        uint sh = 4u * hh;
+        w.q[0] = q4q_kv4(q4q_ld32(q) >> sh);
+        w.q[1] = q4q_kv4(q4q_ld32(q + 4u) >> sh);
+        w.q[2] = q4q_kv4(q4q_ld32(q + 8u) >> sh);
+        w.q[3] = q4q_kv4(q4q_ld32(q + 12u) >> sh);
+        w.s[0] = d * float(int(ls) - 32);
+    } else if (QT == Q4T_Q3K) {
+        uint h = sub >> 3, lg = sub & 7u, is = lg >> 2;
+        float d = q4q_f16(blk + 108u);
+        uint hm = q4q_ld32(blk + lg * 4u);
+        uint qv = q4q_ld32(blk + 32u + h * 32u + lg * 4u);
+        uint s0 = q4q_ld32(blk + 96u), s1 = q4q_ld32(blk + 100u), s2 = q4q_ld32(blk + 104u);
+        q4q_q3k_vals(grid, qv, hm, h * 4u, w.q);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint sc = q4q_q3k_scale(s0, s1, s2, h * 8u + 2u * j + is);
+            w.s[j] = d * float(int(sc) - 32);
+        }
     } else if (QT == Q4T_Q4_0) {
         uint qb = sub >> 1, hh = sub & 1u;
         device const uchar* b = blk + qb * 18u;
@@ -900,7 +1166,7 @@ inline float q4q_partial(thread const Q4qW& w, float4 x0, float4 x1, float4 x2, 
         p = fma(-w.m[0], sl, p);
         p = fma(-w.m[2], sh, p);
         return p;
-    } else if (QT == Q4T_Q6K) {
+    } else if (QT == Q4T_Q6K || QT == Q4T_Q3K) {
         float p = w.s[0] * q4q_dot4(w.q[0], x0);
         p = fma(w.s[1], q4q_dot4(w.q[1], x1), p);
         p = fma(w.s[2], q4q_dot4(w.q[2], x2), p);
@@ -1113,7 +1379,7 @@ struct Q4qGemvParams {
     uint res_tok_stride; // 8192
     uint res_stream_stride; // 2048
     uint n_streams;      // 4
-    uint _pad0;
+    uint k_split;        // q4q_mmh: column chunks per output tile (0 or 1 = none)
     uint _pad1;
     uint _pad2;
 };
@@ -1146,13 +1412,12 @@ inline void q4q_hc_combine_store(
     q4q_hc_combine_store_w(res, wgt, t, row, y, res_tok_stride, res_stream_stride, n_streams);
 }
 
-template <uint QT, uint NT>
+template <uint QT, uint NT, uint R, typename GP>
 inline void q4q_gemv_body(
     device const uchar* w, device const float* x, device float* o, device const float* hc_li,
     constant Q4qGemvParams& p, Q4qMat m, uint ltg, uint sgid, uint lane,
-    threadgroup const uint* grid, threadgroup float* part)
+    GP grid, threadgroup float* part)
 {
-    const uint R = 2u;
     uint hid = sgid * 2u + (lane >> 4);
     uint sub = lane & 15u;
     uint ks = m.ks;
@@ -1237,18 +1502,1071 @@ kernel void q4q_gemv_multi(
     device const uchar* w = mi == 0u ? w0 : (mi == 1u ? w1 : (mi == 2u ? w2 : w3));
     device float* o = mi == 0u ? o0 : (mi == 1u ? o1 : (mi == 2u ? o2 : o3));
     uint ltg = tg - m.tg_begin;
-    q4q_load_grid(m.ty, grid, tid, 128u);
+    Q4qHGrid tgrid = q4q_load_hgrid(m.ty, grid, tid, 128u);
+    // FC_FP16_ACC: one token with FC_N_TOK (4, 8 or 16) rows per half instead of 2, so a lane
+    // loads x once per that many decoded rows.
 #define Q4Q_GEMV_CALL(Q)                                                                         \
-    if (FC_N_TOK == 1u) q4q_gemv_body<Q, 1u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
-    else if (FC_N_TOK == 2u) q4q_gemv_body<Q, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
-    else if (FC_N_TOK == 4u) q4q_gemv_body<Q, 4u>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part); \
-    else q4q_gemv_body<Q, Q4Q_NT>(w, x, o, hc_li, p, m, ltg, sgid, lane, grid, part);
+    if (FC_FP16_ACC && FC_N_TOK == 4u) q4q_gemv_body<Q, 1u, 4u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else if (FC_FP16_ACC && FC_N_TOK == 8u) q4q_gemv_body<Q, 1u, 8u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else if (FC_FP16_ACC) q4q_gemv_body<Q, 1u, 16u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else if (FC_N_TOK == 1u) q4q_gemv_body<Q, 1u, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else if (FC_N_TOK == 2u) q4q_gemv_body<Q, 2u, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else if (FC_N_TOK == 4u) q4q_gemv_body<Q, 4u, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part); \
+    else q4q_gemv_body<Q, Q4Q_NT, 2u>(w, x, o, hc_li, p, m, ltg, sgid, lane, tgrid, part);
     if (m.ty == FC_QUANT_TYPE) {
         Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_GEMV_CALL)
     } else {
         Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_GEMV_CALL)
     }
 #undef Q4Q_GEMV_CALL
+}
+
+// ============================================================================
+// GEMM on simdgroup matrices filled straight from registers, with no tile memory and no barrier
+// in the K loop. A simdgroup owns 8 * NR rows x 8 * RT tokens. Lane l holds elements (fm, fn)
+// and (fm, fn + 1) of every 8x8 matrix: for A that is row fm at K indices fn and fn + 1, for B
+// it is K index fm at tokens fn and fn + 1. One step covers 64 weights of a block, the 4 lane
+// slices 4 * (g & 3) .. + 3 of q4q_decode. A lane decodes its slice once for all tokens, and
+// MMA s of the step takes weights s and 8 + s of the slice. The simdgroups of a threadgroup
+// split the steps of the same rows, and the epilogue adds their sums in simdgroup order.
+// Token t has the same bits in any window and any tile of this kernel, but not the bits of
+// q4q_gemv_multi. With FC_FP16_ACC the A and B matrices hold halves (weights and inputs rounded
+// to f16, sums in f32), which is the precision of the prefill GEMM of llama.cpp.
+// Grid (sum of ceil(rows / (8 * NR)), ceil(n_tok / (8 * RT))), 32 * nsg threads per threadgroup.
+// FC_N_TOK = NR + 16 * RT. threadgroup(1) holds nsg * NR * RT * 64 floats.
+// ============================================================================
+
+inline uint q4q_mma_fm(uint l) { return ((l >> 2) & 4u) + ((l >> 1) & 3u); }
+inline uint q4q_mma_fn(uint l) { return ((l >> 2) & 2u) * 2u + (l & 1u) * 2u; }
+
+// The 16 weights of a decoded lane slice as values, v[i] at block offset off[i] of q4q_offsets.
+template <uint QT>
+inline void q4q_w16(thread const Q4qW& w, thread float4* v) {
+    _Pragma("clang loop unroll(full)") for (uint i = 0u; i < 4u; ++i) {
+        if (QT == Q4T_F32 || QT == Q4T_BF16) {
+            v[i] = w.q[i];
+        } else if (QT == Q4T_Q4K || QT == Q4T_Q5K) {
+            v[i] = w.q[i] * w.s[i] - w.m[i];
+        } else if (QT == Q4T_Q6K || QT == Q4T_Q3K) {
+            v[i] = w.q[i] * w.s[i];
+        } else {
+            v[i] = w.q[i] * w.s[0];
+        }
+    }
+}
+
+#define Q4Q_UNROLL _Pragma("clang loop unroll(full)")
+
+template <uint QT, uint NR, uint RT, typename S, typename GP>
+inline void q4q_mma_body(
+    device const uchar* w, device const float* x, device float* o,
+    constant Q4qGemvParams& p, Q4qMat m, uint ltg, uint tok_tile, uint sgid, uint lane, uint nsg,
+    GP grid, threadgroup float* red)
+{
+    uint fm = q4q_mma_fm(lane), fn = q4q_mma_fn(lane);
+    uint row0 = ltg * (8u * NR), tok0 = tok_tile * (8u * RT);
+    device const uchar* rp[NR];
+    Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
+        rp[t] = w + min(row0 + 8u * t + fm, m.rows - 1u) * m.row_bytes;
+    }
+    device const float* xr[RT * 2u];
+    Q4Q_UNROLL for (uint i = 0u; i < RT * 2u; ++i) {
+        xr[i] = x + min(tok0 + 8u * (i >> 1) + fn + (i & 1u), p.n_tok - 1u) * p.x_stride;
+    }
+    simdgroup_float8x8 C[NR * RT];
+    Q4Q_UNROLL for (uint i = 0u; i < NR * RT; ++i) C[i] = simdgroup_float8x8(0.0f);
+    const uint bb = q4q_bb<QT>();
+    uint nstep = m.cols >> 6;
+    uint ca = fn >> 1;                // slice of the step whose weights this lane holds
+    uint cb = fm >> 1, eb = fm & 1u;  // slice and half of the step whose inputs this lane holds
+    for (uint g = sgid; g < nstep; g += nsg) {
+        uint b = g >> 2, gc = (g & 3u) * 4u;
+        uint kb = b * 256u;
+        uint off[4];
+        q4q_offsets<QT>(gc + cb, off);
+        uint klo = kb + off[2u * eb], khi = kb + off[2u * eb + 1u];
+        if (RT <= 4u) {
+            // Few tokens: hold the inputs of the step, decode one row tile at a time.
+            simdgroup_matrix<S, 8, 8> B[RT * 8u];
+            Q4Q_UNROLL for (uint i = 0u; i < RT * 2u; ++i) {
+                float4 lo = *(device const float4*)(xr[i] + klo);
+                float4 hi = *(device const float4*)(xr[i] + khi);
+                Q4Q_UNROLL for (uint s = 0u; s < 4u; ++s) {
+                    B[(i >> 1) * 8u + s].thread_elements()[i & 1u] = S(lo[s]);
+                    B[(i >> 1) * 8u + 4u + s].thread_elements()[i & 1u] = S(hi[s]);
+                }
+            }
+            Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
+                Q4qW wv;
+                q4q_decode<QT>(rp[t] + b * bb, gc + ca, grid, wv);
+                float4 v[4];
+                q4q_w16<QT>(wv, v);
+                Q4Q_UNROLL for (uint s = 0u; s < 8u; ++s) {
+                    simdgroup_matrix<S, 8, 8> A;
+                    A.thread_elements()[0] = S(v[s >> 2][s & 3u]);
+                    A.thread_elements()[1] = S(v[2u + (s >> 2)][s & 3u]);
+                    Q4Q_UNROLL for (uint rt = 0u; rt < RT; ++rt) {
+                        simdgroup_multiply_accumulate(C[t * RT + rt], A, B[rt * 8u + s], C[t * RT + rt]);
+                    }
+                }
+            }
+        } else {
+            // Many tokens: hold the decoded rows of the step, load one token tile at a time.
+            vec<S, 4> v[NR * 4u];
+            Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
+                Q4qW wv;
+                q4q_decode<QT>(rp[t] + b * bb, gc + ca, grid, wv);
+                float4 vf[4];
+                q4q_w16<QT>(wv, vf);
+                Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) v[t * 4u + i] = vec<S, 4>(vf[i]);
+            }
+            Q4Q_UNROLL for (uint rt = 0u; rt < RT; ++rt) {
+                simdgroup_matrix<S, 8, 8> B[8];
+                Q4Q_UNROLL for (uint e = 0u; e < 2u; ++e) {
+                    float4 lo = *(device const float4*)(xr[rt * 2u + e] + klo);
+                    float4 hi = *(device const float4*)(xr[rt * 2u + e] + khi);
+                    Q4Q_UNROLL for (uint s = 0u; s < 4u; ++s) {
+                        B[s].thread_elements()[e] = S(lo[s]);
+                        B[4u + s].thread_elements()[e] = S(hi[s]);
+                    }
+                }
+                Q4Q_UNROLL for (uint t = 0u; t < NR; ++t) {
+                    Q4Q_UNROLL for (uint s = 0u; s < 8u; ++s) {
+                        simdgroup_matrix<S, 8, 8> A;
+                        A.thread_elements()[0] = v[t * 4u + (s >> 2)][s & 3u];
+                        A.thread_elements()[1] = v[t * 4u + 2u + (s >> 2)][s & 3u];
+                        simdgroup_multiply_accumulate(C[t * RT + rt], A, B[s], C[t * RT + rt]);
+                    }
+                }
+            }
+        }
+    }
+    const uint NC = NR * RT;
+    Q4Q_UNROLL for (uint i = 0u; i < NC; ++i) {
+        red[(sgid * NC + i) * 64u + lane * 2u] = C[i].thread_elements()[0];
+        red[(sgid * NC + i) * 64u + lane * 2u + 1u] = C[i].thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = sgid * 32u + lane; idx < NC * 64u; idx += nsg * 32u) {
+        float sum = 0.0f;
+        for (uint sg = 0u; sg < nsg; ++sg) sum += red[sg * NC * 64u + idx];
+        uint c = idx >> 6, l = (idx & 63u) >> 1;
+        uint row = row0 + 8u * (c / RT) + q4q_mma_fm(l);
+        uint tok = tok0 + 8u * (c % RT) + q4q_mma_fn(l) + (idx & 1u);
+        if (row < m.rows && tok < p.n_tok) {
+            o[tok * m.out_stride + row] = sum;
+        }
+    }
+}
+
+kernel void q4q_mma(
+    device const uchar* w0 [[buffer(0)]],
+    device const uchar* w1 [[buffer(1)]],
+    device const uchar* w2 [[buffer(2)]],
+    device const uchar* w3 [[buffer(3)]],
+    device const float* x [[buffer(4)]],
+    device float* o0 [[buffer(5)]],
+    device float* o1 [[buffer(6)]],
+    device float* o2 [[buffer(7)]],
+    device float* o3 [[buffer(8)]],
+    constant Q4qGemvParams& p [[buffer(10)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup float* red [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 ntg2 [[threads_per_threadgroup]])
+{
+    uint mi = 0u;
+    for (uint i = 1u; i < p.n_mats; ++i) {
+        if (tgp.x >= p.m[i].tg_begin) mi = i;
+    }
+    Q4qMat m = p.m[mi];
+    device const uchar* w = mi == 0u ? w0 : (mi == 1u ? w1 : (mi == 2u ? w2 : w3));
+    device float* o = mi == 0u ? o0 : (mi == 1u ? o1 : (mi == 2u ? o2 : o3));
+    uint ltg = tgp.x - m.tg_begin;
+    uint nsg = ntg2.x >> 5;
+    Q4qHGrid hgrid = q4q_load_hgrid(m.ty, grid, tid, ntg2.x);
+#define Q4Q_MMA_NT(Q, NRV, RTV)                                                                      \
+    if (FC_FP16_ACC) q4q_mma_body<Q, NRV, RTV, half>(w, x, o, p, m, ltg, tgp.y, sgid, lane, nsg, hgrid, red); \
+    else q4q_mma_body<Q, NRV, RTV, float>(w, x, o, p, m, ltg, tgp.y, sgid, lane, nsg, hgrid, red);
+#define Q4Q_MMA_CALL(Q)                             \
+    if (FC_N_TOK == 17u) { Q4Q_MMA_NT(Q, 1u, 1u) } \
+    else if (FC_N_TOK == 18u) { Q4Q_MMA_NT(Q, 2u, 1u) } \
+    else if (FC_N_TOK == 20u) { Q4Q_MMA_NT(Q, 4u, 1u) } \
+    else if (FC_N_TOK == 33u) { Q4Q_MMA_NT(Q, 1u, 2u) } \
+    else if (FC_N_TOK == 34u) { Q4Q_MMA_NT(Q, 2u, 2u) } \
+    else if (FC_N_TOK == 36u) { Q4Q_MMA_NT(Q, 4u, 2u) } \
+    else if (FC_N_TOK == 65u) { Q4Q_MMA_NT(Q, 1u, 4u) } \
+    else if (FC_N_TOK == 66u) { Q4Q_MMA_NT(Q, 2u, 4u) } \
+    else if (FC_N_TOK == 68u) { Q4Q_MMA_NT(Q, 4u, 4u) } \
+    else if (FC_N_TOK == 129u) { Q4Q_MMA_NT(Q, 1u, 8u) } \
+    else if (FC_N_TOK == 130u) { Q4Q_MMA_NT(Q, 2u, 8u) } \
+    else if (FC_N_TOK == 132u) { Q4Q_MMA_NT(Q, 4u, 8u) }
+    if (m.ty == FC_QUANT_TYPE) {
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_MMA_CALL)
+    } else {
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_MMA_CALL)
+    }
+#undef Q4Q_MMA_CALL
+#undef Q4Q_MMA_NT
+}
+
+// ============================================================================
+// Half-staged GEMM for long windows (prefill): q4q_mmh.
+//
+// A threadgroup owns a (32 * RG)-row x 64-token tile of the output. Per step every thread
+// decodes 16 or 32 weights of one row into threadgroup memory as halves, then each simdgroup
+// runs 32 rows x 16 tokens of 8x8 MMAs with the weights loaded from threadgroup memory and the
+// inputs loaded straight from `xh`, a half copy of the activations (q4q_to_half). Products and
+// sums are f32. The inputs are rounded to f16. IQ and Q6_K weights are staged
+// as the integers of q4q_decode_hq, which are exact in f16 (IQ4_XS and Q6_K nearly), and the f16
+// block scale multiplies the f32 sum of each 256-column block, so those weights lose nothing.
+// Other types are rounded to f16. The bits differ from q4q_mma and q4q_gemv_multi.
+// The staging buffer alternates between two halves of threadgroup(1) so a step needs one barrier.
+// Types with 16 contiguous weights per slice: IQ*, Q4_0, BF16, F32, Q6_K through the
+// contiguous decode of q4q_decode_hq, and Q8_0, whose columns need only be a multiple of the
+// step.
+// FC_N_TOK = RG + 16 * KS + 256 * (TT - 1): a threadgroup has 4 * RG * TT simdgroups, 32 * RG
+// rows and 64 * TT tokens, a step 16 * KS columns. Grid (sum of ceil(rows / (32 * RG)),
+// ceil(n_tok / (64 * TT)), k_split), 128 * RG * TT threads. threadgroup(1) holds
+// 2 * 32 * RG * 16 * KS halves. TT == 2 decodes a row once per 128 tokens instead of once per 64.
+// k_split > 1 (one matrix, chunks of whole 256-column blocks): threadgroup z takes column chunk z
+// and writes its partial sums to o[(z * n_tok + tok) * rows + row], which q4q_sum_parts adds up.
+// A dispatch of few long threadgroups leaves the GPU part idle while the last ones finish, and
+// shorter threadgroups cut that tail.
+// ============================================================================
+
+// The 16 weights of slice `sub` rounded to halves.
+template <uint QT>
+inline void q4q_decode_h16(device const uchar* blk, uint sub, Q4qHGrid grid, thread half4* v) {
+    Q4qW wv;
+    q4q_decode<QT>(blk, sub, grid, wv);
+    float4 vf[4];
+    q4q_w16<QT>(wv, vf);
+    Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) v[i] = half4(vf[i]);
+}
+
+// IQ types and Q6_K: a weight is q4q_hq_scale(block) times a small integer (grid value, sign and
+// sub-block scale). The integers of IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S stay below 2048, so they are
+// exact as halves. IQ4_XS reaches 4064 and Q6_K 4096, and both round to even integers above 2048.
+template <uint QT>
+inline bool q4q_hq_defer() {
+    return QT == Q4T_IQ2XS || QT == Q4T_IQ2S || QT == Q4T_IQ3XXS || QT == Q4T_IQ3S || QT == Q4T_IQ4XS || QT == Q4T_Q6K;
+}
+
+template <uint QT>
+inline float q4q_hq_scale(device const uchar* blk) {
+    if (QT == Q4T_Q6K) return q4q_f16(blk + 208u);
+    float d = q4q_f16(blk);
+    if (QT == Q4T_IQ2XS || QT == Q4T_IQ2S) return d * 0.125f;
+    if (QT == Q4T_IQ3XXS) return d * 0.25f;
+    return d;
+}
+
+// The 16 integers of slice `sub` of an IQ or Q6_K block as halves (same fields as q4q_decode).
+template <uint QT>
+inline void q4q_decode_hq(device const uchar* blk, uint sub, Q4qHGrid grid, thread half4* v) {
+    uint ib = sub >> 1, hh = sub & 1u;
+    uint l0 = 2u * hh;
+    if (QT == Q4T_Q6K) {
+        // Columns 16 c .. 16 c + 15 of half block hb are one of the four 6-bit streams of the
+        // half block (c >> 1) at offsets 16 (c & 1) .. + 15, and share scale 8 hb + c. q4q_decode
+        // walks the same block four columns of each stream at a time.
+        uint hb = sub >> 3, c = sub & 7u;
+        uint gq = c >> 1, l = 16u * (c & 1u);
+        device const uchar* ql = blk + 64u * hb + l + 32u * (gq & 1u);
+        device const uchar* qh = blk + 128u + 32u * hb + l;
+        uint s4 = 4u * (gq >> 1), s2 = 2u * gq;
+        half m = half(float(((device const char*)blk)[192u + 8u * hb + c]));
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            uint lo = (q4q_ld32(ql + 4u * i) >> s4) & 0x0F0F0F0Fu;
+            uint hi = (q4q_ld32(qh + 4u * i) >> s2) & 0x03030303u;
+            v[i] = half4(q4q_bytes4(lo | (hi << 4)) - 32.0f) * m;
+        }
+    } else if (QT == Q4T_IQ2XS) {
+        device const ushort* qs = (device const ushort*)(blk + 2u) + 4u * ib + 2u * hh;
+        uint q0 = qs[0], q1 = qs[1];
+        uint sc = blk[66u + ib];
+        half m = half(1u + 2u * (hh != 0u ? (sc >> 4) : (sc & 0x0Fu)));
+        uint s0 = q4q_sign8(q0 >> 9), s1 = q4q_sign8(q1 >> 9);
+        uint c0 = grid.c[q0 & 511u], c1 = grid.c[q1 & 511u];
+        v[0] = q4q_hsel4(grid.h[c0 & 0xFFu], s0) * m;
+        v[1] = q4q_hsel4(grid.h[c0 >> 8], s0 >> 4) * m;
+        v[2] = q4q_hsel4(grid.h[c1 & 0xFFu], s1) * m;
+        v[3] = q4q_hsel4(grid.h[c1 >> 8], s1 >> 4) * m;
+    } else if (QT == Q4T_IQ2S) {
+        uint qab = *(device const ushort*)(blk + 2u + 4u * ib + l0);
+        uint sab = *(device const ushort*)(blk + 34u + 4u * ib + l0);
+        uint qh = blk[66u + ib];
+        uint sc = blk[74u + ib];
+        half m = half(1u + 2u * (hh != 0u ? (sc >> 4) : (sc & 0x0Fu)));
+        uint c0 = grid.c[(qab & 0xFFu) | ((qh << (8u - 2u * l0)) & 0x300u)];
+        uint c1 = grid.c[(qab >> 8) | ((qh << (6u - 2u * l0)) & 0x300u)];
+        uint s0 = sab & 0xFFu, s1 = sab >> 8;
+        v[0] = q4q_hsel4(grid.h[c0 & 0xFFu], s0) * m;
+        v[1] = q4q_hsel4(grid.h[c0 >> 8], s0 >> 4) * m;
+        v[2] = q4q_hsel4(grid.h[c1 & 0xFFu], s1) * m;
+        v[3] = q4q_hsel4(grid.h[c1 >> 8], s1 >> 4) * m;
+    } else if (QT == Q4T_IQ3XXS) {
+        device const ushort* qs2 = (device const ushort*)(blk + 2u + 8u * ib + 4u * hh);
+        uint q01 = qs2[0], q23 = qs2[1];
+        uint aux = q4q_ld32(blk + 66u + 4u * ib);
+        half m = half(1u + 2u * (aux >> 28));
+        uint sa = q4q_sign8((aux >> (7u * l0)) & 127u);
+        uint sb = q4q_sign8((aux >> (7u * l0 + 7u)) & 127u);
+        v[0] = q4q_hsel4(grid.h[2u * (q01 & 0xFFu)], sa) * m;
+        v[1] = q4q_hsel4(grid.h[2u * (q01 >> 8)], sa >> 4) * m;
+        v[2] = q4q_hsel4(grid.h[2u * (q23 & 0xFFu)], sb) * m;
+        v[3] = q4q_hsel4(grid.h[2u * (q23 >> 8)], sb >> 4) * m;
+    } else if (QT == Q4T_IQ3S) {
+        uint qs4 = q4q_ld32(blk + 2u + 8u * ib + 4u * hh);
+        uint qh = blk[66u + ib];
+        uint sg = *(device const ushort*)(blk + 74u + 4u * ib + 2u * hh);
+        uint sc = blk[106u + (ib >> 1)];
+        half m = half(1u + 2u * ((ib & 1u) != 0u ? (sc >> 4) : (sc & 0x0Fu)));
+        uint i0 = (qs4 & 0xFFu) | ((qh << (8u - 2u * l0)) & 256u);
+        uint i1 = ((qs4 >> 8) & 0xFFu) | ((qh << (7u - 2u * l0)) & 256u);
+        uint i2 = ((qs4 >> 16) & 0xFFu) | ((qh << (6u - 2u * l0)) & 256u);
+        uint i3 = (qs4 >> 24) | ((qh << (5u - 2u * l0)) & 256u);
+        uint sa = sg & 0xFFu, sb = sg >> 8;
+        v[0] = q4q_hsel4(grid.h[i0], sa) * m;
+        v[1] = q4q_hsel4(grid.h[i1], sa >> 4) * m;
+        v[2] = q4q_hsel4(grid.h[i2], sb) * m;
+        v[3] = q4q_hsel4(grid.h[i3], sb >> 4) * m;
+    } else {
+        // IQ4_XS
+        uint sh16 = *(device const ushort*)(blk + 2u);
+        uint sl = blk[4u + (ib >> 1)];
+        uint ls = ((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((sh16 >> (2u * ib)) & 3u) << 4);
+        float m = float(int(ls) - 32);
+        device const uchar* q = blk + 8u + 16u * ib;
+        uint sh = 4u * hh;
+        v[0] = half4(q4q_kv4(q4q_ld32(q) >> sh) * m);
+        v[1] = half4(q4q_kv4(q4q_ld32(q + 4u) >> sh) * m);
+        v[2] = half4(q4q_kv4(q4q_ld32(q + 8u) >> sh) * m);
+        v[3] = half4(q4q_kv4(q4q_ld32(q + 12u) >> sh) * m);
+    }
+}
+
+// Types the GEMV and MMA kernels of this suite do not decode. The half-staged kernels take them,
+// 32-weight blocks rounded to f16: Q8_0 (34 bytes) and IQ4_NL (18 bytes).
+#define Q4X_Q8_0 8u
+#define Q4X_IQ4NL 20u
+
+// The 16 weights of slice `sl` of a row as halves: integers for the types of q4q_hq_defer.
+template <uint QT>
+inline void q4q_x_decode(device const uchar* rp, uint sl, Q4qHGrid grid, thread half4* v) {
+    if (QT == Q4X_IQ4NL) {
+        device const uchar* blk = rp + (sl >> 1) * 18u;
+        float d = q4q_f16(blk);
+        uint sh = 4u * (sl & 1u);
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            v[i] = half4(q4q_kv4(q4q_ld32(blk + 2u + 4u * i) >> sh) * d);
+        }
+    } else if (QT == Q4X_Q8_0) {
+        device const uchar* blk = rp + (sl >> 1) * 34u;
+        float d = q4q_f16(blk);
+        device const char* q = (device const char*)(blk + 2u + 16u * (sl & 1u));
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            v[i] = half4(float4(float(q[4u * i]), float(q[4u * i + 1u]), float(q[4u * i + 2u]), float(q[4u * i + 3u])) * d);
+        }
+    } else if (q4q_hq_defer<QT>()) {
+        q4q_decode_hq<QT>(rp + (sl >> 4) * q4q_bb<QT>(), sl & 15u, grid, v);
+    } else {
+        q4q_decode_h16<QT>(rp + (sl >> 4) * q4q_bb<QT>(), sl & 15u, grid, v);
+    }
+}
+
+template <uint QT, uint RG, uint KS, uint TT>
+inline void q4q_mmh_body(
+    device const uchar* w, device const half* xh, device float* o,
+    constant Q4qGemvParams& p, Q4qMat m, uint ltg, uint tok_tile, uint kc, uint tid, uint sgid, uint lane,
+    Q4qHGrid grid, threadgroup half* st)
+{
+    const uint bb = q4q_bb<QT>();
+    const uint SW = 16u * KS;       // columns per step
+    const uint TPR = 4u * TT;       // threads that stage one row
+    const uint NSL = KS / TPR;      // 16-weight slices a thread decodes per step
+    const uint BUF = 32u * RG * SW; // halves per staging buffer
+    uint row0 = ltg * (32u * RG), tok0 = tok_tile * (64u * TT);
+    // Staging: NSL slices of row `sr` per step.
+    uint sr = tid / TPR, sq = tid % TPR;
+    device const uchar* rp = w + min(row0 + sr, m.rows - 1u) * m.row_bytes;
+    threadgroup half4* dst = (threadgroup half4*)(st + sr * SW + sq * NSL * 16u);
+    // MMA: this simdgroup owns rows rg * 32.. and tokens tg * 16.. of the tile.
+    uint rg = sgid % RG, tg = sgid / RG;
+    threadgroup const half* as = st + rg * 32u * SW;
+    device const half* xs = xh + (tok_tile * TT + (tg >> 2)) * p.x_stride * 64u + (tg & 3u) * 16u;
+    // A simdgroup whose 16 tokens all lie past the window stages weights and skips the MMAs.
+    bool live = tok0 + tg * 16u < p.n_tok;
+    // T sums the current 256-column block. IQ types fold it into C with the block scale of each
+    // row, every other type sums whole rows in T.
+    const bool DEFER = q4q_hq_defer<QT>();
+    uint fm = q4q_mma_fm(lane), fn = q4q_mma_fn(lane);
+    device const uchar* rs[4];
+    Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+        rs[i] = w + min(row0 + rg * 32u + 8u * i + fm, m.rows - 1u) * m.row_bytes;
+    }
+    simdgroup_float8x8 C[8], T[8];
+    Q4Q_UNROLL for (uint i = 0u; i < 8u; ++i) {
+        C[i] = simdgroup_float8x8(0.0f);
+        T[i] = simdgroup_float8x8(0.0f);
+    }
+    uint nk = max(p.k_split, 1u);
+    uint cstep = m.cols / SW / nk;
+    for (uint g = kc * cstep; g < (kc + 1u) * cstep; ++g) {
+        uint buf = (g & 1u) * BUF;
+        threadgroup half4* d = dst + (buf >> 2);
+        Q4Q_UNROLL for (uint u = 0u; u < NSL; ++u) {
+            uint sl = g * KS + sq * NSL + u;
+            half4 v[4];
+            q4q_x_decode<QT>(rp, sl, grid, v);
+            d[4u * u] = v[0]; d[4u * u + 1u] = v[1]; d[4u * u + 2u] = v[2]; d[4u * u + 3u] = v[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const half* a = as + buf;
+        device const half* xk = xs + g * SW * 64u;
+        if (live) {
+            Q4Q_UNROLL for (uint ks = 0u; ks < 2u * KS; ++ks) {
+                simdgroup_half8x8 A[4], B[2];
+                Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+                    simdgroup_load(A[i], a + i * 8u * SW + ks * 8u, SW);
+                }
+                Q4Q_UNROLL for (uint j = 0u; j < 2u; ++j) {
+                    simdgroup_load(B[j], xk + ks * 512u + j * 8u, 64);
+                }
+                Q4Q_UNROLL for (uint c = 0u; c < 8u; ++c) {
+                    simdgroup_multiply_accumulate(T[c], A[c >> 1], B[c & 1u], T[c]);
+                }
+            }
+        }
+        if (live && DEFER && ((g + 1u) * SW & 255u) == 0u) {
+            uint boff = ((g * SW) >> 8) * bb;
+            Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+                float sc = q4q_hq_scale<QT>(rs[i] + boff);
+                Q4Q_UNROLL for (uint j = 0u; j < 2u; ++j) {
+                    float t0 = T[2u * i + j].thread_elements()[0], t1 = T[2u * i + j].thread_elements()[1];
+                    C[2u * i + j].thread_elements()[0] += sc * t0;
+                    C[2u * i + j].thread_elements()[1] += sc * t1;
+                    T[2u * i + j] = simdgroup_float8x8(0.0f);
+                }
+            }
+        }
+    }
+    Q4Q_UNROLL for (uint c = 0u; c < 8u; ++c) {
+        uint row = row0 + rg * 32u + (c >> 1) * 8u + fm;
+        uint tok = tok0 + tg * 16u + (c & 1u) * 8u + fn;
+        float r0 = DEFER ? C[c].thread_elements()[0] : T[c].thread_elements()[0];
+        float r1 = DEFER ? C[c].thread_elements()[1] : T[c].thread_elements()[1];
+        uint ostr = nk > 1u ? m.rows : m.out_stride;
+        uint ot = kc * p.n_tok + tok;
+        if (row < m.rows) {
+            if (tok < p.n_tok) o[ot * ostr + row] = r0;
+            if (tok + 1u < p.n_tok) o[(ot + 1u) * ostr + row] = r1;
+        }
+    }
+}
+
+kernel void q4q_mmh(
+    device const uchar* w0 [[buffer(0)]],
+    device const uchar* w1 [[buffer(1)]],
+    device const uchar* w2 [[buffer(2)]],
+    device const uchar* w3 [[buffer(3)]],
+    device const half* xh [[buffer(4)]],
+    device float* o0 [[buffer(5)]],
+    device float* o1 [[buffer(6)]],
+    device float* o2 [[buffer(7)]],
+    device float* o3 [[buffer(8)]],
+    constant Q4qGemvParams& p [[buffer(10)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup half* st [[threadgroup(1)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 ntg2 [[threads_per_threadgroup]])
+{
+    uint mi = 0u;
+    for (uint i = 1u; i < p.n_mats; ++i) {
+        if (tgp.x >= p.m[i].tg_begin) mi = i;
+    }
+    Q4qMat m = p.m[mi];
+    device const uchar* w = mi == 0u ? w0 : (mi == 1u ? w1 : (mi == 2u ? w2 : w3));
+    device float* o = mi == 0u ? o0 : (mi == 1u ? o1 : (mi == 2u ? o2 : o3));
+    uint ltg = tgp.x - m.tg_begin;
+    Q4qHGrid hgrid = q4q_load_hgrid(m.ty, grid, tid, ntg2.x);
+#define Q4Q_MMH_CALL(Q)                                                                                          \
+    if (FC_N_TOK == 65u) q4q_mmh_body<Q, 1u, 4u, 1u>(w, xh, o, p, m, ltg, tgp.y, tgp.z, tid, sgid, lane, hgrid, st);        \
+    else if (FC_N_TOK == 66u) q4q_mmh_body<Q, 2u, 4u, 1u>(w, xh, o, p, m, ltg, tgp.y, tgp.z, tid, sgid, lane, hgrid, st);   \
+    else if (FC_N_TOK == 129u) q4q_mmh_body<Q, 1u, 8u, 1u>(w, xh, o, p, m, ltg, tgp.y, tgp.z, tid, sgid, lane, hgrid, st);  \
+    else if (FC_N_TOK == 385u) q4q_mmh_body<Q, 1u, 8u, 2u>(w, xh, o, p, m, ltg, tgp.y, tgp.z, tid, sgid, lane, hgrid, st);
+    if (m.ty == Q4X_Q8_0) {
+        Q4Q_MMH_CALL(Q4X_Q8_0)
+    } else if (m.ty == FC_QUANT_TYPE) {
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_MMH_CALL)
+    } else {
+        Q4Q_SWITCH_QT(FC_QUANT_TYPE_2, Q4Q_MMH_CALL)
+    }
+#undef Q4Q_MMH_CALL
+}
+
+// Adds the partial sums of a column-split q4q_mmh in chunk order: out[tok * out_stride + row] =
+// part[(0 * n_tok + tok) * rows + row] + part[(1 * n_tok + tok) * rows + row] + ...
+// rows and out_stride are multiples of 4. Grid (rows / 4, n_tok).
+struct Q4qSumPartsParams {
+    uint rows;
+    uint out_stride;
+    uint n_tok;
+    uint nk;
+};
+
+kernel void q4q_sum_parts(
+    device const float* part [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Q4qSumPartsParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint r = 4u * gid.x, tok = gid.y;
+    if (r >= p.rows || tok >= p.n_tok) return;
+    float4 v = *(device const float4*)(part + tok * p.rows + r);
+    for (uint k = 1u; k < p.nk; ++k) {
+        v += *(device const float4*)(part + (k * p.n_tok + tok) * p.rows + r);
+    }
+    *(device float4*)(out + tok * p.out_stride + r) = v;
+}
+
+// Half copy of the activations for q4q_mmh, saturated at the largest finite half. `x` holds
+// n_tok rows of `stride` floats. `y` holds one block per 64 tokens, column-major inside the
+// block: y[(tile * stride + k) * 64 + (tok & 63)], so a GEMM step reads one contiguous run.
+// Grid (stride / 4, n_tok).
+struct Q4qToHalfParams {
+    uint n_tok;
+    uint stride;
+};
+
+kernel void q4q_to_half(
+    device const float* x [[buffer(0)]],
+    device half* y [[buffer(1)]],
+    constant Q4qToHalfParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint k = 4u * gid.x, tok = gid.y;
+    if (k >= p.stride || tok >= p.n_tok) return;
+    half4 v = half4(clamp(*(device const float4*)(x + tok * p.stride + k), -65504.0f, 65504.0f));
+    device half* d = y + ((tok >> 6) * p.stride + k) * 64u + (tok & 63u);
+    d[0] = v.x; d[64] = v.y; d[128] = v.z; d[192] = v.w;
+}
+
+// ============================================================================
+// Half-staged expert GEMM for prefill windows of a grouped MoE (Gemma 4 26B-A4B): q4q_xplan,
+// q4q_xgather, q4q_xgate_up, q4q_xdown.
+//
+// The pairs (token, top-k slot) of a window are grouped by expert. An expert with more than
+// gv_max pairs gets groups of 16 pairs, and its groups go to tiles: 4 groups per tile of class 64,
+// and what is left goes to one more tile, of class 64 for 3 groups, class 32 for 2 and class 16
+// for one. A threadgroup has 128 threads in 4 simdgroups, and a simdgroup always runs 32 staged
+// rows against one group. Class 64 stages 32 rows for 4 groups, class 32 stages 64 rows for 2
+// groups, class 16 stages 128 rows for one group. A class 64 tile of 3 groups leaves one
+// simdgroup idle, which costs less than decoding the rows twice for a class 32 and a class 16
+// tile.
+// Weights are staged as halves in threadgroup memory as in q4q_mmh (the IQ types of
+// q4q_hq_defer as exact integers with the block scale applied to f32 sums, IQ4_NL and Q8_0
+// rounded to f16) and the inputs are read from a half copy laid out per group:
+// xg[(group * cols + k) * 16 + slot]. Gate/up writes gelu(gate) * up as halves in that layout,
+// which is what down reads. A pair's result does not depend on its tile class or its slot.
+// Experts with at most gv_max pairs stay on the Inkling 2 GEMV kernels, which read the lists
+// this plan writes into an Ink2MoePrefillPlan.
+//
+// Plan words: [Q4X_ARGS + 4 * i] indirect args of gather, gate_up 64 / 32 / 16, down 64 / 32 / 16;
+// [Q4X_TOT] groups, tiles 64, tiles 32, tiles 16, GEMV experts; [Q4X_T64] tiles of class 64
+// [max64][4] = (expert, first group, pairs, 0), then class 32 [256][4], class 16 [256][4], then the
+// pair id t * top_k + k of every slot [max_groups * 16] (~0u for an empty slot).
+// ============================================================================
+
+#define Q4X_ARGS 0u
+#define Q4X_TOT 32u
+#define Q4X_T64 40u
+
+struct Q4qXPlanParams {
+    uint n_tok;
+    uint n_exp;
+    uint top_k;
+    uint gv_max;
+    uint gu_x[3];    // grid x of gate_up for class 64, 32, 16
+    uint dn_x[3];    // grid x of down for class 64, 32, 16
+    uint gv_gu_y;    // grid y of the Inkling 2 GEMV gate_up kernel
+    uint gv_dn_y;    // and of its down kernel
+    uint gather_x;   // grid x of q4q_xgather
+    uint max64;
+    uint max_groups;
+};
+
+// Tiles of class 64, 32, 16 for an expert with ng groups.
+inline void q4q_x_split(uint ng, thread uint* n) {
+    uint rem = ng & 3u;
+    n[0] = (ng >> 2) + uint(rem == 3u);
+    n[1] = uint(rem == 2u);
+    n[2] = uint(rem == 1u);
+}
+
+// One threadgroup of 256 threads, thread e plans expert e. Pairs keep their window order inside
+// an expert.
+kernel void q4q_xplan(
+    device const uint* exp_ids [[buffer(0)]],
+    device uint* iplan [[buffer(1)]],
+    device uint* pair_tok [[buffer(2)]],
+    device uint* pair_kslot [[buffer(3)]],
+    device uint* xp [[buffer(4)]],
+    constant Q4qXPlanParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint cnt[256];
+    threadgroup uint off[256];
+    threadgroup uint gb[256];
+    threadgroup uint tb[4][256];
+    uint e = tid;
+    uint n_pairs = p.n_tok * p.top_k;
+    uint c = 0u;
+    // Four ids per load when a token's slots are a multiple of four.
+    bool v4 = (p.top_k & 3u) == 0u;
+    device const uint4* ids4 = (device const uint4*)exp_ids;
+    if (e < p.n_exp) {
+        if (v4) {
+            uint4 a = uint4(0u);
+            for (uint i = 0u; i < (n_pairs >> 2); ++i) a += select(uint4(0u), uint4(1u), ids4[i] == uint4(e));
+            c = a.x + a.y + a.z + a.w;
+        } else {
+            for (uint i = 0u; i < n_pairs; ++i) c += exp_ids[i] == e ? 1u : 0u;
+        }
+    }
+    cnt[e] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint o = 0u, g = 0u;
+        uint n[4] = {0u, 0u, 0u, 0u};
+        for (uint i = 0u; i < 256u; ++i) {
+            uint ci = cnt[i];
+            off[i] = o;
+            gb[i] = g;
+            for (uint k = 0u; k < 4u; ++k) tb[k][i] = n[k];
+            o += ci;
+            if (ci == 0u) continue;
+            if (ci <= p.gv_max) {
+                n[0] += 1u;
+                continue;
+            }
+            uint ng = (ci + 15u) >> 4;
+            g += ng;
+            uint sp[3];
+            q4q_x_split(ng, sp);
+            n[1] += sp[0];
+            n[2] += sp[1];
+            n[3] += sp[2];
+        }
+        xp[Q4X_ARGS + 0u] = g > 0u ? p.gather_x : 0u;
+        xp[Q4X_ARGS + 1u] = g * 4u;
+        xp[Q4X_ARGS + 2u] = 1u;
+        xp[Q4X_ARGS + 3u] = 0u;
+        for (uint k = 0u; k < 3u; ++k) {
+            uint nk = n[1u + k];
+            xp[Q4X_ARGS + 4u + 4u * k + 0u] = nk > 0u ? p.gu_x[k] : 0u;
+            xp[Q4X_ARGS + 4u + 4u * k + 1u] = nk;
+            xp[Q4X_ARGS + 4u + 4u * k + 2u] = 1u;
+            xp[Q4X_ARGS + 4u + 4u * k + 3u] = 0u;
+            xp[Q4X_ARGS + 16u + 4u * k + 0u] = nk > 0u ? p.dn_x[k] : 0u;
+            xp[Q4X_ARGS + 16u + 4u * k + 1u] = nk;
+            xp[Q4X_ARGS + 16u + 4u * k + 2u] = 1u;
+            xp[Q4X_ARGS + 16u + 4u * k + 3u] = 0u;
+        }
+        xp[Q4X_TOT + 0u] = g;
+        xp[Q4X_TOT + 1u] = n[1];
+        xp[Q4X_TOT + 2u] = n[2];
+        xp[Q4X_TOT + 3u] = n[3];
+        xp[Q4X_TOT + 4u] = n[0];
+        // Ink2MoePrefillPlan: gu_gv, gu_mm, dn_gv, dn_mm dispatch args, gv_n, mm_tiles.
+        for (uint i = 0u; i < 20u; ++i) iplan[i] = 0u;
+        iplan[0] = n[0];
+        iplan[1] = p.gv_gu_y;
+        iplan[2] = 1u;
+        iplan[8] = n[0];
+        iplan[9] = p.gv_dn_y;
+        iplan[10] = 1u;
+        iplan[16] = n[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e >= p.n_exp || c == 0u) return;
+    uint o0 = off[e];
+    bool gv = c <= p.gv_max;
+    device uint* slot = xp + Q4X_T64 + 4u * p.max64 + 2048u + gb[e] * 16u;
+    uint pos = 0u;
+    if (p.top_k == 8u) {
+        // An expert takes at most one slot of a token, so the slot index comes without a loop
+        // and every thread of the threadgroup runs the same steps.
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            uint4 m0 = select(uint4(0u), uint4(1u), ids4[2u * t] == uint4(e));
+            uint4 m1 = select(uint4(0u), uint4(1u), ids4[2u * t + 1u] == uint4(e));
+            uint4 w = m0 * uint4(0u, 1u, 2u, 3u) + m1 * uint4(4u, 5u, 6u, 7u);
+            uint4 h = m0 + m1;
+            uint k = w.x + w.y + w.z + w.w;
+            if (h.x + h.y + h.z + h.w != 0u) {
+                if (gv) {
+                    pair_tok[o0 + pos] = t;
+                    pair_kslot[o0 + pos] = k;
+                } else {
+                    slot[pos] = t * 8u + k;
+                }
+                pos += 1u;
+            }
+        }
+    } else {
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            for (uint k = 0u; k < p.top_k; ++k) {
+                uint i = t * p.top_k + k;
+                if (exp_ids[i] != e) continue;
+                if (gv) {
+                    pair_tok[o0 + pos] = t;
+                    pair_kslot[o0 + pos] = k;
+                } else {
+                    slot[pos] = i;
+                }
+                pos += 1u;
+            }
+        }
+    }
+    if (gv) {
+        uint gi = tb[0][e];
+        iplan[20u + gi] = e;
+        iplan[20u + 256u + gi] = o0;
+        iplan[20u + 512u + gi] = c;
+        return;
+    }
+    uint ng = (c + 15u) >> 4;
+    for (uint s = c; s < ng * 16u; ++s) slot[s] = 0xFFFFFFFFu;
+    uint sp[3];
+    q4q_x_split(ng, sp);
+    device uint* l64 = xp + Q4X_T64 + 4u * tb[1][e];
+    for (uint i = 0u; i < sp[0]; ++i) {
+        l64[4u * i + 0u] = e;
+        l64[4u * i + 1u] = gb[e] + 4u * i;
+        l64[4u * i + 2u] = min(64u, c - 64u * i);
+        l64[4u * i + 3u] = 0u;
+    }
+    uint done = min(ng, 4u * sp[0]);
+    if (sp[1] != 0u) {
+        device uint* l = xp + Q4X_T64 + 4u * p.max64 + 4u * tb[2][e];
+        l[0] = e;
+        l[1] = gb[e] + done;
+        l[2] = min(32u, c - 16u * done);
+        l[3] = 0u;
+        done += 2u;
+    }
+    if (sp[2] != 0u) {
+        device uint* l = xp + Q4X_T64 + 4u * p.max64 + 1024u + 4u * tb[3][e];
+        l[0] = e;
+        l[1] = gb[e] + done;
+        l[2] = c - 16u * done;
+        l[3] = 0u;
+    }
+}
+
+struct Q4qXParams {
+    uint cols;           // gate_up: d, down: ff
+    uint rows;           // gate_up: ff (gate and up each), down: d
+    uint top_k;
+    uint row_bytes;
+    uint expert_stride;
+    uint list_off;       // word offset of the tile list of the class
+    uint slot_off;       // word offset of the slot list
+    uint x_stride;       // q4q_xgather: floats per token row of x
+};
+
+// xg[(group * cols + k) * 16 + slot] = half(x[token of the slot][k]), saturated. Empty slots keep
+// what they held: a column of a tile never reaches another column's sums.
+// Indirect grid (cols / 256, groups * 4), threads (64, 4).
+kernel void q4q_xgather(
+    device const float* x [[buffer(0)]],
+    device const uint* xp [[buffer(1)]],
+    device half* xg [[buffer(2)]],
+    constant Q4qXParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint k = 4u * gid.x, gs = gid.y;
+    if (k >= p.cols) return;
+    uint pid = xp[p.slot_off + gs];
+    if (pid == 0xFFFFFFFFu) return;
+    uint tok = pid / p.top_k;
+    half4 v = half4(clamp(*(device const float4*)(x + size_t(tok) * p.x_stride + k), -65504.0f, 65504.0f));
+    device half* d = xg + (size_t(gs >> 4) * p.cols + k) * 16u + (gs & 15u);
+    d[0] = v.x; d[16] = v.y; d[32] = v.z; d[48] = v.w;
+}
+
+// One step of a simdgroup: 32 staged rows (a, SW halves per row) against the 16 tokens of a
+// group (xk, 16 halves per column k), SW columns. `two` is false when the group holds at most
+// 8 pairs.
+template <uint KS>
+inline void q4q_x_step(threadgroup const half* a, device const half* xk, bool two, thread simdgroup_float8x8* T) {
+    const uint SW = 16u * KS;
+    Q4Q_UNROLL for (uint ks = 0u; ks < 2u * KS; ++ks) {
+        simdgroup_half8x8 A[4], B;
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            simdgroup_load(A[i], a + i * 8u * SW + ks * 8u, SW);
+        }
+        simdgroup_load(B, xk + ks * 128u, 16);
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            simdgroup_multiply_accumulate(T[2u * i], A[i], B, T[2u * i]);
+        }
+        if (two) {
+            simdgroup_load(B, xk + ks * 128u + 8u, 16);
+            Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+                simdgroup_multiply_accumulate(T[2u * i + 1u], A[i], B, T[2u * i + 1u]);
+            }
+        }
+    }
+}
+
+// Folds the sums of a 256-column block into C with the block scale of each row (deferred types).
+template <uint QT>
+inline void q4q_x_fold(thread const device uchar** rs, uint boff, thread simdgroup_float8x8* C, thread simdgroup_float8x8* T) {
+    Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+        float sc = q4q_hq_scale<QT>(rs[i] + boff);
+        Q4Q_UNROLL for (uint j = 0u; j < 2u; ++j) {
+            float t0 = T[2u * i + j].thread_elements()[0], t1 = T[2u * i + j].thread_elements()[1];
+            C[2u * i + j].thread_elements()[0] += sc * t0;
+            C[2u * i + j].thread_elements()[1] += sc * t1;
+            T[2u * i + j] = simdgroup_float8x8(0.0f);
+        }
+    }
+}
+
+// Gate/up tile. SGR row groups per threadgroup (1, 2 or 4 for class 64, 32, 16), each 16 gate
+// rows and the same 16 up rows; a step covers 16 * KS columns.
+template <uint QT, uint SGR, uint KS>
+inline void q4q_xgu_body(
+    device const uchar* gu, device const half* xg, device const uint* xp, device half* ih,
+    constant Q4qXParams& p, uint2 tgp, uint tid, uint sgid, uint lane, Q4qHGrid grid,
+    threadgroup half* st)
+{
+    const uint SW = 16u * KS;
+    const uint TPR = 4u / SGR;         // staging threads per row
+    const uint NSL = KS / TPR;         // slices a thread decodes per step
+    const uint BUF = 32u * SGR * SW;
+    const bool DEFER = q4q_hq_defer<QT>();
+    device const uint* tl = xp + p.list_off + 4u * tgp.y;
+    uint e = tl[0], grp0 = tl[1], ntile = tl[2];
+    uint ff = p.rows;
+    device const uchar* w = gu + size_t(e) * p.expert_stride;
+    uint j0 = tgp.x * (16u * SGR);
+    // Staged row sr: rows 0..15 of its block of 32 are gate rows, rows 16..31 the same up rows.
+    uint sr = tid / TPR, sq = tid % TPR;
+    uint sj = min(j0 + (sr >> 5) * 16u + (sr & 15u), ff - 1u) + ((sr & 16u) != 0u ? ff : 0u);
+    device const uchar* rp = w + size_t(sj) * p.row_bytes;
+    threadgroup half4* dst = (threadgroup half4*)(st + sr * SW + sq * NSL * 16u);
+    uint rg = sgid % SGR, tg = sgid / SGR;
+    threadgroup const half* as = st + rg * 32u * SW;
+    uint nt = ntile > 16u * tg ? min(16u, ntile - 16u * tg) : 0u;
+    device const half* xs = xg + size_t(grp0 + tg) * p.cols * 16u;
+    uint fm = q4q_mma_fm(lane), fn = q4q_mma_fn(lane);
+    uint jr0 = j0 + rg * 16u;
+    device const uchar* rs[4];
+    Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+        uint row = min(jr0 + (i & 1u) * 8u + fm, ff - 1u) + (i >= 2u ? ff : 0u);
+        rs[i] = w + size_t(row) * p.row_bytes;
+    }
+    simdgroup_float8x8 C[8], T[8];
+    Q4Q_UNROLL for (uint i = 0u; i < 8u; ++i) {
+        C[i] = simdgroup_float8x8(0.0f);
+        T[i] = simdgroup_float8x8(0.0f);
+    }
+    uint nsteps = p.cols / SW;
+    for (uint g = 0u; g < nsteps; ++g) {
+        uint buf = (g & 1u) * BUF;
+        threadgroup half4* d = dst + (buf >> 2);
+        Q4Q_UNROLL for (uint u = 0u; u < NSL; ++u) {
+            half4 v[4];
+            q4q_x_decode<QT>(rp, g * KS + sq * NSL + u, grid, v);
+            d[4u * u] = v[0]; d[4u * u + 1u] = v[1]; d[4u * u + 2u] = v[2]; d[4u * u + 3u] = v[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (nt == 0u) continue;
+        q4q_x_step<KS>(as + buf, xs + g * SW * 16u, nt > 8u, T);
+        if (DEFER && ((g + 1u) * SW & 255u) == 0u) {
+            q4q_x_fold<QT>(rs, ((g * SW) >> 8) * q4q_bb<QT>(), C, T);
+        }
+    }
+    device half* og = ih + size_t(grp0 + tg) * ff * 16u;
+    Q4Q_UNROLL for (uint i = 0u; i < 2u; ++i) {
+        uint j = jr0 + i * 8u + fm;
+        Q4Q_UNROLL for (uint b = 0u; b < 2u; ++b) {
+            uint s = b * 8u + fn;
+            uint cg = 2u * i + b, cu = 2u * (i + 2u) + b;
+            float g0 = DEFER ? C[cg].thread_elements()[0] : T[cg].thread_elements()[0];
+            float g1 = DEFER ? C[cg].thread_elements()[1] : T[cg].thread_elements()[1];
+            float u0 = DEFER ? C[cu].thread_elements()[0] : T[cu].thread_elements()[0];
+            float u1 = DEFER ? C[cu].thread_elements()[1] : T[cu].thread_elements()[1];
+            if (j < ff) {
+                if (s < nt) og[j * 16u + s] = half(clamp(gelu_pytorch_tanh(g0) * u0, -65504.0f, 65504.0f));
+                if (s + 1u < nt) og[j * 16u + s + 1u] = half(clamp(gelu_pytorch_tanh(g1) * u1, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
+
+#define Q4Q_X_SWITCH(QTV, MACRO)                        \
+    switch (QTV) {                                      \
+        case Q4T_IQ2XS:  { MACRO(Q4T_IQ2XS); } break;   \
+        case Q4T_IQ2S:   { MACRO(Q4T_IQ2S); } break;    \
+        case Q4T_IQ3XXS: { MACRO(Q4T_IQ3XXS); } break;  \
+        case Q4T_IQ3S:   { MACRO(Q4T_IQ3S); } break;    \
+        case Q4T_IQ4XS:  { MACRO(Q4T_IQ4XS); } break;   \
+        case Q4X_IQ4NL:  { MACRO(Q4X_IQ4NL); } break;   \
+        case Q4X_Q8_0:   { MACRO(Q4X_Q8_0); } break;    \
+        default: break;                                 \
+    }
+
+// Indirect grid (ceil(ff / (16 * SGR)), tiles of the class), 128 threads. FC_N_TOK = class (64,
+// 32 or 16). threadgroup(1) holds 2 * 32 * SGR * 16 * KS halves.
+kernel void q4q_xgate_up(
+    device const uchar* gu [[buffer(0)]],
+    device const half* xg [[buffer(1)]],
+    device const uint* xp [[buffer(2)]],
+    device half* ih [[buffer(3)]],
+    constant Q4qXParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup half* st [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    Q4qHGrid hgrid = q4q_load_hgrid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_XGU(Q)                                                                                 \
+    if (FC_N_TOK == 64u) q4q_xgu_body<Q, 1u, 4u>(gu, xg, xp, ih, p, tgp, tid, sgid, lane, hgrid, st);      \
+    else if (FC_N_TOK == 32u) q4q_xgu_body<Q, 2u, 4u>(gu, xg, xp, ih, p, tgp, tid, sgid, lane, hgrid, st); \
+    else q4q_xgu_body<Q, 4u, 2u>(gu, xg, xp, ih, p, tgp, tid, sgid, lane, hgrid, st);
+    Q4Q_X_SWITCH(FC_QUANT_TYPE, Q4Q_XGU)
+#undef Q4Q_XGU
+}
+
+// Down tile: out[pair * d + row] for the pairs of the tile, 32 * SGR rows per threadgroup.
+template <uint QT, uint SGR, uint KS>
+inline void q4q_xdn_body(
+    device const uchar* dn, device const half* ih, device const uint* xp, device float* o,
+    constant Q4qXParams& p, uint2 tgp, uint tid, uint sgid, uint lane, Q4qHGrid grid,
+    threadgroup half* st)
+{
+    const uint SW = 16u * KS;
+    const uint TPR = 4u / SGR;
+    const uint NSL = KS / TPR;
+    const uint BUF = 32u * SGR * SW;
+    const bool DEFER = q4q_hq_defer<QT>();
+    device const uint* tl = xp + p.list_off + 4u * tgp.y;
+    uint e = tl[0], grp0 = tl[1], ntile = tl[2];
+    uint d = p.rows, ff = p.cols;
+    device const uchar* w = dn + size_t(e) * p.expert_stride;
+    uint row0 = tgp.x * (32u * SGR);
+    uint sr = tid / TPR, sq = tid % TPR;
+    device const uchar* rp = w + size_t(min(row0 + sr, d - 1u)) * p.row_bytes;
+    threadgroup half4* dst = (threadgroup half4*)(st + sr * SW + sq * NSL * 16u);
+    uint rg = sgid % SGR, tg = sgid / SGR;
+    threadgroup const half* as = st + rg * 32u * SW;
+    uint nt = ntile > 16u * tg ? min(16u, ntile - 16u * tg) : 0u;
+    device const half* xs = ih + size_t(grp0 + tg) * ff * 16u;
+    uint fm = q4q_mma_fm(lane), fn = q4q_mma_fn(lane);
+    uint r0 = row0 + rg * 32u;
+    device const uchar* rs[4];
+    Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+        rs[i] = w + size_t(min(r0 + 8u * i + fm, d - 1u)) * p.row_bytes;
+    }
+    simdgroup_float8x8 C[8], T[8];
+    Q4Q_UNROLL for (uint i = 0u; i < 8u; ++i) {
+        C[i] = simdgroup_float8x8(0.0f);
+        T[i] = simdgroup_float8x8(0.0f);
+    }
+    uint nsteps = ff / SW;
+    for (uint g = 0u; g < nsteps; ++g) {
+        uint buf = (g & 1u) * BUF;
+        threadgroup half4* sd = dst + (buf >> 2);
+        Q4Q_UNROLL for (uint u = 0u; u < NSL; ++u) {
+            half4 v[4];
+            q4q_x_decode<QT>(rp, g * KS + sq * NSL + u, grid, v);
+            sd[4u * u] = v[0]; sd[4u * u + 1u] = v[1]; sd[4u * u + 2u] = v[2]; sd[4u * u + 3u] = v[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (nt == 0u) continue;
+        q4q_x_step<KS>(as + buf, xs + g * SW * 16u, nt > 8u, T);
+        if (DEFER && ((g + 1u) * SW & 255u) == 0u) {
+            q4q_x_fold<QT>(rs, ((g * SW) >> 8) * q4q_bb<QT>(), C, T);
+        }
+    }
+    device const uint* sl = xp + p.slot_off + (grp0 + tg) * 16u;
+    Q4Q_UNROLL for (uint b = 0u; b < 2u; ++b) {
+        uint s = b * 8u + fn;
+        if (s >= nt) continue;
+        uint pid0 = sl[s];
+        uint pid1 = s + 1u < nt ? sl[s + 1u] : 0xFFFFFFFFu;
+        Q4Q_UNROLL for (uint i = 0u; i < 4u; ++i) {
+            uint row = r0 + 8u * i + fm;
+            uint c = 2u * i + b;
+            float v0 = DEFER ? C[c].thread_elements()[0] : T[c].thread_elements()[0];
+            float v1 = DEFER ? C[c].thread_elements()[1] : T[c].thread_elements()[1];
+            if (row < d) {
+                o[size_t(pid0) * d + row] = v0;
+                if (pid1 != 0xFFFFFFFFu) o[size_t(pid1) * d + row] = v1;
+            }
+        }
+    }
+}
+
+// Indirect grid (ceil(d / (32 * SGR)), tiles of the class), 128 threads. FC_N_TOK = class.
+kernel void q4q_xdown(
+    device const uchar* dn [[buffer(0)]],
+    device const half* ih [[buffer(1)]],
+    device const uint* xp [[buffer(2)]],
+    device float* o [[buffer(3)]],
+    constant Q4qXParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    threadgroup half* st [[threadgroup(1)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    Q4qHGrid hgrid = q4q_load_hgrid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_XDN(Q)                                                                                \
+    if (FC_N_TOK == 64u) q4q_xdn_body<Q, 1u, 4u>(dn, ih, xp, o, p, tgp, tid, sgid, lane, hgrid, st);      \
+    else if (FC_N_TOK == 32u) q4q_xdn_body<Q, 2u, 4u>(dn, ih, xp, o, p, tgp, tid, sgid, lane, hgrid, st); \
+    else q4q_xdn_body<Q, 4u, 2u>(dn, ih, xp, o, p, tgp, tid, sgid, lane, hgrid, st);
+    Q4Q_X_SWITCH(FC_QUANT_TYPE, Q4Q_XDN)
+#undef Q4Q_XDN
+}
+
+// out[t * out_stride + i] = sum over k of partial[(t * top_k + k) * d + i] * wts[t * top_k + k],
+// in slot order (a product, then fmas), four columns per thread. Grid (d / 4, n_tok).
+struct Q4qXCombineParams {
+    uint n_tok;
+    uint d;
+    uint top_k;
+    uint out_stride;
+};
+
+kernel void q4q_xcombine(
+    device const float* partial [[buffer(0)]],
+    device const float* wts [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Q4qXCombineParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = 4u * gid.x, t = gid.y;
+    if (i >= p.d || t >= p.n_tok) return;
+    uint wb = t * p.top_k;
+    device const float* pb = partial + size_t(wb) * p.d + i;
+    float4 sum = *(device const float4*)pb * wts[wb];
+    for (uint k = 1u; k < p.top_k; ++k) {
+        sum = fma(*(device const float4*)(pb + size_t(k) * p.d), float4(wts[wb + k]), sum);
+    }
+    *(device float4*)(out + size_t(t) * p.out_stride + i) = sum;
 }
 
 // ============================================================================
@@ -3539,6 +4857,49 @@ inline void q4q_deq8(device const uchar* row, uint k, GP grid, thread float* y) 
         float4 v1 = q4q_signed4(q4q_bytes4(g1) * db, sgn >> 4);
         y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
         y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
+    } else if (QT == Q4T_IQ3S) {
+        uint ib = e >> 5, l = (e >> 3) & 3u;
+        float d = q4q_f16(blk);
+        uint sc = blk[106u + (ib >> 1)];
+        uint scn = (ib & 1u) != 0u ? (sc >> 4) : (sc & 0x0Fu);
+        float db = d * float(1u + 2u * scn);
+        uint qh = blk[66u + ib];
+        uint q01 = *(device const ushort*)(blk + 2u + 8u * ib + 2u * l);
+        uint i0 = (q01 & 0xFFu) | ((qh << (8u - 2u * l)) & 256u);
+        uint i1 = (q01 >> 8) | ((qh << (7u - 2u * l)) & 256u);
+        uint sgn = blk[74u + 4u * ib + l];
+        float4 v0 = q4q_signed4(q4q_bytes4(grid[i0]) * db, sgn);
+        float4 v1 = q4q_signed4(q4q_bytes4(grid[i1]) * db, sgn >> 4);
+        y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
+        y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
+    } else if (QT == Q4T_IQ4XS) {
+        uint ib = e >> 5, j0 = e & 31u;
+        float d = q4q_f16(blk);
+        uint sh16 = *(device const ushort*)(blk + 2u);
+        uint sl = blk[4u + (ib >> 1)];
+        uint ls = ((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((sh16 >> (2u * ib)) & 3u) << 4);
+        float dl = d * float(int(ls) - 32);
+        device const uchar* q = blk + 8u + 16u * ib + (j0 & 15u);
+        uint sh = j0 >= 16u ? 4u : 0u;
+        float4 v0 = q4q_kv4(q4q_ld32(q) >> sh) * dl;
+        float4 v1 = q4q_kv4(q4q_ld32(q + 4u) >> sh) * dl;
+        y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
+        y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
+    } else if (QT == Q4T_Q3K) {
+        uint h = e >> 7, e2 = e & 127u, j = e2 >> 5, l = e2 & 31u, is = l >> 4;
+        float d = q4q_f16(blk + 108u);
+        uint s0 = q4q_ld32(blk + 96u), s1 = q4q_ld32(blk + 100u), s2 = q4q_ld32(blk + 104u);
+        float dl = d * float(int(q4q_q3k_scale(s0, s1, s2, h * 8u + 2u * j + is)) - 32);
+        device const uchar* q = blk + 32u + h * 32u + l;
+        device const uchar* hmp = blk + l;
+        uint q0 = (q4q_ld32(q) >> (2u * j)) & 0x03030303u;
+        uint q1 = (q4q_ld32(q + 4u) >> (2u * j)) & 0x03030303u;
+        uint h0 = (q4q_ld32(hmp) >> (h * 4u + j)) & 0x01010101u;
+        uint h1 = (q4q_ld32(hmp + 4u) >> (h * 4u + j)) & 0x01010101u;
+        float4 v0 = (q4q_bytes4(q0 | (h0 << 2)) - 4.0f) * dl;
+        float4 v1 = (q4q_bytes4(q1 | (h1 << 2)) - 4.0f) * dl;
+        y[0] = v0.x; y[1] = v0.y; y[2] = v0.z; y[3] = v0.w;
+        y[4] = v1.x; y[5] = v1.y; y[6] = v1.z; y[7] = v1.w;
     }
 }
 
@@ -3604,6 +4965,138 @@ struct Q4qDeqParams {
     uint row_bytes;
     uint _pad;
 };
+
+// Gemma dense MLP: out[i] = gelu_pytorch_tanh(gate[i]) * up[i]. `out` may alias `gate`.
+struct Q4qGeluMulParams {
+    uint n;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+kernel void q4q_gelu_mul(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Q4qGeluMulParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < p.n) {
+        float g = gate[gid];
+        out[gid] = gelu_pytorch_tanh(g) * up[gid];
+    }
+}
+
+// ============================================================================
+// Gemma 4 grouped expert gate/up on raw GGUF rows (`[n_exp][2 ff][d]`, gate rows first):
+// moe_inter[t][k][j] = gelu(Wg[e][j] . x[t]) * (Wu[e][j] . x[t]).
+// The plan is the slot-major `MoePlan` of moe.metal. Grid (active experts, ceil(ff / (2 * 8/ks)))
+// from the plan, 128 threads: a half of 16 lanes owns two gate rows and their two up rows, so a
+// lane loads x once per four decoded rows. FC_N_TOK (1, 2 or 4) caps the tokens per pass.
+// ============================================================================
+
+#define Q4Q_GMOE_SLOTS 256u
+#define Q4Q_GMOE_MAX_TOK 16u
+
+struct Q4qGmoePlan {
+    IndirectDispatchArgs gu_dispatch;
+    IndirectDispatchArgs down_dispatch;
+    uint num_active;
+    uint n_tok;
+    uint top_k;
+    uint _pad0;
+    uint active_expert_ids[Q4Q_GMOE_SLOTS];
+    uint expert_tok_counts[Q4Q_GMOE_SLOTS];
+    uint expert_tok_indices[Q4Q_GMOE_SLOTS * Q4Q_GMOE_MAX_TOK];
+    uint expert_tok_kslot[Q4Q_GMOE_SLOTS * Q4Q_GMOE_MAX_TOK];
+    float expert_tok_weights[Q4Q_GMOE_SLOTS * Q4Q_GMOE_MAX_TOK];
+};
+
+struct Q4qGmoeParams {
+    uint d;
+    uint ff;
+    uint top_k;
+    uint row_bytes;
+    uint expert_stride;
+    uint ks;
+    uint _pad0;
+    uint _pad1;
+};
+
+template <uint QT, uint NT, typename GP>
+inline void q4q_gmoe_gu_body(
+    device const uchar* gu_exps, device const float* x, device const Q4qGmoePlan* plan,
+    device float* moe_inter, constant Q4qGmoeParams& p,
+    uint2 tgpig, uint sgid, uint lane, GP grid, threadgroup float* part)
+{
+    uint slot = tgpig.x;
+    uint eid = plan->active_expert_ids[slot];
+    uint cnt = plan->expert_tok_counts[slot];
+    uint hid = sgid * 2u + (lane >> 4);
+    uint sub = lane & 15u;
+    uint ks = p.ks;
+    uint kidx = hid % ks;
+    uint j0 = (tgpig.y * (8u / ks) + hid / ks) * 2u;
+    uint ja = min(j0, p.ff - 1u);
+    uint jb = min(j0 + 1u, p.ff - 1u);
+    device const uchar* we = gu_exps + size_t(eid) * p.expert_stride;
+    device const uchar* rp[4];
+    rp[0] = we + size_t(ja) * p.row_bytes;
+    rp[1] = we + size_t(jb) * p.row_bytes;
+    rp[2] = we + size_t(p.ff + ja) * p.row_bytes;
+    rp[3] = we + size_t(p.ff + jb) * p.row_bytes;
+    uint nblk = p.d >> 8;
+    for (uint p0 = 0u; p0 < cnt; p0 += NT) {
+        uint nt = min(NT, cnt - p0);
+        Q4qXs<NT> xs;
+        xs.base = x;
+        uint dst[NT];
+        for (uint t = 0u; t < NT; ++t) {
+            uint off = slot * Q4Q_GMOE_MAX_TOK + min(p0 + t, cnt - 1u);
+            uint tok = plan->expert_tok_indices[off];
+            xs.off[t] = tok * p.d;
+            dst[t] = (tok * p.top_k + plan->expert_tok_kslot[off]) * p.ff;
+        }
+        float acc[4u * NT];
+        for (uint i = 0u; i < 4u * NT; ++i) acc[i] = 0.0f;
+        q4q_core<QT, NT, 4u>(rp, kidx, ks, nblk, xs, nt, sub, grid, acc);
+        q4q_reduce<4u, NT>(acc, ks, hid, sub, part);
+        if (kidx == 0u && sub == 0u) {
+            for (uint r = 0u; r < 2u; ++r) {
+                uint j = j0 + r;
+                if (j >= p.ff) continue;
+                for (uint t = 0u; t < nt; ++t) {
+                    moe_inter[dst[t] + j] = gelu_pytorch_tanh(acc[r * NT + t]) * acc[(2u + r) * NT + t];
+                }
+            }
+        }
+    }
+}
+
+kernel void q4q_gmoe_gate_up(
+    device const uchar* gu_exps [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const Q4qGmoePlan* plan [[buffer(2)]],
+    device float* moe_inter [[buffer(3)]],
+    constant Q4qGmoeParams& p [[buffer(4)]],
+    threadgroup uint* grid [[threadgroup(0)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8u * 4u * 4u];
+    if (tgpig.x >= plan->num_active) return;
+    uint cnt = plan->expert_tok_counts[tgpig.x];
+    if (cnt == 0u) return;
+    Q4qHGrid tgrid = q4q_load_hgrid(FC_QUANT_TYPE, grid, tid, 128u);
+#define Q4Q_GMOE_GU(Q)                                                                                       \
+    if (FC_N_TOK == 1u || cnt <= 1u) q4q_gmoe_gu_body<Q, 1u>(gu_exps, x, plan, moe_inter, p, tgpig, sgid, lane, tgrid, part); \
+    else if (FC_N_TOK == 2u || cnt == 2u) q4q_gmoe_gu_body<Q, 2u>(gu_exps, x, plan, moe_inter, p, tgpig, sgid, lane, tgrid, part); \
+    else q4q_gmoe_gu_body<Q, 4u>(gu_exps, x, plan, moe_inter, p, tgpig, sgid, lane, tgrid, part);
+    Q4Q_SWITCH_QT(FC_QUANT_TYPE, Q4Q_GMOE_GU)
+#undef Q4Q_GMOE_GU
+}
 
 // Test helper: out[r][c] = dequant(W)[r][c]. Grid (rows), 128 threads.
 kernel void q4q_dequant_rows(
