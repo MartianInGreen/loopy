@@ -511,8 +511,8 @@ Everything below has run on the RTX 5090 box (CUDA 13.0, driver 580). `cargo tes
 | DSpark drafter, CPU | `crates/loopy-core/src/dspark_config.rs`, `dspark_cpu_ref.rs` | 7 tests, including a speculative loop that must equal plain greedy |
 | Device weight layout | `crates/loopy-cuda/src/inkling2_layout.rs` | Host mirror of the repack, tested against `dequantize_row_nvfp4` |
 | Decode kernels | `crates/loopy-cuda/kernels/inkling2.cu` | nvcc, SASS and PDL scan |
-| Decode megakernel | `crates/loopy-cuda/kernels/inkling2_mega.cu`, `inkling2_mega_api.h` | nvcc (`sm_120a`/`sm_120`), 0 spills (203 regs) and PDL scan; `test_inkling2_mega_parity` passes (`LOOPY_INKLING2_MEGA`, default off) |
-| Batched decode kernels | `crates/loopy-cuda/kernels/inkling2_batch.cu`, `inkling2_batch_api.h` | nvcc and stack-0 verification; synthetic F16/FP8 and real `B=8`/`B=32` tests pass |
+| Decode megakernel | `crates/loopy-cuda/kernels/inkling2_mega.cu`, `inkling2_mega_api.h` | nvcc `sm_120a`/`sm_120`, 128 regs, 0 spills, `test_inkling2_mega_parity` & real 128/128 greedy parity pass; `LOOPY_INKLING2_MEGA` default off |
+| Batched decode kernels | `crates/loopy-cuda/kernels/inkling2_batch.cu`, `inkling2_batch_api.h` | nvcc, 0 spills in ptxas; synthetic F16/FP8 and real `B=8`/`B=32`/`B=128` runs pass |
 | Split-K decode attention | `crates/loopy-cuda/kernels/inkling2_attn.cu` | nvcc, SASS, f64 host model of the split and merge order |
 | Fast prefill GEMMs | `crates/loopy-cuda/kernels/inkling2_prefill.cu` | nvcc, SASS, 17 host tests of encoders, quantizers, plans and scratch sizing |
 | Prefill flash attention | `crates/loopy-cuda/kernels/inkling2_prefill_attn.cu` | nvcc and SASS |
@@ -554,14 +554,14 @@ DSpark acceptance on 4 short chat prompts at thinking effort 0, 64 new tokens ea
 - Prompts over 16 tokens run through `Inkling2FastPrefill` in chunks of up to 2,048 tokens (sized from free device memory), then run output mix and the LM head on the last row.
 - Dense `Q8_0` GEMMs use 3-stage `cp.async`, 128-row tiles, split-K on small grids, and one launch per shared input. `ink2_prefill` fuses SiTU and the down-projection input encoding in the gate/up epilogue, hoists reciprocal block scales across `situ_quantize_tile` and `pf_prep_kernel`, vectorizes `pf_moe_combine_conv_vec4_kernel` and `pf_conv_resid_vec4_kernel`, and sizes `loopy_cuda_ink2pf_kv_prep` blocks by `head_dim`.
 - Router and loop controllers run batched BF16 tensor-core GEMMs with high/low activation splitting.
-- NVFP4 experts take a tier from `LOOPY_INKLING2_PREFILL_FP4`: `nvfp4` (default when hardware FP4 MMA is present and `hidden_size >= 256`), `nvfp4x2` (default for narrow `hidden_size < 256` synthetic models), or `int`. Non-`sm_120a` builds fall back to `int`.
+- NVFP4 experts take a tier from `LOOPY_INKLING2_PREFILL_FP4`: `nvfp4` (default when hardware FP4 MMA is present and `hidden_size >= 256`), `nvfp4x2` (default for narrow `hidden_size < 256` synthetic models), or `int`. Non-`sm_120a` builds fall back to `int`. On `nvfp4`, `mm_kernel_f4f_k128` (`BK=128`, 3-stage `cp.async`, `LOOPY_INKLING2_PF_K128=1` default) halves K iterations while preserving `pf_situ` reference parity.
 - Attention uses tensor-core flash attention with relative bias via Toeplitz MMA and the sink folded into the softmax start.
 
 ### Batched path (`serve --parallel` and `bench --batch`)
 
-- `BatchInkling2Engine` (`crates/loopy-engine/src/cuda/inkling2_batch.rs`, `inkling2_batch.cu`) serves concurrent sequences with CUDA graph capture (`LOOPY_INKLING2_BATCH_GRAPH=1`), F16 KV below `max_batch = 32`, and FP8 E4M3 KV at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP8_KV`).
+- `BatchInkling2Engine` (`crates/loopy-engine/src/cuda/inkling2_batch.rs`, `inkling2_batch.cu`) serves up to `INK2B_MAX_BATCH = 128` concurrent sequences with CUDA graph capture (`LOOPY_INKLING2_BATCH_GRAPH=1`), per-engine `hist_rows = 4`, VRAM-aware `max_context` capping, `MIN_SPLITS=1, TARGET_MULT=2` split-K scheduling, F16 KV below `max_batch = 32`, and FP8 E4M3 KV at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP8_KV`).
 - Dense projections switch from GEMV to tensor-core GEMMs at `n_active >= 8` (`LOOPY_INKLING2_BATCH_GEMM_MIN=8`), MoE defaults to persistent scheduling (`LOOPY_INKLING2_BATCH_MOE_PERSIST=1`, uniform `BN=16` or `32`), MoE combines/post-convs fuse via `moe_combine_post_conv`, and the LM head reduces argmax partials directly via `argmax_partials`.
-- Batched MoE defaults to `Fp4Tier::Int` below `max_batch = 16` (preserving single-stream token parity at `B=8`) and `Fp4Tier::Nvfp4x2` at `max_batch >= 16` (`LOOPY_INKLING2_BATCH_FP4`, with `LOOPY_INKLING2_BATCH_Q8_INT8=1` when not `int`).
+- Batched MoE defaults to `Fp4Tier::Int` below `max_batch = 16`, `Fp4Tier::Nvfp4x2` at `max_batch` 16..31 (preserving single-stream token parity at `B=16`), and `Fp4Tier::Nvfp4` at `max_batch >= 32` (`LOOPY_INKLING2_BATCH_FP4`, with `LOOPY_INKLING2_BATCH_Q8_INT8=1` when not `int`).
 
 ### Environment switches
 
@@ -575,30 +575,32 @@ Profiling: `LOOPY_INKLING2_PROFILE`, `LOOPY_INKLING2_PREFILL_PROFILE`. Tests rea
 
 ### Box results
 
-RTX 5090, CUDA 13.0, llama.cpp at the pinned commit, `bench-inkling2` with 5 interleaved rounds (`2026-12-13`). Reports are in `bench/results/comparison_inkling2_5090.md` and `bench/results/comparison_inkling2_dspark_5090.md`.
+RTX 5090, CUDA 13.0, llama.cpp at the pinned commit, `compare.py` with 5 interleaved rounds (`2026-12-13 22:38 UTC`). Reports are in `bench/results/comparison_inkling2_5090.md` and `bench/results/comparison_inkling2_dspark_5090.md`.
 
 | Case | llama.cpp tok/s | loopy prior (`12-08`) | loopy current (`12-13`) | vs llama.cpp |
 |---|---:|---:|---:|---:|
-| `pp128` | 3,585.3 | 2,770.4 | 4,036.2 | 1.13x |
-| `pp512` | 7,654.6 | 6,178.9 | 10,095.8 | 1.32x |
-| `pp2048` | 6,757.5 | 9,334.6 | 15,979.5 | 2.36x |
-| `tg128` | 133.2 | 210.8 | 211.7 | 1.59x |
-| `tg256` | 134.2 | 209.9 | 210.7 | 1.57x |
+| `pp128` | 3,585.2 | 2,770.4 | 4,813.6 | 1.34x |
+| `pp512` | 7,654.4 | 6,178.9 | 11,548.8 | 1.51x |
+| `pp2048` | 6,757.5 | 9,334.6 | 17,590.2 | 2.60x |
+| `tg128` | 133.1 | 210.8 | 211.7 | 1.59x |
+| `tg256` | 134.1 | 209.9 | 210.7 | 1.57x |
 
 End to end across the 4 bench prompts (`short_qa`, `code_refactor`, `long_context`, `story_gen`):
 
-- Plain decode (`loopy:off`): 201.0 to 210.7 tok/s (mean 206.7) vs `llama:none` at 123.4 to 127.6 tok/s (mean 125.8). Long-context prefill (3,055 tokens) hits 14,692.5 tok/s (`207.9 ms` TTFT) vs `llama:none` at 5,221.8 tok/s (`621.4 ms` TTFT).
-- DSpark decode (`loopy:mtp`): 216.1 to 283.4 tok/s (mean 244.6 tok/s, 1.94x vs `llama:none`), accepting 2.21 to 3.32 tokens per verify step (`55.8%` to `81.9%`). Two default fixes unlocked this over the initial 142 to 192 tok/s DSpark run: setting the Inkling 2 DSpark shortlist default to 0 (removing false confidence gating and vocabulary truncation) and turning `LOOPY_DSPARK_SUFFIX` off by default so 2-token history hits no longer preempt stronger neural drafts.
-- Real-model prefill tiers in `test_real_inkling2_mini_fast_prefill` (`pp128` / `pp512` / `pp2048`): `int` hits 3,582 / 7,460 / 9,285 tok/s, `nvfp4x2` hits 4,046 / 11,301 / 14,401 tok/s, and `nvfp4` hits 4,094 / 12,373 / 16,541 tok/s.
-- Opt-in load-time Q8-to-NVFP4 repack (`--repack all`, separate `loopy bench` run): plain `tg128` reaches 242.1 tok/s (4-prompt mean 235.6), and `--repack all` with DSpark reaches a 4-prompt mean of 265.7 tok/s (`304.8 tok/s` on `long_context`), trading exact Q8 parity (`2/4` or `3/4` near-ties vs `4/4` default).
-- Batched concurrent decode (5 interleaved rounds vs `llama-server` for `B=8, 16`, plus 3-round standalone `loopy bench` medians for `B=32, 64` since `llama-server` OOMs at `B=32` trying to allocate 7,680 MiB of KV cache):
+- Plain decode (`loopy:off`): 201.0 to 210.7 tok/s (mean 206.7) vs `llama:none` at 123.1 to 128.7 tok/s (mean 126.4). Long-context prefill (3,055 tokens) hits 16,306.0 tok/s (`187.4 ms` TTFT) vs `llama:none` at 5,255.1 tok/s (`621.4 ms` TTFT).
+- DSpark decode (`loopy:mtp`): 219.4 to 288.9 tok/s (mean 246.7 tok/s, 1.95x vs `llama:none`), accepting 2.28 to 3.32 tokens per verify step (`53.6%` to `81.9%`). Keeping `blk.0..2` and `target_out` as `Q8_0` plus switching `markov_w2` and `joint_proj` to `Q8_0` (`825 MiB`) and disabling shortlist/suffix overrides keeps DSpark ahead on all four prompts.
+- Real-model prefill tiers in `test_real_inkling2_mini_fast_prefill` (`pp128` / `pp512` / `pp2048`): `int` hits 3,564 / 7,454 / 9,274 tok/s, `nvfp4x2` hits 4,041 / 11,296 / 14,422 tok/s, and `nvfp4` hits 5,129 / 13,907 / 18,164 tok/s.
+- Opt-in load-time Q8-to-NVFP4 repack (`--repack all`, standalone `loopy bench`): plain `tg128` reaches 242.83 tok/s (4-prompt mean 236.20), DSpark reaches a 4-prompt mean of 257.33 tok/s (`300.22 tok/s` on `long_context`), and `batch128` `synthetic64` reaches `6,561.02 agg tok/s`.
+- Batched concurrent decode (5 interleaved rounds vs `llama-server` for `B=8, 16`, plus standalone `loopy bench` for `B=32, 64, 128` since `llama-server` OOMs at `B=32` trying to allocate 7,680 MiB of KV cache):
 
 | Batch size | `llama-server` agg tok/s | `loopy` agg tok/s | Speedup | Notes |
 |---|---:|---:|---:|---|
-| `B=8` | 317.2 | 487.1 | 1.54x | `loopy` 0/40 slot parity fails vs `llama` 5/40; TTFT 371 ms vs 1,208 ms |
-| `B=16` | 333.2 | 919.6 | 2.76x | `loopy` 0/80 slot parity fails vs `llama` 3/80; TTFT 719 ms vs 1,853 ms |
-| `B=32` | OOM | 1,493.1 | n/a | 3-round standalone `loopy bench` median (`per_stream 46.7 tok/s`); 3,085.7 agg tok/s on 32-tok short prompt test |
-| `B=64` | OOM | 2,652.5 | n/a | 3-round standalone `loopy bench` median (`per_stream 41.5 tok/s`) |
+| `B=8` | 315.7 | 488.3 | 1.55x | `F16 KV` (`Int` tier); `0/40` vs `live llama:none`, `30/40` vs own single-stream (llama `4/40`); TTFT 321 ms vs 1,372 ms |
+| `B=16` | 335.9 | 927.6 | 2.76x | `F16 KV` (`Nvfp4x2` tier); `0/80` vs `live llama:none`, `20/80` vs own single-stream (llama `3/80`); TTFT 621 ms vs 1,949 ms |
+| `B=32` | OOM | 1,833.0 | n/a | `FP8 KV` (`Nvfp4` tier) standalone `loopy bench` on 4 prompts (`per_stream 57.3 tok/s`) |
+| `B=64` | OOM | 3,223.7 | n/a | `FP8 KV` standalone `loopy bench` on 4 prompts (`per_stream 50.4 tok/s`) |
+| `B=96` | OOM | 4,678.0 | n/a | `FP8 KV` standalone on 3 short prompts (`long_context` > `2,752` VRAM ctx cap); `synthetic64` hits `5,832.0` |
+| `B=128` | OOM | 6,405.8 | n/a | `FP8 KV` standalone on `synthetic64` (`6,561.0` with `--repack all`) |
 
 Parity against `bench/results/inkling2_f32_reference.json`: `loopy:off`, `loopy:suffix`, and `loopy:mtp` each show 4/4 divergences at reference near-ties (margin 0.03 to 0.09 logits); `llama:none` and `llama:ngram-simple` show 3/4 near-ties plus non-near-tie divergences on `story_gen` (margin 0.31 and 0.48).
 
@@ -655,11 +657,11 @@ Planning numbers from before the box run, next to the measured ones.
 
 | Metric | Planned, first run | Planned, after tuning | Measured (`12-08`) | Measured (`12-13`) | Ceiling |
 |---|---:|---:|---:|---:|---:|
-| Plain decode, tg128 | 150 to 220 tok/s | 240 to 290 tok/s | 210.8 tok/s | 211.7 tok/s (242.1 `--repack all`) | 464 tok/s (3.87 GB per token with BF16 controllers) |
-| Decode with DSpark (`--spec mtp`) | about plain | plain plus 0 to 20% | 142 to 192 tok/s | 216.1 to 283.4 tok/s (244.6 mean; 265.7 `--repack all`) | set by acceptance |
-| Prefill pp128 | about 3,000 tok/s (`int`) | | 2,770 tok/s | 4,036 tok/s (`nvfp4`) | bound by active experts |
-| Prefill pp512 | 3,900 / 7,300 / 8,500 tok/s | | 6,179 tok/s | 10,096 tok/s (`nvfp4`) | |
-| Prefill pp2048 | 5,500 / 10,000 / 12,000 tok/s | | 9,335 tok/s | 15,980 tok/s (`nvfp4`) | |
-| Batched decode `B=16` / `B=32` / `B=64` | | | not run | 919.6 / 1,493.1 / 2,652.5 agg tok/s | |
+| Plain decode, tg128 | 150 to 220 tok/s | 240 to 290 tok/s | 210.8 tok/s | 211.7 tok/s (242.8 `--repack all`) | 464 tok/s (3.87 GB per token with BF16 controllers) |
+| Decode with DSpark (`--spec mtp`) | about plain | plain plus 0 to 20% | 142 to 192 tok/s | 219.4 to 288.9 tok/s (246.7 mean; 257.3 `--repack all`) | set by acceptance |
+| Prefill pp128 | about 3,000 tok/s (`int`) | | 2,770 tok/s | 4,814 tok/s (`nvfp4`) | bound by active experts |
+| Prefill pp512 | 3,900 / 7,300 / 8,500 tok/s | | 6,179 tok/s | 11,549 tok/s (`nvfp4`) | |
+| Prefill pp2048 | 5,500 / 10,000 / 12,000 tok/s | | 9,335 tok/s | 17,590 tok/s (`nvfp4`) | |
+| Batched decode `B=16` / `B=32` / `B=64` / `B=128` | | | not run | 927.6 / 1,833.0 / 3,223.7 / 6,405.8 `synthetic64` agg tok/s | |
 
-Single-stream plain decode sits at 46% of the un-repacked bandwidth ceiling (484 launches per step), reaching 52% (`242.1 tok/s`) with `--repack all`. With stack spills cleared, grouped mix disabled on small windows, and DSpark shortlist and suffix overrides disabled, speculative decoding beats plain decode across all four benchmark prompts (216.1 to 283.4 tok/s). Prefill reaches 15,980 tok/s on `pp2048` (`nvfp4` default) and concurrent serving scales to 2,653 agg tok/s at `B=64`.
+Single-stream plain decode sits at 46% of the un-repacked bandwidth ceiling (484 launches per step), reaching 52% (`242.8 tok/s`) with `--repack all`. With `Q8_0` DSpark matrices, shortlist and suffix overrides disabled, speculative decoding averages 246.7 tok/s (`288.9 tok/s` on `long_context`). Prefill reaches 17,590 tok/s on `pp2048` (`BK=128` `nvfp4` default) and concurrent serving scales to 3,224 agg tok/s at `B=64` on 4 prompts and 6,406 agg tok/s at `B=128` on `synthetic64`.
