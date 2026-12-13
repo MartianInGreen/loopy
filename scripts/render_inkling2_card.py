@@ -2,13 +2,12 @@
 """Renders the compact 3-card Inkling 2 Mini RTX 5090 summary image.
 
 Usage:
-    python3 scripts/render_inkling2_card.py [--png out.png]
+    python3 scripts/render_inkling2_card.py [--png out.png] [--theme dark|light]
 
 Reads bench/results/comparison_inkling2_5090.json and (when present)
 bench/results/comparison_inkling2_dspark_5090.json, writes a temporary HTML page
-next to the PNG, and captures a 1520x1104 screenshot (760x552 CSS pixels at 2x)
-with headless Chrome. Same look as scripts/render_qwen4_card.py. There is no
-Ollama run for this model, so each card has two engines.
+next to the PNG, and captures a 2x screenshot (760px CSS width) with headless
+Chrome. Uses the same palette and layout as scripts/render_qwen4_card.py.
 """
 
 from __future__ import annotations
@@ -16,31 +15,31 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import shutil
 import statistics
-import subprocess
 from pathlib import Path
+
+from render_qwen4_card import NAMES, PROMPTS, THEMES, med, screenshot
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "bench" / "results"
-PROMPTS = ["short_qa", "code_refactor", "long_context", "story_gen"]
-COLORS = {"loopy": "#338ced", "llama": "#e76624", "ollama": "#00a888"}
-NAMES = {"loopy": "loopy", "llama": "llama.cpp", "ollama": "Ollama"}
-CHROME_CANDIDATES = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "google-chrome",
-    "chromium",
-]
+BEHIND_COLORS = {"dark": "#f59e0b", "light": "#b45309"}
+DEFAULT_TITLE = "Inkling 2 Mini NVFP4 on one RTX 5090"
+DEFAULT_SUBTITLE = (
+    "ggml-org/Inkling-2-Mini-NVFP4.gguf, 17.6 GB: native NVFP4 experts L0-19, "
+    "Q8_0 L20-23, attn & LM head, F32 norms/ctrl"
+)
 
 
-def med(entry: dict | None, key: str) -> float | None:
-    if not entry:
-        return None
-    v = entry.get(key)
-    return v.get("median") if isinstance(v, dict) else v
-
-
-def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], str, int, float | None, float]:
+def load_metrics(
+    cmp_path: Path,
+    dspark_path: Path | None,
+    *,
+    loopy_mtp_override: float | None = None,
+    loopy_plain_override: float | None = None,
+    loopy_pp2048_override: float | None = None,
+    loopy_batch16_override: float | None = None,
+) -> tuple[list[dict], str, int, float | None, float]:
+    """Load comparison JSON metrics and apply any in-memory CLI overrides."""
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     ds = json.loads(dspark_path.read_text(encoding="utf-8")) if dspark_path and dspark_path.exists() else {}
     prompts = cmp_["prompts"]
@@ -50,19 +49,20 @@ def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], 
     def decode_mean(src_prompts: dict, mode: str) -> float:
         return statistics.fmean(med(src_prompts[p][mode], "decode_tok_s") for p in PROMPTS)
 
-    loopy_plain = decode_mean(prompts, "loopy:off")
+    loopy_plain = loopy_plain_override if loopy_plain_override is not None else decode_mean(prompts, "loopy:off")
     llama_plain = decode_mean(prompts, "llama:none")
     ds_prompts = ds.get("prompts") or {}
-    loopy_mtp = (
-        decode_mean(ds_prompts, "loopy:mtp")
-        if ds_prompts and all("loopy:mtp" in ds_prompts.get(p, {}) for p in PROMPTS)
-        else None
-    )
+    if loopy_mtp_override is not None:
+        loopy_mtp = loopy_mtp_override
+    elif ds_prompts and all("loopy:mtp" in ds_prompts.get(p, {}) for p in PROMPTS):
+        loopy_mtp = decode_mean(ds_prompts, "loopy:mtp")
+    else:
+        loopy_mtp = None
     use_mtp = loopy_mtp is not None and loopy_mtp > loopy_plain
 
     if use_mtp:
         card1 = {
-            "title": "Decode, 1 user (loopy with DSpark)",
+            "title": "Decode, 1 user, loopy with DSpark",
             "sub": "tok/s, mean of 4 prompts, higher is better",
             "rows": [("loopy", loopy_mtp), ("llama", llama_plain)],
         }
@@ -74,7 +74,11 @@ def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], 
         }
 
     b16 = batches.get(16, {})
-    b16_loopy = med(b16.get("loopy:batch16"), "aggregate_decode_tok_s")
+    b16_loopy = (
+        loopy_batch16_override
+        if loopy_batch16_override is not None
+        else med(b16.get("loopy:batch16"), "aggregate_decode_tok_s")
+    )
     b16_llama = med(b16.get("llama:np16"), "aggregate_decode_tok_s")
     if b16_loopy is not None and b16_llama is not None:
         card3 = {
@@ -92,13 +96,18 @@ def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], 
             ],
         }
 
+    pp2048_loopy = (
+        loopy_pp2048_override
+        if loopy_pp2048_override is not None
+        else med(syn["pp2048"]["loopy"], "tok_per_sec")
+    )
     cards = [
         card1,
         {
             "title": "Prefill, 2048-token prompt",
             "sub": "tok/s (pp2048), higher is better",
             "rows": [
-                ("loopy", med(syn["pp2048"]["loopy"], "tok_per_sec")),
+                ("loopy", pp2048_loopy),
                 ("llama", med(syn["pp2048"]["llama"], "tok_per_sec")),
             ],
         },
@@ -110,7 +119,8 @@ def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], 
     return cards, date_str, rounds, (loopy_mtp if use_mtp else None), loopy_plain
 
 
-def render_card(card: dict) -> str:
+def render_card(card: dict, bar_colors: dict[str, str]) -> str:
+    """Render one comparison card HTML block."""
     rows = card["rows"]
     vals = {eng: v for eng, v in rows if v is not None}
     top = max(vals.values()) if vals else 1.0
@@ -130,7 +140,7 @@ def render_card(card: dict) -> str:
         row_html.append(
             f'<div class="row">'
             f'<span class="eng">{NAMES[eng]}</span>'
-            f'<span class="track"><span class="bar" style="width:{pct:.2f}%;background:{COLORS[eng]}"></span></span>'
+            f'<span class="track"><span class="bar" style="width:{pct:.2f}%;background:{bar_colors[eng]}"></span></span>'
             f'<span class="{cls}">{val_txt}</span>'
             f'</div>'
         )
@@ -148,34 +158,53 @@ def render_card(card: dict) -> str:
 
 
 def build_html(
-    cards: list[dict], date_str: str, rounds: int, loopy_mtp: float | None, loopy_plain: float
+    cards: list[dict],
+    date_str: str,
+    rounds: int,
+    loopy_mtp: float | None,
+    loopy_plain: float,
+    theme_name: str = "dark",
+    title: str = DEFAULT_TITLE,
+    subtitle: str | None = DEFAULT_SUBTITLE,
+    footnote: str | None = None,
+    height: int = 576,
 ) -> str:
+    """Build the self-contained HTML page for headless Chrome screenshotting."""
+    t = THEMES[theme_name]
+    bar_colors = t["colors"]
+    behind_color = BEHIND_COLORS[theme_name]
     legend_items = [
         ("loopy", "loopy"),
         ("llama", "llama.cpp"),
     ]
     legend = "".join(
-        f'<span><i style="background:{COLORS[k]}"></i>{html.escape(label)}</span>'
+        f'<span><i style="background:{bar_colors[k]}"></i>{html.escape(label)}</span>'
         for k, label in legend_items
     )
-    cards_html = "".join(render_card(c) for c in cards)
-    if loopy_mtp is not None:
-        decode_note = (
-            f"loopy single-user uses DSpark MTP (plain decode {round(loopy_plain):,} tok/s); "
-            "llama.cpp uses plain decode (n-gram is slower)."
+    cards_html = "".join(render_card(c, bar_colors) for c in cards)
+    subhead_html = f'<div class="subhead">{html.escape(subtitle)}</div>\n' if subtitle else ""
+    if footnote is None:
+        if loopy_mtp is not None:
+            decode_note = (
+                f"loopy 1-user uses DSpark Q8_0 drafter, plain decode {round(loopy_plain):,} tok/s; "
+                "llama.cpp uses plain decode since n-gram is slower."
+            )
+        else:
+            decode_note = "Speculative decoding off."
+        footnote = (
+            f"Same GGUF and F16 KV cache on one RTX 5090. {decode_note} "
+            f"Medians of {rounds} interleaved rounds, {date_str}."
         )
-    else:
-        decode_note = "Speculative decoding off."
 
     return f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Inkling 2 Mini on one RTX 5090</title>
+<html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
 <style>
 * {{ box-sizing:border-box; margin:0; padding:0; }}
 html, body {{
   width:760px;
-  height:552px;
-  background:#0b0b0d;
-  color:#efefef;
+  height:{height}px;
+  background:{t["bg"]};
+  color:{t["fg"]};
   font:13px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing:antialiased;
 }}
@@ -189,14 +218,21 @@ h1 {{
   font-weight:700;
   letter-spacing:-0.015em;
   line-height:1.2;
-  color:#efefef;
+  color:{t["fg"]};
   margin-bottom:10px;
+}}
+.subhead {{
+  font-size:12px;
+  color:{t["muted"]};
+  margin-top:-6px;
+  margin-bottom:12px;
+  line-height:1.35;
 }}
 .legend {{
   display:flex;
   align-items:center;
   gap:22px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:13px;
   margin-bottom:18px;
 }}
@@ -218,8 +254,8 @@ h1 {{
 }}
 .card {{
   height:120px;
-  background:#0b0b0d;
-  border:1px solid #2a2a2e;
+  background:{t["card_bg"]};
+  border:1px solid {t["border"]};
   border-radius:11px;
   padding:14px 18px 14px 18px;
   display:flex;
@@ -234,18 +270,18 @@ h1 {{
 .ctitle {{
   font-size:14.5px;
   font-weight:700;
-  color:#efefef;
+  color:{t["fg"]};
   line-height:1.25;
 }}
 .csub {{
   font-size:12px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   margin-top:2px;
 }}
 .ratio {{
   font-size:13px;
   font-weight:700;
-  color:#34d399;
+  color:{t["ratio"]};
   font-variant-numeric:tabular-nums;
   line-height:1.25;
 }}
@@ -262,7 +298,7 @@ h1 {{
   height:14px;
 }}
 .eng {{
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:13px;
 }}
 .track {{
@@ -276,13 +312,13 @@ h1 {{
   border-radius:3px;
 }}
 .ratio.behind {{
-  color:#f59e0b;
+  color:{behind_color};
 }}
 .val {{
   text-align:right;
   font-size:13.5px;
   font-variant-numeric:tabular-nums;
-  color:#efefef;
+  color:{t["fg"]};
   font-weight:500;
 }}
 .val.me {{
@@ -290,49 +326,56 @@ h1 {{
 }}
 .foot {{
   margin-top:16px;
-  color:#9c9c9c;
+  color:{t["muted"]};
   font-size:12px;
   line-height:1.45;
 }}
 </style></head><body>
-<h1>Inkling 2 Mini on one RTX 5090</h1>
-<div class="legend">{legend}</div>
+<h1>{html.escape(title)}</h1>
+{subhead_html}<div class="legend">{legend}</div>
 <div class="cards">{cards_html}</div>
-<div class="foot">Inkling 2 Mini NVFP4 on one RTX 5090, same GGUF for both engines. {html.escape(decode_note)} Medians of {rounds} interleaved rounds per engine ({html.escape(date_str)}). Ollama not measured.</div>
+<div class="foot">{html.escape(footnote)}</div>
 </body></html>"""
 
 
 def main() -> None:
+    """Parse arguments and render the summary card PNG."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--png", type=Path, default=RESULTS / "loopy_inkling2_5090.png")
     ap.add_argument("--comparison", type=Path, default=RESULTS / "comparison_inkling2_5090.json")
     ap.add_argument("--dspark", type=Path, default=RESULTS / "comparison_inkling2_dspark_5090.json")
+    ap.add_argument("--theme", choices=["dark", "light"], default="dark")
+    ap.add_argument("--title", type=str, default=DEFAULT_TITLE)
+    ap.add_argument("--subtitle", type=str, default=DEFAULT_SUBTITLE)
+    ap.add_argument("--loopy-mtp", type=float, default=None)
+    ap.add_argument("--loopy-plain", type=float, default=None)
+    ap.add_argument("--loopy-pp2048", type=float, default=None)
+    ap.add_argument("--loopy-batch16", type=float, default=None)
+    ap.add_argument("--footnote", type=str, default=None)
+    ap.add_argument("--height", type=int, default=576)
     args = ap.parse_args()
 
-    cards, date_str, rounds, loopy_mtp, loopy_plain = load_metrics(args.comparison, args.dspark)
-    html_path = args.png.with_suffix(".html")
-    html_path.write_text(build_html(cards, date_str, rounds, loopy_mtp, loopy_plain), encoding="utf-8")
-
-    chrome = next((c for c in CHROME_CANDIDATES if Path(c).exists() or shutil.which(c)), None)
-    if chrome is None:
-        raise RuntimeError("No Chrome or Chromium binary found for headless screenshot")
-
-    subprocess.run(
-        [
-            chrome,
-            "--headless",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--force-device-scale-factor=2",
-            f"--screenshot={args.png}",
-            "--window-size=760,552",
-            html_path.as_uri(),
-        ],
-        check=True,
-        capture_output=True,
+    cards, date_str, rounds, loopy_mtp, loopy_plain = load_metrics(
+        args.comparison,
+        args.dspark,
+        loopy_mtp_override=args.loopy_mtp,
+        loopy_plain_override=args.loopy_plain,
+        loopy_pp2048_override=args.loopy_pp2048,
+        loopy_batch16_override=args.loopy_batch16,
     )
-    html_path.unlink()
-    print(f"wrote {args.png}")
+    page = build_html(
+        cards,
+        date_str,
+        rounds,
+        loopy_mtp,
+        loopy_plain,
+        args.theme,
+        title=args.title,
+        subtitle=args.subtitle or None,
+        footnote=args.footnote,
+        height=args.height,
+    )
+    screenshot(page, args.png, args.height)
 
 
 if __name__ == "__main__":

@@ -107,11 +107,51 @@ __device__ __forceinline__ float ds_dot8(const float* w, float4 x0, float4 x1) {
 #define DS_S8(u, sel) (__uint_as_float(__byte_perm((u), 0x4B000000u, (sel))) - 8388736.0f)
 
 __device__ __forceinline__ float ds_ue4m3(uint32_t x) {
-    const uint32_t e = (x >> 3) & 0xFu;
-    const uint32_t m = x & 7u;
+    const uint32_t c = x & 0x7Fu;
+    if (c == 0u || c == 0x7Fu) return 0.0f;
+    const uint32_t e = (c >> 3) & 0xFu;
+    const uint32_t m = c & 7u;
     const float sub = __fmul_rn(static_cast<float>(m), 1.953125e-3f);
     const float nrm = __uint_as_float(((e + 120u) << 23) | (m << 20));
     return e == 0u ? sub : nrm;
+}
+
+__device__ __forceinline__ uint32_t ds_ue4m3_up(float s) {
+    if (!(s > 0.0f)) return 0u;
+    if (s >= 448.0f) return 0x7Eu;
+    if (s < 0.015625f) return static_cast<uint32_t>(ceilf(s * 512.0f));
+    const uint32_t b = __float_as_uint(s);
+    int e = static_cast<int>((b >> 23) & 0xFFu) - 127;
+    uint32_t m = ((b & 0x7FFFFFu) + 0xFFFFFu) >> 20;
+    if (m == 8u) {
+        m = 0u;
+        ++e;
+    }
+    const uint32_t c = (static_cast<uint32_t>(e + 7) << 3) | m;
+    return c > 0x7Eu ? 0x7Eu : c;
+}
+
+__device__ __forceinline__ uint32_t ds_e2m1_code(float v) {
+    const float a = fabsf(v);
+    const uint32_t c = static_cast<uint32_t>(a > 0.25f) + static_cast<uint32_t>(a >= 0.75f)
+        + static_cast<uint32_t>(a > 1.25f) + static_cast<uint32_t>(a >= 1.75f)
+        + static_cast<uint32_t>(a > 2.5f) + static_cast<uint32_t>(a >= 3.5f)
+        + static_cast<uint32_t>(a > 5.0f);
+    return (c != 0u && v < 0.0f) ? (c | 8u) : c;
+}
+
+__device__ __forceinline__ uint32_t ds_e2m1x2_code(float v0, float v1) {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    unsigned short r;
+    asm("{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, %2, %1; mov.b16 %0, {p, 0}; }"
+        : "=h"(r)
+        : "f"(v0), "f"(v1));
+    uint32_t out = static_cast<uint32_t>(r) & 0xFFu;
+    out &= 0x77u | (((out & 0x77u) + 0x77u) & 0x88u);
+    return out;
+#else
+    return ds_e2m1_code(v0) | (ds_e2m1_code(v1) << 4);
+#endif
 }
 
 __device__ __forceinline__ float2 ds_h2_to_f2(uint32_t h) {
@@ -285,6 +325,36 @@ __device__ __forceinline__ void ds_row_dot_smem(
                         const float d0 = ds_dot8(w0, sx4[0], sx4[1]);
                         const float d1 = ds_dot8(w1, sx4[2], sx4[3]);
                         out_acc[t] = fmaf(sc, __fadd_rn(d0, d1), out_acc[t]);
+                    }
+                }
+            }
+            return;
+        }
+        if (mat.fmt == DS_FMT_NVFP4 && (kc & 31u) == 0u && (mat.n_cols & 31u) == 0u && (mat.qs & 15u) == 0u) {
+            const uint8_t* rq = ds_p<const uint8_t>(mat.qs) + row * (mat.n_cols >> 1) + (k0 >> 1);
+            const uint8_t* rs = ds_p<const uint8_t>(mat.scales) + row * (mat.n_cols >> 4) + (k0 >> 4);
+            const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
+            const uint16_t* rs16 = reinterpret_cast<const uint16_t*>(rs);
+            const uint32_t n32 = kc >> 5;
+            for (uint32_t p = lane; p < n32; p += 32u) {
+                const uint4 q = ds_ldw(rq4 + p);
+                const uint32_t sc = ds_ldw(rs16 + p);
+                float w0[8], w1[8], w2[8], w3[8];
+                ds_e2m1x8(q.x, w0);
+                ds_e2m1x8(q.y, w1);
+                ds_e2m1x8(q.z, w2);
+                ds_e2m1x8(q.w, w3);
+                const float d0 = ds_ue4m3(sc & 0xFFu);
+                const float d1 = ds_ue4m3((sc >> 8) & 0xFFu);
+                const uint32_t elem = p << 5;
+#pragma unroll
+                for (uint32_t t = 0u; t < NT; ++t) {
+                    if (t < n_tok) {
+                        const float4* sx4 = reinterpret_cast<const float4*>(s_x + static_cast<size_t>(t) * kchunk + elem);
+                        const float p0 = __fadd_rn(ds_dot8(w0, sx4[0], sx4[1]), ds_dot8(w1, sx4[2], sx4[3]));
+                        out_acc[t] = fmaf(d0, p0, out_acc[t]);
+                        const float p1 = __fadd_rn(ds_dot8(w2, sx4[4], sx4[5]), ds_dot8(w3, sx4[6], sx4[7]));
+                        out_acc[t] = fmaf(d1, p1, out_acc[t]);
                     }
                 }
             }
@@ -1013,6 +1083,7 @@ __device__ __forceinline__ void ds_lse_merge(float& m, uint32_t& id, float& s, f
     }
 }
 
+template <uint32_t LPR>
 __global__ void __launch_bounds__(256) ds_markov_kernel(DsMarkovArgs a) {
     LOOPY_PDL_ENTRY();
     __shared__ float s_m[DS_MAX_RANK];
@@ -1036,6 +1107,10 @@ __global__ void __launch_bounds__(256) ds_markov_kernel(DsMarkovArgs a) {
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t sub = lane & (LPR - 1u);
+    constexpr uint32_t RPG = 32u / LPR;
+    const uint32_t wslot = lane / LPR;
+    constexpr uint32_t R_CTA = DS_WARPS * RPG;
     const uint32_t row0 = blockIdx.x * DS_MARKOV_RPC;
     const uint32_t row1 = min(row0 + DS_MARKOV_RPC, ds_live_rows(ds_p<const DsStep>(a.st), a.n_short));
     const uint32_t* ids = ds_p<const uint32_t>(a.ids);
@@ -1048,22 +1123,87 @@ __global__ void __launch_bounds__(256) ds_markov_kernel(DsMarkovArgs a) {
     float m = DS_NEG_INF;
     float s = 0.0f;
     uint32_t best = 0xFFFFFFFFu;
-    for (uint32_t r = row0 + warp; r < row1; r += DS_WARPS) {
-        const uint32_t id = ds_short_id(ids, a.n_base, r);
+    for (uint32_t r0_step = row0 + warp * RPG; r0_step < row1; r0_step += R_CTA) {
+        const uint32_t r = r0_step + wslot;
+        const bool row_ok = r < row1;
+        const uint32_t id = row_ok ? ds_short_id(ids, a.n_base, r) : 0u;
         float acc = 0.0f;
-        float w[8];
-        float dq;
-        for (uint32_t u = lane; u < n_units; u += 32u) {
-            ds_unit_load(a.w2, id, u, w, dq);
-            const float4* xp = reinterpret_cast<const float4*>(s_m) + 2u * u;
-            acc = ds_unit_apply(a.w2.fmt, w, dq, xp[0], xp[1], acc);
+        if (row_ok) {
+            if (a.w2.fmt == DS_FMT_NVFP4 && (R & 31u) == 0u && (a.w2.qs & 15u) == 0u) {
+                const uint8_t* rq = ds_p<const uint8_t>(a.w2.qs) + static_cast<size_t>(id) * (R >> 1);
+                const uint16_t* rs = reinterpret_cast<const uint16_t*>(
+                    ds_p<const uint8_t>(a.w2.scales) + static_cast<size_t>(id) * (R >> 4)
+                );
+                const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
+                const uint32_t n32 = R >> 5;
+                for (uint32_t p = sub; p < n32; p += LPR) {
+                    const uint4 q = ds_ldw(rq4 + p);
+                    const uint32_t sc = ds_ldw(rs + p);
+                    float w0[8], w1[8], w2[8], w3[8];
+                    ds_e2m1x8(q.x, w0);
+                    ds_e2m1x8(q.y, w1);
+                    ds_e2m1x8(q.z, w2);
+                    ds_e2m1x8(q.w, w3);
+                    const float d0 = ds_ue4m3(sc & 0xFFu);
+                    const float d1 = ds_ue4m3((sc >> 8) & 0xFFu);
+                    const float4* xp = reinterpret_cast<const float4*>(s_m) + (p << 3);
+                    const float p0 = __fadd_rn(ds_dot8(w0, xp[0], xp[1]), ds_dot8(w1, xp[2], xp[3]));
+                    acc = fmaf(d0, p0, acc);
+                    const float p1 = __fadd_rn(ds_dot8(w2, xp[4], xp[5]), ds_dot8(w3, xp[6], xp[7]));
+                    acc = fmaf(d1, p1, acc);
+                }
+            } else if (a.w2.fmt == DS_FMT_Q8_0 && (R & 15u) == 0u && (a.w2.qs & 15u) == 0u) {
+                const uint8_t* rq = ds_p<const uint8_t>(a.w2.qs) + static_cast<size_t>(id) * R;
+                const uint16_t* rs = reinterpret_cast<const uint16_t*>(
+                    ds_p<const unsigned short>(a.w2.scales) + static_cast<size_t>(id) * (R >> 5)
+                );
+                const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
+                const uint32_t n16 = R >> 4;
+                for (uint32_t p = sub; p < n16; p += LPR) {
+                    const uint4 q = ds_ldw(rq4 + p);
+                    const float sc = __half2float(__ushort_as_half(ds_ldw(rs + (p >> 1))));
+                    const uint32_t u0 = q.x ^ 0x80808080u;
+                    const uint32_t u1 = q.y ^ 0x80808080u;
+                    const uint32_t u2 = q.z ^ 0x80808080u;
+                    const uint32_t u3 = q.w ^ 0x80808080u;
+                    float w0[8] = {
+                        DS_S8(u0, 0x7540u), DS_S8(u0, 0x7541u), DS_S8(u0, 0x7542u), DS_S8(u0, 0x7543u),
+                        DS_S8(u1, 0x7540u), DS_S8(u1, 0x7541u), DS_S8(u1, 0x7542u), DS_S8(u1, 0x7543u),
+                    };
+                    float w1[8] = {
+                        DS_S8(u2, 0x7540u), DS_S8(u2, 0x7541u), DS_S8(u2, 0x7542u), DS_S8(u2, 0x7543u),
+                        DS_S8(u3, 0x7540u), DS_S8(u3, 0x7541u), DS_S8(u3, 0x7542u), DS_S8(u3, 0x7543u),
+                    };
+                    const float4* xp = reinterpret_cast<const float4*>(s_m) + (p << 2);
+                    acc = fmaf(sc, __fadd_rn(ds_dot8(w0, xp[0], xp[1]), ds_dot8(w1, xp[2], xp[3])), acc);
+                }
+            } else {
+                float w[8];
+                float dq;
+                for (uint32_t u = sub; u < n_units; u += LPR) {
+                    ds_unit_load(a.w2, id, u, w, dq);
+                    const float4* xp = reinterpret_cast<const float4*>(s_m) + 2u * u;
+                    acc = ds_unit_apply(a.w2.fmt, w, dq, xp[0], xp[1], acc);
+                }
+            }
         }
-        acc = ds_warp_sum(acc);
-        if (b2) acc = __fadd_rn(acc, ds_ldw(b2 + id));
-        float col = __fadd_rn(loopy_ld_act(base + r), acc);
-        if (a.softcap > 0.0f) col = __fmul_rn(tanhf(__fmul_rn(col, inv_cap)), a.softcap);
-        if (cols && lane == 0u) cols[r] = col;
-        ds_lse_merge(m, best, s, col, id, 1.0f);
+#pragma unroll
+        for (uint32_t o = LPR >> 1; o > 0u; o >>= 1) {
+            acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+        }
+        if (row_ok && sub == 0u) {
+            if (b2) acc = __fadd_rn(acc, ds_ldw(b2 + id));
+            float col = __fadd_rn(loopy_ld_act(base + r), acc);
+            if (a.softcap > 0.0f) col = __fmul_rn(tanhf(__fmul_rn(col, inv_cap)), a.softcap);
+            if (cols) cols[r] = col;
+            ds_lse_merge(m, best, s, col, id, 1.0f);
+        }
+    }
+    for (uint32_t o = LPR; o < 32u; o <<= 1) {
+        const float m2 = __shfl_xor_sync(0xffffffffu, m, o);
+        const uint32_t i2 = __shfl_xor_sync(0xffffffffu, best, o);
+        const float s2 = __shfl_xor_sync(0xffffffffu, s, o);
+        ds_lse_merge(m, best, s, m2, i2, s2);
     }
     if (lane == 0u) {
         s_pm[warp] = m;
@@ -1080,6 +1220,68 @@ __global__ void __launch_bounds__(256) ds_markov_kernel(DsMarkovArgs a) {
         ds_p<uint32_t>(a.part_idx)[blockIdx.x] = bi;
         ds_p<float>(a.part_sum)[blockIdx.x] = bs;
     }
+}
+
+__global__ void __launch_bounds__(256) ds_mat_to_nvfp4_kernel(
+    DsMat src, uint8_t* dst_qs, uint8_t* dst_scales, uint64_t n_blocks
+) {
+    const uint64_t blk = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (blk >= n_blocks) return;
+    const uint64_t bpr = src.n_cols / 64u;
+    const size_t row = static_cast<size_t>(blk / bpr);
+    const uint32_t c0 = static_cast<uint32_t>(blk % bpr) * 64u;
+    uint32_t out_w[8];
+    uint8_t sc[4];
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t col0 = c0 + s * 16u;
+        float w[16];
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const float v = ds_elem(src, row, col0 + i);
+            w[i] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        const uint32_t code = ds_ue4m3_up(__fdiv_rn(amax, 6.0f));
+        const float inv = code != 0u ? __fdiv_rn(1.0f, ds_ue4m3(code)) : 0.0f;
+        sc[s] = static_cast<uint8_t>(code);
+        uint32_t qw0 = 0u;
+        uint32_t qw1 = 0u;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            qw0 |= ds_e2m1x2_code(w[2u * k] * inv, w[2u * k + 1u] * inv) << (8u * k);
+            qw1 |= ds_e2m1x2_code(w[8u + 2u * k] * inv, w[8u + 2u * k + 1u] * inv) << (8u * k);
+        }
+        out_w[2u * s] = qw0;
+        out_w[2u * s + 1u] = qw1;
+    }
+    memcpy(dst_qs + blk * 32u, out_w, 32u);
+    memcpy(dst_scales + blk * 4u, sc, 4u);
+}
+
+__global__ void __launch_bounds__(256) ds_mat_to_q8_0_kernel(
+    DsMat src, uint8_t* dst_qs, uint16_t* dst_scales, uint64_t n_blocks
+) {
+    const uint64_t blk = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (blk >= n_blocks) return;
+    const uint64_t bpr = src.n_cols / 32u;
+    const size_t row = static_cast<size_t>(blk / bpr);
+    const uint32_t c0 = static_cast<uint32_t>(blk % bpr) * 32u;
+    float w[32];
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float v = ds_elem(src, row, c0 + i);
+        w[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const __half dh = __float2half_rn(__fdiv_rn(amax, 127.0f));
+    const float ds = __half2float(dh);
+    const float inv = ds > 0.0f ? __fdiv_rn(1.0f, ds) : 0.0f;
+    int8_t out_q[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const int qi = __float2int_rn(__fmul_rn(w[i], inv));
+        out_q[i] = static_cast<int8_t>(qi > 127 ? 127 : (qi < -127 ? -127 : qi));
+    }
+    memcpy(dst_qs + blk * 32u, out_q, 32u);
+    dst_scales[blk] = __half_as_ushort(dh);
 }
 
 __global__ void __launch_bounds__(32) ds_argmax_kernel(DsArgmaxArgs a) {
@@ -1240,8 +1442,8 @@ extern "C" int32_t loopy_cuda_ds_base(uint64_t stream, const DsBaseArgs* args) {
     if (a.n_tok == 0u || a.n_tok >= DS_MAX_TOK || a.n_short == 0u || a.n_base > a.n_short) return DS_BAD;
     if (!ds_mat_ok(a.out_w) || a.out_w.n_cols != a.d || a.d % 4u != 0u) return DS_BAD;
     if (a.n_base > a.out_w.n_rows || (a.n_short > a.n_base && a.ids == 0u)) return DS_BAD;
-    if (a.n_tok <= 1u) return ds_base_nt<1, 512>(stream, a);
-    if (a.n_tok <= 4u) return ds_base_nt<4, 512>(stream, a);
+    if (a.n_tok <= 1u) return ds_base_nt<1, 1024>(stream, a);
+    if (a.n_tok <= 4u) return ds_base_nt<4, 1024>(stream, a);
     if (a.n_tok <= 8u) return ds_base_nt<8, 512>(stream, a);
     return ds_base_nt<16, 256>(stream, a);
 }
@@ -1264,11 +1466,46 @@ extern "C" int32_t loopy_cuda_ds_markov(uint64_t stream, const DsMarkovArgs* arg
     if (a.n_short > a.n_base && a.ids == 0u) return DS_BAD;
     const uint32_t grid = (a.n_short + DS_MARKOV_RPC - 1u) / DS_MARKOV_RPC;
     if (out_n_cta) *out_n_cta = grid;
-    return ds_launch(ds_markov_kernel, dim3(grid), dim3(256), 0, stream, a);
+    if ((a.rank % 64u) == 0u) {
+        return ds_launch(ds_markov_kernel<8u>, dim3(grid), dim3(256), 0, stream, a);
+    }
+    return ds_launch(ds_markov_kernel<32u>, dim3(grid), dim3(256), 0, stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ds_argmax(uint64_t stream, const DsArgmaxArgs* args) {
     const DsArgmaxArgs a = *args;
     if (a.slot == 0u || a.slot >= DS_MAX_TOK || a.n_part == 0u) return DS_BAD;
     return ds_launch(ds_argmax_kernel, dim3(1), dim3(32), 0, stream, a);
+}
+
+extern "C" int32_t loopy_cuda_ds_mat_to_nvfp4(
+    uint64_t stream, const DsMat* src, uint64_t dst_qs, uint64_t dst_scales
+) {
+    if (src == nullptr || dst_qs == 0u || dst_scales == 0u) return DS_BAD;
+    const DsMat s = *src;
+    if (!ds_mat_ok(s) || (s.n_cols % 64u) != 0u) return DS_BAD;
+    const uint64_t n_blocks = static_cast<uint64_t>(s.n_rows) * (s.n_cols / 64u);
+    if (n_blocks == 0u) return 0;
+    const uint64_t grid = (n_blocks + 255u) / 256u;
+    return static_cast<int32_t>(loopy_launch_pdl_if(
+        false, ds_mat_to_nvfp4_kernel, dim3(static_cast<uint32_t>(grid)), dim3(256), 0u,
+        reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream)),
+        s, ds_p<uint8_t>(dst_qs), ds_p<uint8_t>(dst_scales), n_blocks
+    ));
+}
+
+extern "C" int32_t loopy_cuda_ds_mat_to_q8_0(
+    uint64_t stream, const DsMat* src, uint64_t dst_qs, uint64_t dst_scales
+) {
+    if (src == nullptr || dst_qs == 0u || dst_scales == 0u) return DS_BAD;
+    const DsMat s = *src;
+    if (!ds_mat_ok(s) || (s.n_cols % 32u) != 0u) return DS_BAD;
+    const uint64_t n_blocks = static_cast<uint64_t>(s.n_rows) * (s.n_cols / 32u);
+    if (n_blocks == 0u) return 0;
+    const uint64_t grid = (n_blocks + 255u) / 256u;
+    return static_cast<int32_t>(loopy_launch_pdl_if(
+        false, ds_mat_to_q8_0_kernel, dim3(static_cast<uint32_t>(grid)), dim3(256), 0u,
+        reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream)),
+        s, ds_p<uint8_t>(dst_qs), ds_p<uint16_t>(dst_scales), n_blocks
+    ));
 }

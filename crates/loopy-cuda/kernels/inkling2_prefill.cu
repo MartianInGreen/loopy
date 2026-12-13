@@ -133,6 +133,15 @@ static inline bool pf_pdl_enabled() {
     return enabled != 0;
 }
 
+static inline bool pf_k128_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_INKLING2_PF_K128");
+        enabled = (v == nullptr || v[0] == '\0' || v[0] != '0') ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
 template <typename... KArgs, typename... Args>
 static inline int32_t pf_launch(
     void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, uint64_t stream, Args&&... args
@@ -1832,6 +1841,55 @@ static int32_t pf_mm_go(dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     return pf_launch(pfx::mm_kernel<BN, MODE, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
 }
 
+template <uint32_t BN, int EPI, bool PERSIST>
+static int32_t pf_mm_k128_ensure_attr(int* max_blocks_out = nullptr) {
+    constexpr size_t smem = pfx::smem_bytes_f4_k128<BN, EPI>();
+    static bool attr_done = false;
+    static int max_blocks = 0;
+    const int32_t ae = pf_set_smem_attr(reinterpret_cast<const void*>(pfx::mm_kernel_f4f_k128<BN, EPI, PERSIST>), smem, attr_done);
+    if (ae != 0) return ae;
+    if (max_blocks_out != nullptr) {
+        if (max_blocks == 0) {
+            int mb = 1;
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, pfx::mm_kernel_f4f_k128<BN, EPI, PERSIST>, static_cast<int>(pfx::threads_for<BN>()), smem);
+            max_blocks = mb > 0 ? mb : 1;
+        }
+        *max_blocks_out = max_blocks;
+    }
+    return 0;
+}
+
+template <uint32_t BN, int EPI, bool PERSIST = false>
+static int32_t pf_mm_k128_go(dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+    constexpr size_t smem = pfx::smem_bytes_f4_k128<BN, EPI>();
+    const int32_t ae = pf_mm_k128_ensure_attr<BN, EPI, PERSIST>();
+    if (ae != 0) return ae;
+    return pf_launch(pfx::mm_kernel_f4f_k128<BN, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
+}
+
+template <uint32_t BN, int EPI>
+static int32_t pf_mm_k128_persist_go(uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
+    int mb = 1;
+    const int32_t ae = pf_mm_k128_ensure_attr<BN, EPI, true>(&mb);
+    if (ae != 0) return ae;
+    const uint32_t sms = sm_count > 0u ? sm_count : 170u;
+    const uint32_t cap = sms * static_cast<uint32_t>(mb);
+    const uint32_t ncta = max_tasks < cap ? max_tasks : cap;
+    const dim3 grid(ncta > 0u ? ncta : 1u, 1u, 1u);
+    return pf_mm_k128_go<BN, EPI, true>(grid, stream, a);
+}
+
+template <int EPI>
+static int32_t pf_mm_k128_bn_go(uint32_t bn, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+    switch (bn) {
+    case 16u: return pf_mm_k128_go<16u, EPI>(grid, stream, a);
+    case 32u: return pf_mm_k128_go<32u, EPI>(grid, stream, a);
+    case 64u: return pf_mm_k128_go<64u, EPI>(grid, stream, a);
+    case 128u: return pf_mm_k128_go<128u, EPI>(grid, stream, a);
+    default: return PF_BAD;
+    }
+}
+
 template <uint32_t BN, int EPI>
 static int32_t pf_mm_persist_mode_go(int mode, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
     int mb = 1;
@@ -1902,10 +1960,12 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
     }
     uint32_t r_tot = 0u;
     uint32_t blocks = 0u;
+    bool k128_ok = pf_k128_enabled() && mode == pfx::M_F4F && (w0.n_cols % pfx::BK128) == 0u && ((a.act.scale & 7u) == 0u);
     for (uint32_t s = 0u; s < a.n_seg; ++s) {
         const Ink2PfMat& w = a.seg[s].w;
         if (w.fmt != w0.fmt || w.n_cols != w0.n_cols || w.n_rows == 0u) return PF_BAD;
         if (!situ && a.seg[s].ldo == 0u) return PF_BAD;
+        if ((w.scales & 7u) != 0u) k128_ok = false;
         r_tot += w.n_rows;
         blocks += (w.n_rows + pfx::BM - 1u) / pfx::BM;
     }
@@ -1926,6 +1986,21 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
                 : ((a.fp4_flags & INK2PF_MM_BN16) != 0u ? 16u : 32u);
             const uint32_t max_tiles = pf_plan_uniform_cap(a.n_tok, n_exp, bn);
             const uint32_t max_tasks = max_tiles * rblocks;
+            if (k128_ok) {
+                if (bn == 64u) {
+                    return situ
+                        ? pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
+                        : pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+                }
+                if (bn == 16u) {
+                    return situ
+                        ? pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
+                        : pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+                }
+                return situ
+                    ? pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
+                    : pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+            }
             if (bn == 64u) {
                 return situ
                     ? pf_mm_persist_mode_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(mode, max_tasks, a.sm_count, stream, a)
@@ -1945,8 +2020,11 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
         for (uint32_t c = 0u; c < INK2PF_N_CLASSES; ++c) {
             if (cap[c] == 0u) continue;
             const dim3 grid(rblocks, cap[c]);
-            const int32_t e = situ ? pf_mm_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(16u << c, mode, grid, stream, a)
-                                   : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(16u << c, mode, grid, stream, a);
+            const int32_t e = k128_ok
+                ? (situ ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(16u << c, grid, stream, a)
+                        : pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(16u << c, grid, stream, a))
+                : (situ ? pf_mm_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(16u << c, mode, grid, stream, a)
+                        : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(16u << c, mode, grid, stream, a));
             if (e != 0) return e;
         }
         return 0;
@@ -1954,7 +2032,9 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
     const uint32_t bn = a.n_tok <= 16u ? 16u : a.n_tok <= 32u ? 32u : a.n_tok <= 64u ? 64u : 128u;
     const uint32_t cols = (a.n_tok + bn - 1u) / bn;
     if (argmax) {
-        return pf_mm_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(bn, mode, dim3(blocks, cols, 1u), stream, a);
+        return k128_ok
+            ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(bn, dim3(blocks, cols, 1u), stream, a)
+            : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(bn, mode, dim3(blocks, cols, 1u), stream, a);
     }
     uint32_t splits = 1u;
     if (a.part != 0u && a.part_cap > 0u && a.sm_count > 0u) {
@@ -1962,13 +2042,15 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
         if (ctas < a.sm_count) {
             uint32_t s = (a.sm_count + ctas - 1u) / ctas;
             s = s < 8u ? s : 8u;
-            const uint32_t kmax = (w0.n_cols / pfx::BK) / 4u;
+            const uint32_t kmax = (w0.n_cols / (k128_ok ? pfx::BK128 : pfx::BK)) / 4u;
             s = s < kmax ? s : kmax;
             while (s > 1u && static_cast<uint64_t>(s) * a.n_tok * r_tot > a.part_cap) --s;
             splits = s > 1u ? s : 1u;
         }
     }
-    const int32_t e = pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(bn, mode, dim3(blocks, cols, splits), stream, a);
+    const int32_t e = k128_ok
+        ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(bn, dim3(blocks, cols, splits), stream, a)
+        : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(bn, mode, dim3(blocks, cols, splits), stream, a);
     if (e != 0 || splits == 1u) return e;
     const size_t total = static_cast<size_t>(a.n_tok) * r_tot;
     return pf_launch(pfx::splitk_reduce_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, splits, r_tot);
@@ -2187,6 +2269,13 @@ static void pf_prepare_mm_bn(int max_optin, bool has_fp4) {
     for (int m : {pfx::M_Q8, pfx::M_Q8I8, pfx::M_F4I, pfx::M_F4F, pfx::M_F4F2}) {
         reg(m, false);
         reg(m, true);
+    }
+    if (has_fp4 && pfx::smem_bytes_f4_k128<BN, EPI>() <= static_cast<size_t>(max_optin)) {
+        pf_mm_k128_ensure_attr<BN, EPI, false>();
+        if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u)) {
+            int dummy = 0;
+            pf_mm_k128_ensure_attr<BN, EPI, true>(&dummy);
+        }
     }
 }
 

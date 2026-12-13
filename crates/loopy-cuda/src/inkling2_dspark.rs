@@ -239,6 +239,18 @@ extern "C" {
     fn loopy_cuda_ds_joint(stream: u64, args: *const DsJointArgs) -> i32;
     fn loopy_cuda_ds_markov(stream: u64, args: *const DsMarkovArgs, out_n_cta: *mut u32) -> i32;
     fn loopy_cuda_ds_argmax(stream: u64, args: *const DsArgmaxArgs) -> i32;
+    fn loopy_cuda_ds_mat_to_nvfp4(
+        stream: u64,
+        src: *const DsMat,
+        dst_qs: u64,
+        dst_scales: u64,
+    ) -> i32;
+    fn loopy_cuda_ds_mat_to_q8_0(
+        stream: u64,
+        src: *const DsMat,
+        dst_qs: u64,
+        dst_scales: u64,
+    ) -> i32;
 }
 
 pub fn embed(stream: &CudaStream, args: &DsEmbedArgs) -> Result<()> {
@@ -282,6 +294,24 @@ pub fn markov(stream: &CudaStream, args: &DsMarkovArgs) -> Result<u32> {
 
 pub fn argmax(stream: &CudaStream, args: &DsArgmaxArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_ds_argmax(stream.raw(), args) })
+}
+
+pub fn mat_to_nvfp4(
+    stream: &CudaStream,
+    src: &DsMat,
+    dst_qs: u64,
+    dst_scales: u64,
+) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_mat_to_nvfp4(stream.raw(), src, dst_qs, dst_scales) })
+}
+
+pub fn mat_to_q8_0(
+    stream: &CudaStream,
+    src: &DsMat,
+    dst_qs: u64,
+    dst_scales: u64,
+) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ds_mat_to_q8_0(stream.raw(), src, dst_qs, dst_scales) })
 }
 
 #[cfg(test)]

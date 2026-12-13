@@ -1,7 +1,7 @@
 // C ABI of the Inkling 2 batched decode kernels (inkling2_batch.cu).
 // Mirrored in crates/loopy-cuda/src/inkling2_batch.rs.
 //
-// Supports up to INK2B_MAX_BATCH (96) concurrent requests with heterogeneous sequence
+// Supports up to INK2B_MAX_BATCH (128) concurrent requests with heterogeneous sequence
 // positions, F16 or FP8 E4M3 KV caches, split-K attention, post-conv residual adds,
 // batched embeddings, output norm, and soft-capped argmax.
 #pragma once
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define INK2B_MAX_BATCH 96u
+#define INK2B_MAX_BATCH 128u
 #define INK2B_MAX_SPLITS 32u
 #define INK2B_MIN_BLOCK 64u
 

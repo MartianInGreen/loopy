@@ -72,8 +72,8 @@ pub use weights::{
 
 #[cfg(not(target_os = "macos"))]
 pub use cuda::{
-    dspark_policy_from_env, generate_dspark, generate_dspark_with, warmup_dspark,
-    AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchInkling2Engine,
+    dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
+    warmup_dspark, AssistantWeights, BatchEngineConfig, BatchGemma4Engine, BatchInkling2Engine,
     BatchQwen4Engine, BatchRunStats, BatchStepOutput, BatchStreamOutput, BatchedKvCache,
     CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4Engine, DSparkCudaOptions, DSparkRunStats,
     EngineConfig, ForwardWindowOutput, Gemma4Assistant, Gemma4Engine, Inkling2RepackMode,

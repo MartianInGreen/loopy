@@ -224,6 +224,7 @@ namespace pfx {
 
 constexpr uint32_t BM = INK2PF_BM;
 constexpr uint32_t BK = 64;
+constexpr uint32_t BK128 = 128;
 constexpr uint32_t STAGES = 3;
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr int M_Q8 = 0;
@@ -257,6 +258,17 @@ struct Smem {
 };
 
 template <uint32_t BN>
+struct SmemF4K128 {
+    uint8_t a[STAGES][BM][64];     // 128 E2M1 weights = 64 bytes/row, XOR-swizzled
+    uint8_t b[STAGES][BN][64];     // 128 E2M1 activations = 64 bytes/col, XOR-swizzled
+    uint32_t as[STAGES][BM][2];    // 8 UE4M3 weight scales loaded via cp8
+    uint32_t bs[STAGES][BN][2];    // 8 UE4M3 activation scales loaded via cp8
+    uint32_t col_row[BN];
+    float col_g[BN];
+    uint32_t a_row[BM];
+};
+
+template <uint32_t BN>
 __host__ __device__ constexpr uint32_t threads_for() {
     return BN >= 32u ? 256u : 128u;
 }
@@ -264,6 +276,13 @@ __host__ __device__ constexpr uint32_t threads_for() {
 template <uint32_t BN, int MODE, int EPI>
 constexpr size_t smem_bytes() {
     const size_t pipe = sizeof(Smem<BN, MODE>);
+    const size_t tile = static_cast<size_t>(BM) * (BN + 4u) * sizeof(float);
+    return (EPI == static_cast<int>(INK2PF_EPI_SITU) && tile > pipe) ? tile : pipe;
+}
+
+template <uint32_t BN, int EPI>
+constexpr size_t smem_bytes_f4_k128() {
+    const size_t pipe = sizeof(SmemF4K128<BN>);
     const size_t tile = static_cast<size_t>(BM) * (BN + 4u) * sizeof(float);
     return (EPI == static_cast<int>(INK2PF_EPI_SITU) && tile > pipe) ? tile : pipe;
 }
@@ -381,6 +400,289 @@ __device__ __forceinline__ void situ_quantize_tile(
     }
 }
 
+template <uint32_t BN, bool PERSIST, bool SITU>
+__device__ __forceinline__ bool mm_pick_task(
+    const Ink2PfMmArgs& a, const Ink2PfPlan* pl, bool moe, uint32_t ff, uint32_t rblocks,
+    uint32_t total_tasks, uint32_t& pf_mm_task, uint32_t& rb, uint32_t& row_off,
+    uint32_t& col0, uint32_t& n_col, uint32_t& row_base, uint32_t& n_rows,
+    Ink2PfMat& w, uint64_t& out_ptr, uint32_t& ldo
+) {
+    const uint32_t tid = threadIdx.x;
+    rb = blockIdx.x;
+    uint32_t seg = 0u;
+    row_off = 0u;
+    col0 = 0u;
+    n_col = 0u;
+    row_base = 0u;
+    n_rows = 0u;
+    if constexpr (PERSIST) {
+        if (tid == 0u) {
+            const uint32_t cidx = (a.fp4_flags & INK2PF_MM_CURSOR1) != 0u ? 1u : 0u;
+            pf_mm_task = atomicAdd(&const_cast<Ink2PfPlan*>(pl)->cursor[cidx], 1u);
+        }
+        __syncthreads();
+        const uint32_t task = pf_mm_task;
+        if (task >= total_tasks) return false;
+        const uint32_t tile_idx = task / rblocks;
+        rb = task - tile_idx * rblocks;
+        const uint32_t* arr = reinterpret_cast<const uint32_t*>(pl + 1);
+        const uint32_t total_arr = loopy_ld_act(&pl->total);
+        const uint32_t idx = loopy_ld_act(&pl->off[0]) + tile_idx;
+        row_base = loopy_ld_act(&arr[idx]) * a.rows_per_expert;
+        col0 = loopy_ld_act(&arr[total_arr + idx]);
+        n_col = min(loopy_ld_act(&arr[2u * total_arr + idx]), BN);
+        n_rows = a.rows_per_expert;
+    } else if (moe) {
+        constexpr uint32_t cls = BN == 16u ? 0u : BN == 32u ? 1u : BN == 64u ? 2u : 3u;
+        if (blockIdx.y >= loopy_ld_act(&pl->n_tiles[cls])) return false;
+        const uint32_t* arr = reinterpret_cast<const uint32_t*>(pl + 1);
+        const uint32_t total_arr = loopy_ld_act(&pl->total);
+        const uint32_t idx = loopy_ld_act(&pl->off[cls]) + blockIdx.y;
+        row_base = loopy_ld_act(&arr[idx]) * a.rows_per_expert;
+        col0 = loopy_ld_act(&arr[total_arr + idx]);
+        n_col = min(loopy_ld_act(&arr[2u * total_arr + idx]), BN);
+        n_rows = a.rows_per_expert;
+    } else {
+        bool found = false;
+#pragma unroll
+        for (uint32_t i = 0u; i < INK2PF_MAX_SEGS; ++i) {
+            if (!found && i < a.n_seg) {
+                const uint32_t nb = (a.seg[i].w.n_rows + BM - 1u) / BM;
+                if (rb < nb) {
+                    seg = i;
+                    found = true;
+                } else {
+                    rb -= nb;
+                    row_off += a.seg[i].w.n_rows;
+                }
+            }
+        }
+        if (!found) return false;
+        col0 = blockIdx.y * BN;
+        if (col0 >= a.n_tok) return false;
+        n_col = min(BN, a.n_tok - col0);
+    }
+    w = a.seg[0].w;
+    out_ptr = a.seg[0].out;
+    ldo = a.seg[0].ldo;
+    if constexpr (!PERSIST) {
+#pragma unroll
+        for (uint32_t i = 1u; i < INK2PF_MAX_SEGS; ++i) {
+            if (i == seg) {
+                w = a.seg[i].w;
+                out_ptr = a.seg[i].out;
+                ldo = a.seg[i].ldo;
+            }
+        }
+    }
+    if (!moe) n_rows = w.n_rows;
+    return true;
+}
+
+template <uint32_t BN, bool K_F4A, int EPI, uint32_t NT>
+__device__ __forceinline__ void mm_epilogue(
+    const Ink2PfMmArgs& a, uint8_t* pf_mm_smem, const uint32_t* sm_a_row, const float* sm_col_g,
+    const float acc[2][NT][4], const Ink2PfMat& w, uint64_t out_ptr, uint32_t ldo,
+    bool moe, uint32_t rb, uint32_t row_base, uint32_t row_off, uint32_t n_rows,
+    uint32_t col0, uint32_t n_col, uint32_t ff
+) {
+    constexpr uint32_t THREADS = threads_for<BN>();
+    constexpr uint32_t WARPS_N = THREADS / 128u;
+    constexpr uint32_t WN = BN / WARPS_N;
+    constexpr bool SITU = EPI == static_cast<int>(INK2PF_EPI_SITU);
+    constexpr bool ARGMAX = EPI == static_cast<int>(INK2PF_EPI_ARGMAX);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wm = warp & 3u;
+    const uint32_t wn = warp >> 2;
+    const uint32_t g = lane >> 2;
+    const uint32_t tig = lane & 3u;
+    const float* rsc = pf_p<const float>(w.row_scale);
+
+    if constexpr (ARGMAX) {
+        float rs[2][2];
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
+                rs[i][h] = (row < n_rows && rsc != nullptr) ? pf_ldw(&rsc[row_base + row]) : 1.0f;
+            }
+        }
+        float cs[NT][2];
+        if constexpr (K_F4A) {
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 2u; ++e) {
+                    const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
+                    cs[j][e] = c < n_col ? sm_col_g[c] : 1.0f;
+                }
+            }
+        }
+        const float softcap = a.situ_beta;
+        const float inv_cap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+        float bval[NT][2];
+        uint32_t bidx[NT][2];
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
+                float bv = -3.402823466e+38f;
+                uint32_t bi = 0xFFFFFFFFu;
+                if (c < n_col) {
+                    const float cg = K_F4A ? cs[j][e] : 1.0f;
+#pragma unroll
+                    for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+                        for (uint32_t h = 0u; h < 2u; ++h) {
+                            const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
+                            if (row < n_rows) {
+                                float v = acc[i][j][2u * h + e] * rs[i][h] * cg;
+                                if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
+                                if (v > bv || (v == bv && row < bi)) {
+                                    bv = v;
+                                    bi = row;
+                                }
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int o = 4; o <= 16; o <<= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                bval[j][e] = bv;
+                bidx[j][e] = bi;
+            }
+        }
+        __syncthreads();
+        float* s_val = reinterpret_cast<float*>(pf_mm_smem);
+        uint32_t* s_idx = reinterpret_cast<uint32_t*>(s_val + 4u * BN);
+        if (g == 0u) {
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 2u; ++e) {
+                    const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
+                    if (c < n_col) {
+                        s_val[wm * BN + c] = bval[j][e];
+                        s_idx[wm * BN + c] = bidx[j][e];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        float* pval = pf_p<float>(out_ptr);
+        uint32_t* pidx = pf_p<uint32_t>(a.act_out.q);
+        for (uint32_t c = tid; c < n_col; c += THREADS) {
+            float bv = s_val[c];
+            uint32_t bi = s_idx[c];
+#pragma unroll
+            for (uint32_t w_m = 1u; w_m < 4u; ++w_m) {
+                const float ov = s_val[w_m * BN + c];
+                const uint32_t oi = s_idx[w_m * BN + c];
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            const size_t dst = static_cast<size_t>(col0 + c) * ldo + rb;
+            pval[dst] = bv;
+            pidx[dst] = bi;
+        }
+    } else if constexpr (!SITU) {
+        const bool split = !moe && gridDim.z > 1u;
+        float* out = pf_p<float>(out_ptr);
+        float* part = pf_p<float>(a.part);
+        uint32_t r_tot = 0u;
+        if (split) {
+#pragma unroll
+            for (uint32_t i = 0u; i < INK2PF_MAX_SEGS; ++i) {
+                if (i < a.n_seg) r_tot += a.seg[i].w.n_rows;
+            }
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
+                if (row >= n_rows) continue;
+                const float rs = (!split && rsc != nullptr) ? pf_ldw(&rsc[row_base + row]) : 1.0f;
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                    for (uint32_t e = 0u; e < 2u; ++e) {
+                        const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
+                        if (c >= n_col) continue;
+                        float v = acc[i][j][2u * h + e] * rs;
+                        if constexpr (K_F4A) v *= sm_col_g[c];
+                        if (split) {
+                            part[(static_cast<size_t>(blockIdx.z) * a.n_tok + col0 + c) * r_tot + row_off + row] = v;
+                        } else {
+                            out[static_cast<size_t>(col0 + c) * ldo + row] = v;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        float rs[2][2];
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t wr = sm_a_row[wm * 32u + i * 16u + g + 8u * h];
+                rs[i][h] = rsc != nullptr ? pf_ldw(&rsc[wr]) : 1.0f;
+            }
+        }
+        float cs[NT][2];
+        if constexpr (K_F4A) {
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 2u; ++e) {
+                    cs[j][e] = sm_col_g[wn * WN + j * 8u + tig * 2u + e];
+                }
+            }
+        }
+        __syncthreads();
+        constexpr uint32_t LDT = BN + 4u;
+        float* tile = reinterpret_cast<float*>(pf_mm_smem);
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t r = wm * 32u + i * 16u + g + 8u * h;
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+                    const uint32_t c = wn * WN + j * 8u + tig * 2u;
+                    if constexpr (K_F4A) {
+                        tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h] * cs[j][0];
+                        tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h] * cs[j][1];
+                    } else {
+                        tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h];
+                        tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        situ_quantize_tile<BN, THREADS>(
+            a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
+            a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0, n_col,
+            a.situ_beta, a.situ_lb
+        );
+    }
+}
+
 template <uint32_t BN, int MODE, int EPI, bool PERSIST = false>
 __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel(const Ink2PfMmArgs a) {
     using T = Tr<MODE>;
@@ -406,80 +708,19 @@ __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel(const Ink2PfMmArg
     const bool moe = a.plan != 0u;
     const uint32_t ff = a.rows_per_expert / 2u; // SITU: expert width
     const uint32_t rblocks = SITU ? ff / INK2PF_SITU_ROWS : (a.rows_per_expert + BM - 1u) / BM;
-    Ink2PfPlan* pl = moe ? pf_p<Ink2PfPlan>(a.plan) : nullptr;
+    const Ink2PfPlan* pl = moe ? pf_p<const Ink2PfPlan>(a.plan) : nullptr;
     const uint32_t total_tasks = PERSIST ? loopy_ld_act(&pl->n_tiles[0]) * rblocks : 1u;
     const uint32_t fp4_swap = a.fp4_flags & INK2PF_MM_SF_SWAP;
 
     while (true) {
-        // Which matrix, rows and columns this CTA (or persistent iteration) owns.
-        uint32_t rb = blockIdx.x;
-        uint32_t seg = 0u;
-        uint32_t row_off = 0u; // dense: row offset of the segment in the split-K partials
-        uint32_t col0 = 0u;
-        uint32_t n_col = 0u;
-        uint32_t row_base = 0u;
-        uint32_t n_rows = 0u;
-        if constexpr (PERSIST) {
-            if (tid == 0u) {
-                const uint32_t cidx = (a.fp4_flags & INK2PF_MM_CURSOR1) != 0u ? 1u : 0u;
-                pf_mm_task = atomicAdd(&pl->cursor[cidx], 1u);
-            }
-            __syncthreads();
-            const uint32_t task = pf_mm_task;
-            if (task >= total_tasks) break;
-            const uint32_t tile_idx = task / rblocks;
-            rb = task - tile_idx * rblocks;
-            const uint32_t* arr = reinterpret_cast<const uint32_t*>(pl + 1);
-            const uint32_t total_arr = loopy_ld_act(&pl->total);
-            const uint32_t idx = loopy_ld_act(&pl->off[0]) + tile_idx;
-            row_base = loopy_ld_act(&arr[idx]) * a.rows_per_expert;
-            col0 = loopy_ld_act(&arr[total_arr + idx]);
-            n_col = min(loopy_ld_act(&arr[2u * total_arr + idx]), BN);
-            n_rows = a.rows_per_expert;
-        } else if (moe) {
-            constexpr uint32_t cls = BN == 16u ? 0u : BN == 32u ? 1u : BN == 64u ? 2u : 3u;
-            if (blockIdx.y >= loopy_ld_act(&pl->n_tiles[cls])) return;
-            const uint32_t* arr = reinterpret_cast<const uint32_t*>(pl + 1);
-            const uint32_t total_arr = loopy_ld_act(&pl->total);
-            const uint32_t idx = loopy_ld_act(&pl->off[cls]) + blockIdx.y;
-            row_base = loopy_ld_act(&arr[idx]) * a.rows_per_expert;
-            col0 = loopy_ld_act(&arr[total_arr + idx]);
-            n_col = min(loopy_ld_act(&arr[2u * total_arr + idx]), BN);
-            n_rows = a.rows_per_expert;
-        } else {
-            bool found = false;
-#pragma unroll
-            for (uint32_t i = 0u; i < INK2PF_MAX_SEGS; ++i) {
-                if (!found && i < a.n_seg) {
-                    const uint32_t nb = (a.seg[i].w.n_rows + BM - 1u) / BM;
-                    if (rb < nb) {
-                        seg = i;
-                        found = true;
-                    } else {
-                        rb -= nb;
-                        row_off += a.seg[i].w.n_rows;
-                    }
-                }
-            }
-            if (!found) return;
-            col0 = blockIdx.y * BN;
-            if (col0 >= a.n_tok) return;
-            n_col = min(BN, a.n_tok - col0);
+        uint32_t rb, row_off, col0, n_col, row_base, n_rows, ldo;
+        Ink2PfMat w;
+        uint64_t out_ptr;
+        if (!mm_pick_task<BN, PERSIST, SITU>(a, pl, moe, ff, rblocks, total_tasks, pf_mm_task,
+                rb, row_off, col0, n_col, row_base, n_rows, w, out_ptr, ldo)) {
+            if constexpr (PERSIST) break;
+            return;
         }
-        Ink2PfMat w = a.seg[0].w;
-        uint64_t out_ptr = a.seg[0].out;
-        uint32_t ldo = a.seg[0].ldo;
-        if constexpr (!PERSIST) {
-#pragma unroll
-            for (uint32_t i = 1u; i < INK2PF_MAX_SEGS; ++i) {
-                if (i == seg) {
-                    w = a.seg[i].w;
-                    out_ptr = a.seg[i].out;
-                    ldo = a.seg[i].ldo;
-                }
-            }
-        }
-        if (!moe) n_rows = w.n_rows;
         const uint32_t K = w.n_cols;
 
         if (tid < BM) {
@@ -748,189 +989,196 @@ __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel(const Ink2PfMmArg
         }
         pfa::wait<0>();
 
-        const float* rsc = pf_p<const float>(w.row_scale);
-        constexpr bool ARGMAX = EPI == static_cast<int>(INK2PF_EPI_ARGMAX);
-        if constexpr (ARGMAX) {
-            float rs[2][2];
+        mm_epilogue<BN, T::kF4A, EPI, NT>(
+            a, pf_mm_smem, sm.a_row, sm.col_g, acc, w, out_ptr, ldo,
+            moe, rb, row_base, row_off, n_rows, col0, n_col, ff
+        );
+        if constexpr (!PERSIST) break;
+        __syncthreads();
+    }
+}
+
+template <uint32_t BN, int EPI, bool PERSIST = false>
+__global__ void __launch_bounds__(threads_for<BN>()) mm_kernel_f4f_k128(const Ink2PfMmArgs a) {
+    constexpr uint32_t THREADS = threads_for<BN>();
+    constexpr uint32_t WARPS_N = THREADS / 128u;
+    constexpr uint32_t WN = BN / WARPS_N;
+    constexpr uint32_t NT = WN / 8u;
+    static_assert(NT >= 2u && (NT % 2u) == 0u, "warp tiling");
+    constexpr bool SITU = EPI == static_cast<int>(INK2PF_EPI_SITU);
+
+    LOOPY_PDL_ENTRY();
+    extern __shared__ __align__(16) uint8_t pf_mm_smem[];
+    __shared__ uint32_t pf_mm_task;
+    SmemF4K128<BN>& sm = *reinterpret_cast<SmemF4K128<BN>*>(pf_mm_smem);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wm = warp & 3u;
+    const uint32_t wn = warp >> 2;
+    const uint32_t g = lane >> 2;
+
+    const bool moe = a.plan != 0u;
+    const uint32_t ff = a.rows_per_expert / 2u;
+    const uint32_t rblocks = SITU ? ff / INK2PF_SITU_ROWS : (a.rows_per_expert + BM - 1u) / BM;
+    const Ink2PfPlan* pl = moe ? pf_p<const Ink2PfPlan>(a.plan) : nullptr;
+    const uint32_t total_tasks = PERSIST ? loopy_ld_act(&pl->n_tiles[0]) * rblocks : 1u;
+    const uint32_t fp4_swap = a.fp4_flags & INK2PF_MM_SF_SWAP;
+    const bool direct_col = a.gather == 0u;
+
+    while (true) {
+        uint32_t rb, row_off, col0, n_col, row_base, n_rows, ldo;
+        Ink2PfMat w;
+        uint64_t out_ptr;
+        if (!mm_pick_task<BN, PERSIST, SITU>(a, pl, moe, ff, rblocks, total_tasks, pf_mm_task,
+                rb, row_off, col0, n_col, row_base, n_rows, w, out_ptr, ldo)) {
+            if constexpr (PERSIST) break;
+            return;
+        }
+        const uint32_t K = w.n_cols;
+
+        if (tid < BM) {
+            uint32_t row;
+            bool ok;
+            if constexpr (SITU) {
+                row = tid < INK2PF_SITU_ROWS ? rb * INK2PF_SITU_ROWS + tid : ff + rb * INK2PF_SITU_ROWS + (tid - INK2PF_SITU_ROWS);
+                ok = true;
+            } else {
+                row = rb * BM + tid;
+                ok = row < n_rows;
+            }
+            sm.a_row[tid] = ok ? row_base + row : NONE;
+        }
+        if (tid < BN) {
+            uint32_t row = NONE;
+            if (tid < n_col) {
+                row = direct_col ? (col0 + tid) : loopy_ld_act(&pf_p<const uint32_t>(a.gather)[col0 + tid]);
+            }
+            sm.col_row[tid] = row;
+            float gs = 0.0f;
+            if (row != NONE) gs = a.act.gscale != 0u ? loopy_ld_act(&pf_p<const float>(a.act.gscale)[row]) : a.act.gconst;
+            sm.col_g[tid] = gs;
+        }
+        __syncthreads();
+
+        const uint8_t* wq = pf_p<const uint8_t>(w.qs);
+        const uint8_t* wsc = pf_p<const uint8_t>(w.scales);
+        const size_t stride = K / 2u;
+        const size_t sc_stride = K / 16u;
+        const uint8_t* xb0 = pf_p<const uint8_t>(a.act.q);
+        const uint8_t* xs0 = pf_p<const uint8_t>(a.act.scale);
+
+        auto load = [&](uint32_t st, uint32_t kt) {
+            const uint32_t k0 = kt * BK128;
+            constexpr uint32_t CH = 4u; // 64 bytes / 16 bytes
+            const uint32_t k0_b = k0 / 2u;
+            const uint32_t k0_s = k0 / 16u;
 #pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
+            for (uint32_t it = 0u; it < (BM * CH) / THREADS; ++it) {
+                const uint32_t c = tid + it * THREADS;
+                const uint32_t r = c >> 2;
+                const uint32_t part = c & 3u;
+                const uint32_t wr = sm.a_row[r];
+                const bool ok = wr != NONE;
+                const uint8_t* src = ok ? wq + static_cast<size_t>(wr) * stride + k0_b + part * 16u : wq;
+                pfa::cp16(&sm.a[st][r][(part ^ ((r >> 1) & 3u)) * 16u], src, ok);
+            }
+            if (tid < BM) {
+                const uint32_t wr = sm.a_row[tid];
+                const bool ok = wr != NONE;
+                const uint8_t* src = ok ? wsc + static_cast<size_t>(wr) * sc_stride + k0_s : wsc;
+                pfa::cp8(&sm.as[st][tid][0], src, ok);
+            }
 #pragma unroll
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
-                    rs[i][h] = (row < n_rows && rsc != nullptr) ? pf_ldw(&rsc[row_base + row]) : 1.0f;
+            for (uint32_t it = 0u; it < (BN * CH + THREADS - 1u) / THREADS; ++it) {
+                const uint32_t c = tid + it * THREADS;
+                if ((BN * CH) % THREADS == 0u || c < BN * CH) {
+                    const uint32_t r = c >> 2;
+                    const uint32_t part = c & 3u;
+                    const uint32_t row = direct_col ? (r < n_col ? col0 + r : NONE) : sm.col_row[r];
+                    const bool ok = row != NONE;
+                    const uint8_t* src = ok ? xb0 + static_cast<size_t>(row) * stride + k0_b + part * 16u : xb0;
+                    pfa::cp16(&sm.b[st][r][(part ^ ((r >> 1) & 3u)) * 16u], src, ok);
                 }
             }
-            float cs[NT][2];
-            if constexpr (T::kF4A) {
-#pragma unroll
-                for (uint32_t j = 0u; j < NT; ++j) {
-#pragma unroll
-                    for (uint32_t e = 0u; e < 2u; ++e) {
-                        const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
-                        cs[j][e] = c < n_col ? sm.col_g[c] : 1.0f;
-                    }
-                }
+            if (tid < BN) {
+                const uint32_t row = direct_col ? (tid < n_col ? col0 + tid : NONE) : sm.col_row[tid];
+                const bool ok = row != NONE;
+                const uint8_t* src = ok ? xs0 + static_cast<size_t>(row) * sc_stride + k0_s : xs0;
+                pfa::cp8(&sm.bs[st][tid][0], src, ok);
             }
-            const float softcap = a.situ_beta;
-            const float inv_cap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
-            float bval[NT][2];
-            uint32_t bidx[NT][2];
+        };
+
+        float acc[2][NT][4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
 #pragma unroll
             for (uint32_t j = 0u; j < NT; ++j) {
 #pragma unroll
-                for (uint32_t e = 0u; e < 2u; ++e) {
-                    const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
-                    float bv = -3.402823466e+38f;
-                    uint32_t bi = 0xFFFFFFFFu;
-                    if (c < n_col) {
-                        const float cg = T::kF4A ? cs[j][e] : 1.0f;
-#pragma unroll
-                        for (uint32_t i = 0u; i < 2u; ++i) {
-#pragma unroll
-                            for (uint32_t h = 0u; h < 2u; ++h) {
-                                const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
-                                if (row < n_rows) {
-                                    float v = acc[i][j][2u * h + e] * rs[i][h] * cg;
-                                    if (softcap > 0.0f) v = softcap * tanhf(v * inv_cap);
-                                    if (v > bv || (v == bv && row < bi)) {
-                                        bv = v;
-                                        bi = row;
-                                    }
-                                }
-                            }
-                        }
-                    }
-#pragma unroll
-                    for (int o = 4; o <= 16; o <<= 1) {
-                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                        const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                        if (ov > bv || (ov == bv && oi < bi)) {
-                            bv = ov;
-                            bi = oi;
-                        }
-                    }
-                    bval[j][e] = bv;
-                    bidx[j][e] = bi;
-                }
+                for (uint32_t e = 0u; e < 4u; ++e) acc[i][j][e] = 0.0f;
             }
-            __syncthreads();
-            float* s_val = reinterpret_cast<float*>(pf_mm_smem);
-            uint32_t* s_idx = reinterpret_cast<uint32_t*>(s_val + 4u * BN);
-            if (g == 0u) {
-#pragma unroll
-                for (uint32_t j = 0u; j < NT; ++j) {
-#pragma unroll
-                    for (uint32_t e = 0u; e < 2u; ++e) {
-                        const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
-                        if (c < n_col) {
-                            s_val[wm * BN + c] = bval[j][e];
-                            s_idx[wm * BN + c] = bidx[j][e];
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            float* pval = pf_p<float>(out_ptr);
-            uint32_t* pidx = pf_p<uint32_t>(a.act_out.q);
-            for (uint32_t c = tid; c < n_col; c += THREADS) {
-                float bv = s_val[c];
-                uint32_t bi = s_idx[c];
-#pragma unroll
-                for (uint32_t w_m = 1u; w_m < 4u; ++w_m) {
-                    const float ov = s_val[w_m * BN + c];
-                    const uint32_t oi = s_idx[w_m * BN + c];
-                    if (ov > bv || (ov == bv && oi < bi)) {
-                        bv = ov;
-                        bi = oi;
-                    }
-                }
-                const size_t dst = static_cast<size_t>(col0 + c) * ldo + rb;
-                pval[dst] = bv;
-                pidx[dst] = bi;
-            }
-        } else if constexpr (!SITU) {
-            const bool split = !moe && gridDim.z > 1u;
-            float* out = pf_p<float>(out_ptr);
-            float* part = pf_p<float>(a.part);
-            uint32_t r_tot = 0u;
-            if (split) {
-#pragma unroll
-                for (uint32_t i = 0u; i < INK2PF_MAX_SEGS; ++i) {
-                    if (i < a.n_seg) r_tot += a.seg[i].w.n_rows;
-                }
-            }
-#pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-#pragma unroll
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const uint32_t row = rb * BM + wm * 32u + i * 16u + g + 8u * h;
-                    if (row >= n_rows) continue;
-                    const float rs = (!split && rsc != nullptr) ? pf_ldw(&rsc[row_base + row]) : 1.0f;
-#pragma unroll
-                    for (uint32_t j = 0u; j < NT; ++j) {
-#pragma unroll
-                        for (uint32_t e = 0u; e < 2u; ++e) {
-                            const uint32_t c = wn * WN + j * 8u + tig * 2u + e;
-                            if (c >= n_col) continue;
-                            float v = acc[i][j][2u * h + e] * rs;
-                            if constexpr (T::kF4A) v *= sm.col_g[c];
-                            if (split) {
-                                part[(static_cast<size_t>(blockIdx.z) * a.n_tok + col0 + c) * r_tot + row_off + row] = v;
-                            } else {
-                                out[static_cast<size_t>(col0 + c) * ldo + row] = v;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            float rs[2][2];
-#pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-#pragma unroll
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const uint32_t wr = sm.a_row[wm * 32u + i * 16u + g + 8u * h];
-                    rs[i][h] = rsc != nullptr ? pf_ldw(&rsc[wr]) : 1.0f;
-                }
-            }
-            float cs[NT][2];
-            if constexpr (T::kF4A) {
-#pragma unroll
-                for (uint32_t j = 0u; j < NT; ++j) {
-#pragma unroll
-                    for (uint32_t e = 0u; e < 2u; ++e) {
-                        cs[j][e] = sm.col_g[wn * WN + j * 8u + tig * 2u + e];
-                    }
-                }
-            }
-            __syncthreads();
-            constexpr uint32_t LDT = BN + 4u;
-            float* tile = reinterpret_cast<float*>(pf_mm_smem);
-#pragma unroll
-            for (uint32_t i = 0u; i < 2u; ++i) {
-#pragma unroll
-                for (uint32_t h = 0u; h < 2u; ++h) {
-                    const uint32_t r = wm * 32u + i * 16u + g + 8u * h;
-#pragma unroll
-                    for (uint32_t j = 0u; j < NT; ++j) {
-                        const uint32_t c = wn * WN + j * 8u + tig * 2u;
-                        if constexpr (T::kF4A) {
-                            tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h] * cs[j][0];
-                            tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h] * cs[j][1];
-                        } else {
-                            tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h];
-                            tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h];
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            situ_quantize_tile<BN, THREADS>(
-                a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
-                a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0, n_col,
-                a.situ_beta, a.situ_lb
-            );
         }
+
+        const uint32_t KT = K / BK128;
+        uint32_t kt0 = 0u;
+        uint32_t kt1 = KT;
+        if (!moe && gridDim.z > 1u) {
+            const uint32_t per = (KT + gridDim.z - 1u) / gridDim.z;
+            kt0 = min(KT, blockIdx.z * per);
+            kt1 = min(KT, kt0 + per);
+        }
+        const uint32_t nk = kt1 - kt0;
+
+        auto compute = [&](uint32_t st) {
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 2u; ++ks) {
+                uint32_t af[2][4];
+                uint32_t sfa[2];
+#pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    const uint32_t ra = wm * 32u + i * 16u;
+                    const uint32_t r = ra + (lane & 15u);
+                    const uint32_t ch = (ks * 2u + (lane >> 4)) ^ ((r >> 1) & 3u);
+                    pfa::ldsm4(af[i][0], af[i][1], af[i][2], af[i][3], &sm.a[st][r][ch * 16u]);
+                    sfa[i] = sm.as[st][ra + g + (((lane ^ fp4_swap) & 1u) << 3)][ks];
+                }
+                uint32_t bf[NT][2];
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; j += 2u) {
+                    const uint32_t col = wn * WN + j * 8u + (lane >> 4) * 8u + (lane & 7u);
+                    const uint32_t ch = (ks * 2u + ((lane >> 3) & 1u)) ^ ((col >> 1) & 3u);
+                    pfa::ldsm4(bf[j][0], bf[j][1], bf[j + 1u][0], bf[j + 1u][1], &sm.b[st][col][ch * 16u]);
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+                    const uint32_t sfb = sm.bs[st][wn * WN + j * 8u + g][ks];
+#pragma unroll
+                    for (uint32_t i = 0u; i < 2u; ++i) {
+                        pfa::omma(acc[i][j], af[i], bf[j][0], bf[j][1], sfa[i], sfb);
+                    }
+                }
+            }
+        };
+
+#pragma unroll
+        for (uint32_t s = 0u; s < STAGES - 1u; ++s) {
+            if (s < nk) load(s, kt0 + s);
+            pfa::commit();
+        }
+        for (uint32_t i = 0u; i < nk; ++i) {
+            pfa::wait<STAGES - 2>();
+            __syncthreads();
+            const uint32_t nx = i + STAGES - 1u;
+            if (nx < nk) load(nx % STAGES, kt0 + nx);
+            pfa::commit();
+            compute(i % STAGES);
+        }
+        pfa::wait<0>();
+
+        mm_epilogue<BN, true, EPI, NT>(
+            a, pf_mm_smem, sm.a_row, sm.col_g, acc, w, out_ptr, ldo,
+            moe, rb, row_base, row_off, n_rows, col0, n_col, ff
+        );
         if constexpr (!PERSIST) break;
         __syncthreads();
     }

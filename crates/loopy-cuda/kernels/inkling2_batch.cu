@@ -18,7 +18,7 @@
 #define INK2B_NEG_INF (__int_as_float(0xff800000))
 #define INK2B_BAD static_cast<int32_t>(cudaErrorInvalidValue)
 
-static_assert(sizeof(Ink2BatchState) == 1928, "Ink2BatchState layout");
+static_assert(sizeof(Ink2BatchState) == 2568, "Ink2BatchState layout");
 static_assert(sizeof(Ink2BatchEmbedArgs) == 72, "Ink2BatchEmbedArgs layout");
 static_assert(sizeof(Ink2BatchKvQuantArgs) == 80, "Ink2BatchKvQuantArgs layout");
 static_assert(sizeof(Ink2BatchAttnArgs) == 264, "Ink2BatchAttnArgs layout");
@@ -135,7 +135,7 @@ static __device__ __forceinline__ void ink2b_h8(uint4 r, float* o) {
     for (uint32_t i = 0u; i < 8u; ++i) o[i] = __half2float(h[i]);
 }
 
-static __device__ __forceinline__ void ink2b_fp8x8(uint2 r, float sc, float* o) {
+static __device__ __forceinline__ void ink2b_fp8x8_raw(uint2 r, float* o) {
 #pragma unroll
     for (uint32_t i = 0u; i < 2u; ++i) {
         const __nv_fp8x2_storage_t lo = static_cast<__nv_fp8x2_storage_t>((r.x >> (16u * i)) & 0xFFFFu);
@@ -144,10 +144,10 @@ static __device__ __forceinline__ void ink2b_fp8x8(uint2 r, float sc, float* o) 
         const __half2_raw hh = __nv_cvt_fp8x2_to_halfraw2(hi, __NV_E4M3);
         const float2 fl = __half22float2(*reinterpret_cast<const __half2*>(&hl));
         const float2 fh = __half22float2(*reinterpret_cast<const __half2*>(&hh));
-        o[2u * i] = __fmul_rn(fl.x, sc);
-        o[2u * i + 1u] = __fmul_rn(fl.y, sc);
-        o[4u + 2u * i] = __fmul_rn(fh.x, sc);
-        o[4u + 2u * i + 1u] = __fmul_rn(fh.y, sc);
+        o[2u * i] = fl.x;
+        o[2u * i + 1u] = fl.y;
+        o[4u + 2u * i] = fh.x;
+        o[4u + 2u * i + 1u] = fh.y;
     }
 }
 
@@ -168,6 +168,65 @@ static __device__ __forceinline__ void ink2b_attn_merge(Ink2bAttnState& lo, cons
         lo.acc[i] = __fadd_rn(__fmul_rn(lo.acc[i], fl), __fmul_rn(hi.acc[i], fh));
     }
     lo.m = m;
+}
+
+template <uint32_t GQ>
+static __device__ __forceinline__ void ink2b_attn_accum_key(
+    const float kw[8],
+    const float vw[8],
+    float k_scale,
+    float v_scale,
+    bool has_rel,
+    bool fast_rel,
+    const float* rb,
+    const float rb_val[4],
+    const float* rf,
+    const float rf_reg[GQ],
+    const float4 q0_reg[GQ],
+    const float4 q1_reg[GQ],
+    const float sink_g[GQ],
+    Ink2bAttnState stt[GQ],
+    uint32_t lpk,
+    uint32_t sub,
+    uint32_t sub_mask,
+    uint32_t rel_dim
+) {
+#pragma unroll
+    for (uint32_t g = 0u; g < GQ; ++g) {
+        const float4 q0 = q0_reg[g];
+        const float4 q1 = q1_reg[g];
+        float dot = fmaf(kw[0], q0.x, fmaf(kw[1], q0.y, fmaf(kw[2], q0.z, fmaf(kw[3], q0.w,
+                    fmaf(kw[4], q1.x, fmaf(kw[5], q1.y, fmaf(kw[6], q1.z, __fmul_rn(kw[7], q1.w))))))));
+        float bias = 0.0f;
+        if (has_rel) {
+            if (fast_rel) {
+                bias = sub < rel_dim ? __fmul_rn(rb_val[0], rf_reg[g]) : 0.0f;
+            } else if (lpk >= 4u) {
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t j = sub + k * lpk;
+                    if (j < rel_dim) bias = fmaf(rb_val[k], rf[g * 16u + j], bias);
+                }
+            } else {
+                for (uint32_t j = sub; j < rel_dim; j += lpk) {
+                    bias = fmaf(ink2b_ldw(rb + j), rf[g * 16u + j], bias);
+                }
+            }
+        }
+        for (uint32_t o = lpk >> 1; o > 0u; o >>= 1) {
+            dot = __fadd_rn(dot, __shfl_xor_sync(sub_mask, dot, o));
+            bias = __fadd_rn(bias, __shfl_xor_sync(sub_mask, bias, o));
+        }
+        const float sc_val = __fadd_rn(__fmul_rn(dot, k_scale), __fsub_rn(bias, sink_g[g]));
+        const float mn = fmaxf(stt[g].m, sc_val);
+        const float fl = stt[g].m == INK2B_NEG_INF ? 0.0f : expf(__fsub_rn(stt[g].m, mn));
+        const float p = expf(__fsub_rn(sc_val, mn));
+        const float pv = __fmul_rn(p, v_scale);
+        stt[g].l = fmaf(stt[g].l, fl, p);
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) stt[g].acc[i] = fmaf(pv, vw[i], __fmul_rn(stt[g].acc[i], fl));
+        stt[g].m = mn;
+    }
 }
 
 __global__ void __launch_bounds__(INK2B_THREADS) ink2b_embed_kernel(const Ink2BatchEmbedArgs a) {
@@ -456,78 +515,139 @@ __global__ void __launch_bounds__(INK2B_THREADS) ink2b_attn_split_kernel(const I
         q1_reg[g] = qfp[1];
     }
 
-    for (uint32_t r = slot; r < B; r += n_slots) {
-        const uint32_t kp = blk * B + r;
-        if (kp < k_lo || kp > k_hi) continue;
-        float kw[8], vw[8];
-        if (kp == pos) {
-            const float4 k0 = reinterpret_cast<const float4*>(kwin + 8u * sub)[0];
-            const float4 k1 = reinterpret_cast<const float4*>(kwin + 8u * sub)[1];
-            const float4 v0 = reinterpret_cast<const float4*>(vwin + 8u * sub)[0];
-            const float4 v1 = reinterpret_cast<const float4*>(vwin + 8u * sub)[1];
-            kw[0] = k0.x; kw[1] = k0.y; kw[2] = k0.z; kw[3] = k0.w;
-            kw[4] = k1.x; kw[5] = k1.y; kw[6] = k1.z; kw[7] = k1.w;
-            vw[0] = v0.x; vw[1] = v0.y; vw[2] = v0.z; vw[3] = v0.w;
-            vw[4] = v1.x; vw[5] = v1.y; vw[6] = v1.z; vw[7] = v1.w;
-        } else if (a.fp8_kv != 0u) {
-            const uint32_t row_pos = kp % a.kv_cap;
-            const size_t kv_off = static_cast<size_t>(row_pos) * kv_dim + hk * hd;
-            const size_t sc_off = static_cast<size_t>(row_pos) * a.n_kv_heads + hk;
-            const uint2 kr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_k8 + kv_off) + sub);
-            const uint2 vr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_v8 + kv_off) + sub);
-            const float ksc = __shfl_sync(sub_mask, sub == 0u ? loopy_ld_act(kv_ksc + sc_off) : 0.0f, leader);
-            const float vsc = __shfl_sync(sub_mask, sub == 0u ? loopy_ld_act(kv_vsc + sc_off) : 0.0f, leader);
-            ink2b_fp8x8(kr8, ksc, kw);
-            ink2b_fp8x8(vr8, vsc, vw);
-        } else {
-            const size_t kv_off = static_cast<size_t>(kp % a.kv_cap) * kv_dim + hk * hd;
-            ink2b_h8(loopy_ld_act(reinterpret_cast<const uint4*>(kv_k16 + kv_off) + sub), kw);
-            ink2b_h8(loopy_ld_act(reinterpret_cast<const uint4*>(kv_v16 + kv_off) + sub), vw);
-        }
-        const uint32_t dist = pos - kp;
-        float rb_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const bool has_rel = dist < a.extent;
-        const float* rb = has_rel ? (rel_bias + static_cast<size_t>(dist) * rel_dim) : nullptr;
-        if (has_rel && lpk >= 4u) {
-#pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t j = sub + k * lpk;
-                if (j < rel_dim) rb_val[k] = ink2b_ldw(rb + j);
-            }
-        }
+    const bool fast_rel = rel_dim <= lpk;
+    float rf_reg[GQ];
+    if (fast_rel) {
 #pragma unroll
         for (uint32_t g = 0u; g < GQ; ++g) {
-            const float4 q0 = q0_reg[g];
-            const float4 q1 = q1_reg[g];
-            float dot = fmaf(kw[0], q0.x, fmaf(kw[1], q0.y, fmaf(kw[2], q0.z, fmaf(kw[3], q0.w,
-                        fmaf(kw[4], q1.x, fmaf(kw[5], q1.y, fmaf(kw[6], q1.z, __fmul_rn(kw[7], q1.w))))))));
-            float bias = 0.0f;
-            if (has_rel) {
-                if (lpk >= 4u) {
+            rf_reg[g] = sub < rel_dim ? rf[g * 16u + sub] : 0.0f;
+        }
+    }
+
+    const uint32_t blk0 = blk * B;
+    const uint32_t lo_r = k_lo - blk0;
+    const uint32_t hi_r = k_hi - blk0;
+    uint32_t r0 = slot;
+    if (r0 < lo_r) {
+        r0 += ((lo_r - r0 + n_slots - 1u) / n_slots) * n_slots;
+    }
+    const uint32_t hi_cached_excl = (k_hi == pos) ? hi_r : (hi_r + 1u);
+    const bool has_pos_key = (k_hi == pos) && (hi_r >= r0) && (((hi_r - r0) % n_slots) == 0u);
+    const uint32_t step_mod = n_slots % a.kv_cap;
+    auto adv_row = [&](uint32_t rp) {
+        rp += step_mod;
+        return rp >= a.kv_cap ? rp - a.kv_cap : rp;
+    };
+    auto load_rb = [&](uint32_t kp_val, bool& has_r, const float*& rb_ptr, float out_rb[4]) {
+        const uint32_t dist = pos - kp_val;
+        has_r = dist < a.extent;
+        rb_ptr = has_r ? (rel_bias + static_cast<size_t>(dist) * rel_dim) : nullptr;
 #pragma unroll
-                    for (uint32_t k = 0u; k < 4u; ++k) {
-                        const uint32_t j = sub + k * lpk;
-                        if (j < rel_dim) bias = fmaf(rb_val[k], rf[g * 16u + j], bias);
-                    }
-                } else {
-                    for (uint32_t j = sub; j < rel_dim; j += lpk) {
-                        bias = fmaf(ink2b_ldw(rb + j), rf[g * 16u + j], bias);
-                    }
+        for (uint32_t k = 0u; k < 4u; ++k) out_rb[k] = 0.0f;
+        if (has_r) {
+            if (fast_rel) {
+                if (sub < rel_dim) out_rb[0] = ink2b_ldw(rb_ptr + sub);
+            } else if (lpk >= 4u) {
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t j = sub + k * lpk;
+                    if (j < rel_dim) out_rb[k] = ink2b_ldw(rb_ptr + j);
                 }
             }
-            for (uint32_t o = lpk >> 1; o > 0u; o >>= 1) {
-                dot = __fadd_rn(dot, __shfl_xor_sync(sub_mask, dot, o));
-                bias = __fadd_rn(bias, __shfl_xor_sync(sub_mask, bias, o));
-            }
-            const float sc_val = __fadd_rn(__fmul_rn(dot, a.kq_scale), __fsub_rn(bias, sink_g[g]));
-            const float mn = fmaxf(stt[g].m, sc_val);
-            const float fl = stt[g].m == INK2B_NEG_INF ? 0.0f : expf(__fsub_rn(stt[g].m, mn));
-            const float p = expf(__fsub_rn(sc_val, mn));
-            stt[g].l = fmaf(stt[g].l, fl, p);
-#pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) stt[g].acc[i] = fmaf(p, vw[i], __fmul_rn(stt[g].acc[i], fl));
-            stt[g].m = mn;
         }
+    };
+
+    if (r0 < hi_cached_excl) {
+        uint32_t r = r0;
+        uint32_t row_pos = (blk0 + r0) % a.kv_cap;
+        if (a.fp8_kv != 0u) {
+            const size_t kv_off = static_cast<size_t>(row_pos) * kv_dim + hk * hd;
+            const size_t sc_off = static_cast<size_t>(row_pos) * a.n_kv_heads + hk;
+            uint2 kr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_k8 + kv_off) + sub);
+            uint2 vr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_v8 + kv_off) + sub);
+            float ksc = __shfl_sync(sub_mask, sub == 0u ? loopy_ld_act(kv_ksc + sc_off) : 0.0f, leader);
+            float vsc = __shfl_sync(sub_mask, sub == 0u ? loopy_ld_act(kv_vsc + sc_off) : 0.0f, leader);
+            bool has_rel;
+            const float* rb;
+            float rb_val[4];
+            load_rb(blk0 + r, has_rel, rb, rb_val);
+            while (true) {
+                const uint32_t r_nxt = r + n_slots;
+                const bool has_nxt = r_nxt < hi_cached_excl;
+                uint32_t next_row_pos = 0u;
+                uint2 nxt_kr8 = {}, nxt_vr8 = {};
+                float nxt_ksc_raw = 0.0f, nxt_vsc_raw = 0.0f;
+                bool nxt_has_rel = false;
+                const float* nxt_rb = nullptr;
+                float nxt_rb_val[4];
+                if (has_nxt) {
+                    next_row_pos = adv_row(row_pos);
+                    const size_t n_kv_off = static_cast<size_t>(next_row_pos) * kv_dim + hk * hd;
+                    const size_t n_sc_off = static_cast<size_t>(next_row_pos) * a.n_kv_heads + hk;
+                    nxt_kr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_k8 + n_kv_off) + sub);
+                    nxt_vr8 = loopy_ld_act(reinterpret_cast<const uint2*>(kv_v8 + n_kv_off) + sub);
+                    if (sub == 0u) {
+                        nxt_ksc_raw = loopy_ld_act(kv_ksc + n_sc_off);
+                        nxt_vsc_raw = loopy_ld_act(kv_vsc + n_sc_off);
+                    }
+                    load_rb(blk0 + r_nxt, nxt_has_rel, nxt_rb, nxt_rb_val);
+                }
+                float kw[8], vw[8];
+                ink2b_fp8x8_raw(kr8, kw);
+                ink2b_fp8x8_raw(vr8, vw);
+                ink2b_attn_accum_key<GQ>(
+                    kw, vw, __fmul_rn(ksc, a.kq_scale), vsc,
+                    has_rel, fast_rel, rb, rb_val, rf, rf_reg,
+                    q0_reg, q1_reg, sink_g, stt, lpk, sub, sub_mask, rel_dim
+                );
+                if (!has_nxt) break;
+                kr8 = nxt_kr8;
+                vr8 = nxt_vr8;
+                ksc = __shfl_sync(sub_mask, nxt_ksc_raw, leader);
+                vsc = __shfl_sync(sub_mask, nxt_vsc_raw, leader);
+                has_rel = nxt_has_rel;
+                rb = nxt_rb;
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) rb_val[k] = nxt_rb_val[k];
+                r = r_nxt;
+                row_pos = next_row_pos;
+            }
+        } else {
+            for (; r < hi_cached_excl; r += n_slots) {
+                const size_t kv_off = static_cast<size_t>(row_pos) * kv_dim + hk * hd;
+                float kw[8], vw[8];
+                ink2b_h8(loopy_ld_act(reinterpret_cast<const uint4*>(kv_k16 + kv_off) + sub), kw);
+                ink2b_h8(loopy_ld_act(reinterpret_cast<const uint4*>(kv_v16 + kv_off) + sub), vw);
+                bool has_rel;
+                const float* rb;
+                float rb_val[4];
+                load_rb(blk0 + r, has_rel, rb, rb_val);
+                ink2b_attn_accum_key<GQ>(
+                    kw, vw, a.kq_scale, 1.0f,
+                    has_rel, fast_rel, rb, rb_val, rf, rf_reg,
+                    q0_reg, q1_reg, sink_g, stt, lpk, sub, sub_mask, rel_dim
+                );
+                row_pos = adv_row(row_pos);
+            }
+        }
+    }
+
+    if (has_pos_key) {
+        const float4 k0 = reinterpret_cast<const float4*>(kwin + 8u * sub)[0];
+        const float4 k1 = reinterpret_cast<const float4*>(kwin + 8u * sub)[1];
+        const float4 v0 = reinterpret_cast<const float4*>(vwin + 8u * sub)[0];
+        const float4 v1 = reinterpret_cast<const float4*>(vwin + 8u * sub)[1];
+        const float kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+        const float vw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        bool has_rel;
+        const float* rb;
+        float rb_val[4];
+        load_rb(pos, has_rel, rb, rb_val);
+        ink2b_attn_accum_key<GQ>(
+            kw, vw, a.kq_scale, 1.0f,
+            has_rel, fast_rel, rb, rb_val, rf, rf_reg,
+            q0_reg, q1_reg, sink_g, stt, lpk, sub, sub_mask, rel_dim
+        );
     }
 
     for (uint32_t o = lpk; o < 32u; o <<= 1) {

@@ -1,6 +1,6 @@
 # loopy vs llama.cpp Benchmark Comparison
 
-- Timestamp (UTC): `2026-12-13T09:29:33.991728+00:00`
+- Timestamp (UTC): `2026-12-13T22:39:29.269163+00:00`
 - Model: `/data/home/.cache/loopy/models/Inkling-2-Mini-NVFP4.gguf`
 - Assistant MTP model: `/data/home/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf`
 - Greedy parity reference: `live loopy:off`
@@ -13,20 +13,20 @@
 
 | Case | llama.cpp tok/s | loopy tok/s | Speedup | llama.cpp ms | loopy ms | loopy GB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp128` | N/A | 4036.36 | N/A | N/A | 31.71 | 16175.2 |
-| `pp512` | N/A | 10082.67 | N/A | N/A | 50.78 | 40404.6 |
-| `pp2048` | N/A | 15935.52 | N/A | N/A | 128.52 | 63858.6 |
-| `tg128` | N/A | 211.54 | N/A | N/A | 605.10 | 847.7 |
-| `tg256` | N/A | 210.59 | N/A | N/A | 1215.61 | 843.9 |
+| `pp128` | N/A | 4813.50 | N/A | N/A | 26.59 | 19289.4 |
+| `pp512` | N/A | 11540.78 | N/A | N/A | 44.36 | 46247.8 |
+| `pp2048` | N/A | 17536.25 | N/A | N/A | 116.79 | 70273.2 |
+| `tg128` | N/A | 211.56 | N/A | N/A | 605.03 | 847.8 |
+| `tg256` | N/A | 210.66 | N/A | N/A | 1215.24 | 844.2 |
 
 ## End-to-End Prompt Suite (Median Across Interleaved Rounds)
 
 | Prompt | Engine / Spec | Prompt Toks | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Mean Accept | Accept Rate | Peak RSS (GB) | Greedy Parity | Ref Parity |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `short_qa` | `loopy:mtp` | 40 | 32.1 | 1247.7 | 243.68 | 2.63 | 68.4% | 18.69 | NO_REF | DIFF @52 (m 0.03, gap 0.03) near-tie |
-| `code_refactor` | `loopy:mtp` | 736 | 72.8 | 10116.1 | 235.41 | 2.52 | 67.7% | 18.69 | NO_REF | DIFF @23 (m 0.09, gap 0.09) near-tie |
-| `long_context` | `loopy:mtp` | 3055 | 233.2 | 13102.4 | 283.36 | 3.32 | 81.9% | 18.69 | NO_REF | DIFF @41 (m 0.05, gap 0.05) near-tie |
-| `story_gen` | `loopy:mtp` | 58 | 32.8 | 1766.5 | 216.10 | 2.21 | 55.8% | 18.69 | NO_REF | DIFF @9 (m 0.09, gap 0.18) near-tie |
+| `short_qa` | `loopy:mtp` | 40 | 24.6 | 1629.0 | 242.42 | 2.61 | 64.7% | 18.71 | NO_REF | DIFF @52 (m 0.03, gap 0.03) near-tie |
+| `code_refactor` | `loopy:mtp` | 736 | 65.5 | 11243.9 | 236.23 | 2.60 | 61.6% | 18.71 | NO_REF | DIFF @23 (m 0.09, gap 0.09) near-tie |
+| `long_context` | `loopy:mtp` | 3055 | 221.2 | 13810.2 | 288.88 | 3.32 | 81.9% | 18.71 | NO_REF | DIFF @41 (m 0.05, gap 0.05) near-tie |
+| `story_gen` | `loopy:mtp` | 58 | 25.1 | 2313.7 | 219.42 | 2.28 | 53.6% | 18.71 | NO_REF | DIFF @9 (m 0.09, gap 0.18) near-tie |
 
 ## Precision Reference Parity
 

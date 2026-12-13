@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at_utc": "2026-12-13T09:29:33.991728+00:00",
+  "generated_at_utc": "2026-12-13T22:39:29.269163+00:00",
   "model": "/data/home/.cache/loopy/models/Inkling-2-Mini-NVFP4.gguf",
   "assistant_model": "/data/home/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf",
   "builtin_mtp": false,
@@ -15,125 +15,125 @@
     "pp128": {
       "loopy": {
         "tok_per_sec": {
-          "median": 4036.356980961387,
-          "mean": 4033.5055747165693,
-          "stdev": 6.984939751560224,
-          "min": 4023.023385677792,
-          "max": 4041.0499961231176
+          "median": 4813.501269372932,
+          "mean": 4812.891741415666,
+          "stdev": 4.051445446544662,
+          "min": 4807.96210544567,
+          "max": 4818.041578268465
         },
         "wall_ms": {
-          "median": 31.711764000000002,
-          "mean": 31.7342582,
-          "stdev": 0.05500395693674964,
-          "min": 31.674936000000002,
-          "max": 31.816867
+          "median": 26.59187,
+          "mean": 26.595252800000004,
+          "stdev": 0.022387687256615968,
+          "min": 26.566810999999998,
+          "max": 26.622506
         },
         "eff_gb_s": {
-          "median": 16175.183575955982,
-          "mean": 16163.712011711581,
-          "stdev": 27.949739977459984,
-          "min": 16121.779973764784,
-          "max": 16193.877202530271
+          "median": 19289.391741168674,
+          "mean": 19287.003644715332,
+          "stdev": 16.242051919631557,
+          "min": 19267.208397639584,
+          "max": 19307.664482071657
         }
       }
     },
     "pp2048": {
       "loopy": {
         "tok_per_sec": {
-          "median": 15935.522386498855,
-          "mean": 15924.52337738352,
-          "stdev": 32.51741659528863,
-          "min": 15868.688462584047,
-          "max": 15948.05556330592
+          "median": 17536.251983884835,
+          "mean": 17539.12543313005,
+          "stdev": 12.525657029983032,
+          "min": 17521.55200089921,
+          "max": 17551.426085507068
         },
         "wall_ms": {
-          "median": 128.51790799999998,
-          "mean": 128.60710479999997,
-          "stdev": 0.2632008495544754,
-          "min": 128.416909,
-          "max": 129.05918499999999
+          "median": 116.786643,
+          "mean": 116.76755740000002,
+          "stdev": 0.08340469986037984,
+          "min": 116.685675,
+          "max": 116.884623
         },
         "eff_gb_s": {
-          "median": 63858.628729730764,
-          "mean": 63814.45613698896,
-          "stdev": 130.18789293271564,
-          "min": 63590.919277389425,
-          "max": 63908.66698632581
+          "median": 70273.20240328075,
+          "mean": 70284.67130319556,
+          "stdev": 50.1715785357363,
+          "min": 70214.26681313381,
+          "max": 70333.92894605112
         }
       }
     },
     "pp512": {
       "loopy": {
         "tok_per_sec": {
-          "median": 10082.670414164199,
-          "mean": 10085.999164652183,
-          "stdev": 12.00809097825453,
-          "min": 10075.471381026955,
-          "max": 10103.360535579142
+          "median": 11540.784693565454,
+          "mean": 11538.812889800021,
+          "stdev": 5.127883954298324,
+          "min": 11530.309941937681,
+          "max": 11542.877348045573
         },
         "wall_ms": {
-          "median": 50.780198,
-          "mean": 50.7634962,
-          "stdev": 0.0604038751588007,
-          "min": 50.676208,
-          "max": 50.816480999999996
+          "median": 44.364401,
+          "mean": 44.3719892,
+          "stdev": 0.019727199160043642,
+          "min": 44.356358,
+          "max": 44.404704
         },
         "eff_gb_s": {
-          "median": 40404.5755392986,
-          "mean": 40418.068771189624,
-          "stdev": 47.9402796326711,
-          "min": 40376.4874310538,
-          "max": 40487.52798891503
+          "median": 46247.79521616515,
+          "mean": 46240.06283420812,
+          "stdev": 20.513230500392524,
+          "min": 46206.07989401976,
+          "max": 46256.57656024001
         }
       }
     },
     "tg128": {
       "loopy": {
         "tok_per_sec": {
-          "median": 211.5361081039151,
-          "mean": 211.53320150595587,
-          "stdev": 0.030679005499571217,
-          "min": 211.50302842594093,
-          "max": 211.5807140099639
+          "median": 211.5596279902445,
+          "mean": 211.55359354226283,
+          "stdev": 0.0831882410986931,
+          "min": 211.43473085264793,
+          "max": 211.66873967258093
         },
         "wall_ms": {
-          "median": 605.097641,
-          "mean": 605.1059656,
-          "stdev": 0.08775222549767048,
-          "min": 604.9700730000001,
-          "max": 605.19228
+          "median": 605.0303700000001,
+          "mean": 605.047703,
+          "stdev": 0.2379264028802006,
+          "min": 604.718487,
+          "max": 605.387769
         },
         "eff_gb_s": {
-          "median": 847.682685763437,
-          "mean": 847.6710382353313,
-          "stdev": 0.12293911432671562,
-          "min": 847.5501265019442,
-          "max": 847.8614337539303
+          "median": 847.7769363412284,
+          "mean": 847.7527546678582,
+          "stdev": 0.3333578946428768,
+          "min": 847.2764395608395,
+          "max": 848.2141765115244
         }
       }
     },
     "tg256": {
       "loopy": {
         "tok_per_sec": {
-          "median": 210.59304451630862,
-          "mean": 210.5970097163816,
-          "stdev": 0.025851087115077987,
-          "min": 210.56737764026124,
-          "max": 210.6307101548423
+          "median": 210.65858859443446,
+          "mean": 210.6546472515024,
+          "stdev": 0.07802453936828666,
+          "min": 210.56818716959359,
+          "max": 210.77004205022888
         },
         "wall_ms": {
-          "median": 1215.614697,
-          "mean": 1215.5918236000002,
-          "stdev": 0.1492124480926268,
-          "min": 1215.3973170000002,
-          "max": 1215.7628730000001
+          "median": 1215.236472,
+          "mean": 1215.2593424,
+          "stdev": 0.45005658402233734,
+          "min": 1214.5938649999998,
+          "max": 1215.7581989999999
         },
         "eff_gb_s": {
-          "median": 843.9035736205811,
-          "mean": 843.91946325511,
-          "stdev": 0.10359233301601588,
-          "min": 843.8007194713864,
-          "max": 844.0545100726101
+          "median": 844.1662265580851,
+          "mean": 844.1504325256049,
+          "stdev": 0.3126655381911282,
+          "min": 843.8039634754708,
+          "max": 844.6128508511775
         }
       }
     }
@@ -144,53 +144,53 @@
         "prompt_tokens": 40,
         "generated_tokens": 128,
         "ttft_ms": {
-          "median": 32.060103999999995,
-          "mean": 32.057338,
-          "stdev": 0.03196944914289065,
-          "min": 32.027961,
-          "max": 32.105810999999996
+          "median": 24.555148,
+          "mean": 24.5553488,
+          "stdev": 0.01658583949337638,
+          "min": 24.533769,
+          "max": 24.576150000000002
         },
         "prefill_tok_s": {
-          "median": 1247.656589011689,
-          "mean": 1247.765232689204,
-          "stdev": 1.2437255327202015,
-          "min": 1245.8803797231599,
-          "max": 1248.908726971411
+          "median": 1628.9863127683043,
+          "mean": 1628.973586387738,
+          "stdev": 1.1003166167234848,
+          "min": 1627.5942326198367,
+          "max": 1630.405829613868
         },
         "decode_tok_s": {
-          "median": 243.6806180600072,
-          "mean": 243.67217132681102,
-          "stdev": 0.050135481678696664,
-          "min": 243.60424207516704,
-          "max": 243.73412485996778
+          "median": 242.41676273051246,
+          "mean": 242.40857834644106,
+          "stdev": 0.057261139596649135,
+          "min": 242.35107425825262,
+          "max": 242.48916170824702
         },
         "eff_gb_s": {
-          "median": 976.4944748067724,
-          "mean": 976.4606264508305,
-          "stdev": 0.20090650311369201,
-          "min": 976.1884154746922,
-          "max": 976.7088910986469
+          "median": 971.4298629552759,
+          "mean": 971.3970659035898,
+          "stdev": 0.22946095131580535,
+          "min": 971.1666313912274,
+          "max": 971.719985338838
         },
         "mean_accept_len": {
-          "median": 2.6341463414634148,
-          "mean": 2.6341463414634148,
+          "median": 2.6097560975609757,
+          "mean": 2.6097560975609757,
           "stdev": 0.0,
-          "min": 2.6341463414634148,
-          "max": 2.6341463414634148
+          "min": 2.6097560975609757,
+          "max": 2.6097560975609757
         },
         "spec_accept_rate": {
-          "median": 0.6836734693877551,
-          "mean": 0.6836734693877551,
+          "median": 0.6470588235294118,
+          "mean": 0.6470588235294118,
           "stdev": 0.0,
-          "min": 0.6836734693877551,
-          "max": 0.6836734693877551
+          "min": 0.6470588235294118,
+          "max": 0.6470588235294118
         },
         "peak_rss_bytes": {
-          "median": 18687643648.0,
-          "mean": 18687626444.8,
-          "stdev": 101180.32023669426,
-          "min": 18687496192.0,
-          "max": 18687766528.0
+          "median": 18706931712.0,
+          "mean": 18706898124.8,
+          "stdev": 98363.71519620434,
+          "min": 18706796544.0,
+          "max": 18707025920.0
         },
         "parity": {
           "exact_match": false,
@@ -222,53 +222,53 @@
         "prompt_tokens": 736,
         "generated_tokens": 128,
         "ttft_ms": {
-          "median": 72.755178,
-          "mean": 72.73793479999999,
-          "stdev": 0.12727654413794803,
-          "min": 72.532167,
-          "max": 72.88274899999999
+          "median": 65.457568,
+          "mean": 65.4734272,
+          "stdev": 0.09579421067423612,
+          "min": 65.333995,
+          "max": 65.576207
         },
         "prefill_tok_s": {
-          "median": 10116.118470633113,
-          "mean": 10118.541404426856,
-          "stdev": 17.726642901283764,
-          "min": 10098.411628244156,
-          "max": 10147.22199048596
+          "median": 11243.925224964058,
+          "mean": 11241.220943031378,
+          "stdev": 16.45524215562862,
+          "min": 11223.582968133549,
+          "max": 11265.192033641903
         },
         "decode_tok_s": {
-          "median": 235.40784395062408,
-          "mean": 235.46596657077552,
-          "stdev": 0.16331361022010843,
-          "min": 235.35930966853545,
-          "max": 235.75389911842277
+          "median": 236.23170651891215,
+          "mean": 236.20074010439276,
+          "stdev": 0.08856273301510198,
+          "min": 236.05821896791244,
+          "max": 236.28126201796033
         },
         "eff_gb_s": {
-          "median": 943.3432202119246,
-          "mean": 943.5761333499946,
-          "stdev": 0.6544420287107913,
-          "min": 943.1487301508129,
-          "max": 944.729957335394
+          "median": 946.6446614686738,
+          "mean": 946.5205706282799,
+          "stdev": 0.3548949446678226,
+          "min": 945.949449693738,
+          "max": 946.8432438237338
         },
         "mean_accept_len": {
-          "median": 2.522727272727273,
-          "mean": 2.522727272727273,
+          "median": 2.604651162790698,
+          "mean": 2.604651162790698,
           "stdev": 0.0,
-          "min": 2.522727272727273,
-          "max": 2.522727272727273
+          "min": 2.604651162790698,
+          "max": 2.604651162790698
         },
         "spec_accept_rate": {
-          "median": 0.6767676767676768,
-          "mean": 0.6767676767676768,
+          "median": 0.6160714285714286,
+          "mean": 0.6160714285714286,
           "stdev": 0.0,
-          "min": 0.6767676767676768,
-          "max": 0.6767676767676768
+          "min": 0.6160714285714286,
+          "max": 0.6160714285714286
         },
         "peak_rss_bytes": {
-          "median": 18687643648.0,
-          "mean": 18687626444.8,
-          "stdev": 101180.32023669426,
-          "min": 18687496192.0,
-          "max": 18687766528.0
+          "median": 18706931712.0,
+          "mean": 18706898124.8,
+          "stdev": 98363.71519620434,
+          "min": 18706796544.0,
+          "max": 18707025920.0
         },
         "parity": {
           "exact_match": false,
@@ -300,32 +300,32 @@
         "prompt_tokens": 3055,
         "generated_tokens": 128,
         "ttft_ms": {
-          "median": 233.16419199999999,
-          "mean": 233.1462364,
-          "stdev": 0.09965493365258724,
-          "min": 233.029566,
-          "max": 233.29052000000001
+          "median": 221.213602,
+          "mean": 221.18638099999998,
+          "stdev": 0.13453661068274306,
+          "min": 220.99787,
+          "max": 221.365948
         },
         "prefill_tok_s": {
-          "median": 13102.35492763829,
-          "mean": 13103.3659116224,
-          "stdev": 5.6001598645575426,
-          "min": 13095.259935980253,
-          "max": 13109.924429074377
+          "median": 13810.181527625955,
+          "mean": 13811.88520941747,
+          "stdev": 8.401603776187045,
+          "min": 13800.677238759414,
+          "max": 13823.662644350372
         },
         "decode_tok_s": {
-          "median": 283.35786639790837,
-          "mean": 283.3728957691948,
-          "stdev": 0.0448753965054977,
-          "min": 283.31492444418166,
-          "max": 283.4249947619937
+          "median": 288.884190160998,
+          "mean": 288.9493386461965,
+          "stdev": 0.22195532838829304,
+          "min": 288.79101581973765,
+          "max": 289.33416399121415
         },
         "eff_gb_s": {
-          "median": 1135.4919941250944,
-          "mean": 1135.552220901183,
-          "stdev": 0.1798279120073199,
-          "min": 1135.3199140438578,
-          "max": 1135.7609957270847
+          "median": 1157.6374756312252,
+          "mean": 1157.8985433203375,
+          "stdev": 0.8894353336371497,
+          "min": 1157.2641007187729,
+          "max": 1159.440643082588
         },
         "mean_accept_len": {
           "median": 3.324324324324324,
@@ -342,11 +342,11 @@
           "max": 0.819047619047619
         },
         "peak_rss_bytes": {
-          "median": 18687643648.0,
-          "mean": 18687626444.8,
-          "stdev": 101180.32023669426,
-          "min": 18687496192.0,
-          "max": 18687766528.0
+          "median": 18706931712.0,
+          "mean": 18706898124.8,
+          "stdev": 98363.71519620434,
+          "min": 18706796544.0,
+          "max": 18707025920.0
         },
         "parity": {
           "exact_match": false,
@@ -378,53 +378,53 @@
         "prompt_tokens": 58,
         "generated_tokens": 128,
         "ttft_ms": {
-          "median": 32.832419,
-          "mean": 32.8272372,
-          "stdev": 0.023421752521963466,
-          "min": 32.786798999999995,
-          "max": 32.843733
+          "median": 25.068079,
+          "mean": 25.076075600000003,
+          "stdev": 0.020554685385576858,
+          "min": 25.054219999999997,
+          "max": 25.107949
         },
         "prefill_tok_s": {
-          "median": 1766.5466562180507,
-          "mean": 1766.8262268297863,
-          "stdev": 1.2616116193953113,
-          "min": 1765.9381167177312,
-          "max": 1769.0046533667412
+          "median": 2313.6994262703574,
+          "mean": 2312.962844974553,
+          "stdev": 1.8949803200074362,
+          "min": 2310.025402712105,
+          "max": 2314.97927295282
         },
         "decode_tok_s": {
-          "median": 216.09536358498383,
-          "mean": 216.02137157554563,
-          "stdev": 0.17169085778791696,
-          "min": 215.71811313112573,
-          "max": 216.12358819435752
+          "median": 219.41711435834964,
+          "mean": 219.33037793957396,
+          "stdev": 0.19585312950426018,
+          "min": 218.9813012625527,
+          "max": 219.43598724134895
         },
         "eff_gb_s": {
-          "median": 865.9528617911413,
-          "mean": 865.6563556965184,
-          "stdev": 0.6880119368519315,
-          "min": 864.4411166768045,
-          "max": 866.065965473028
+          "median": 879.2640200716004,
+          "mean": 878.9164436645258,
+          "stdev": 0.7848367275046528,
+          "min": 877.517598532283,
+          "max": 879.3396488438812
         },
         "mean_accept_len": {
-          "median": 2.2083333333333335,
-          "mean": 2.2083333333333335,
+          "median": 2.276595744680851,
+          "mean": 2.276595744680851,
           "stdev": 0.0,
-          "min": 2.2083333333333335,
-          "max": 2.2083333333333335
+          "min": 2.276595744680851,
+          "max": 2.276595744680851
         },
         "spec_accept_rate": {
-          "median": 0.5576923076923077,
-          "mean": 0.5576923076923077,
+          "median": 0.5357142857142857,
+          "mean": 0.5357142857142857,
           "stdev": 0.0,
-          "min": 0.5576923076923077,
-          "max": 0.5576923076923077
+          "min": 0.5357142857142857,
+          "max": 0.5357142857142857
         },
         "peak_rss_bytes": {
-          "median": 18687643648.0,
-          "mean": 18687626444.8,
-          "stdev": 101180.32023669426,
-          "min": 18687496192.0,
-          "max": 18687766528.0
+          "median": 18706931712.0,
+          "mean": 18706898124.8,
+          "stdev": 98363.71519620434,
+          "min": 18706796544.0,
+          "max": 18707025920.0
         },
         "parity": {
           "exact_match": false,
@@ -460,9 +460,9 @@
         "pp128": {
           "n_prompt": 128,
           "n_gen": 0,
-          "wall_ms": 31.708841000000003,
-          "tok_per_sec": 4036.7290624088087,
-          "eff_gb_s": 16176.604788176784,
+          "wall_ms": 26.566810999999998,
+          "tok_per_sec": 4818.041578268465,
+          "eff_gb_s": 19307.664482071657,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -470,9 +470,9 @@
         "pp2048": {
           "n_prompt": 2048,
           "n_gen": 0,
-          "wall_ms": 128.51790799999998,
-          "tok_per_sec": 15935.522386498855,
-          "eff_gb_s": 63858.628729730764,
+          "wall_ms": 116.685675,
+          "tok_per_sec": 17551.426085507068,
+          "eff_gb_s": 70333.92894605112,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -480,9 +480,9 @@
         "pp512": {
           "n_prompt": 512,
           "n_gen": 0,
-          "wall_ms": 50.676208,
-          "tok_per_sec": 10103.360535579142,
-          "eff_gb_s": 40487.52798891503,
+          "wall_ms": 44.358893,
+          "tok_per_sec": 11542.217701420095,
+          "eff_gb_s": 46253.54619225707,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -490,9 +490,9 @@
         "tg128": {
           "n_prompt": 0,
           "n_gen": 128,
-          "wall_ms": 605.19228,
-          "tok_per_sec": 211.50302842594093,
-          "eff_gb_s": 847.5501265019442,
+          "wall_ms": 604.718487,
+          "tok_per_sec": 211.66873967258093,
+          "eff_gb_s": 848.2141765115244,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -500,9 +500,9 @@
         "tg256": {
           "n_prompt": 0,
           "n_gen": 256,
-          "wall_ms": 1215.7628730000001,
-          "tok_per_sec": 210.56737764026124,
-          "eff_gb_s": 843.8007194713864,
+          "wall_ms": 1214.5938649999998,
+          "tok_per_sec": 210.77004205022888,
+          "eff_gb_s": 844.6128508511775,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -556,18 +556,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.027961,
-            "prefill_ms": 32.027961,
-            "prefill_tok_s": 1248.908726971411,
-            "decode_ms": 521.337391,
-            "decode_tok_s": 243.60424207516704,
-            "total_ms": 553.365352,
-            "eff_gb_s": 976.1884154746922,
+            "ttft_ms": 24.576150000000002,
+            "prefill_ms": 24.576150000000002,
+            "prefill_tok_s": 1627.5942326198367,
+            "decode_ms": 523.734748,
+            "decode_tok_s": 242.48916170824702,
+            "total_ms": 548.310898,
+            "eff_gb_s": 971.719985338838,
             "verify_steps": 41,
-            "spec_accept_rate": 0.6836734693877551,
-            "spec_drafted": 98,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.6341463414634148,
+            "spec_accept_rate": 0.6470588235294118,
+            "spec_drafted": 102,
+            "spec_accepted": 66,
+            "mean_accept_len": 2.6097560975609757,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -700,7 +700,7 @@
               196976
             ],
             "text": "The user asks for explanation of why virtual memory uses multi-level page tables instead of flat array, covering TLB hits and 4-level translation. Need answer concise but complete. Need ensure technical accuracy.\n\nKey points:\n- Flat page table maps every virtual page to physical page: size = number of virtual pages * entry size. For 64-bit address space huge (e.g., 2^48 pages * 8 bytes = enormous), impractical; sparse address spaces waste memory; only allocated regions need entries.\n- Multi-level page tables divide virtual address into index fields (",
-            "peak_rss_bytes": 18687766528
+            "peak_rss_bytes": 18706800640
           },
           {
             "id": "code_refactor",
@@ -1444,18 +1444,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 72.88274899999999,
-            "prefill_ms": 72.88274899999999,
-            "prefill_tok_s": 10098.411628244156,
-            "decode_ms": 539.6004949999999,
-            "decode_tok_s": 235.35930966853545,
-            "total_ms": 612.4832439999999,
-            "eff_gb_s": 943.1487301508129,
-            "verify_steps": 44,
-            "spec_accept_rate": 0.6767676767676768,
-            "spec_drafted": 99,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.522727272727273,
+            "ttft_ms": 65.333995,
+            "prefill_ms": 65.333995,
+            "prefill_tok_s": 11265.192033641903,
+            "decode_ms": 537.495013,
+            "decode_tok_s": 236.28126201796033,
+            "total_ms": 602.8290079999999,
+            "eff_gb_s": 946.8432438237338,
+            "verify_steps": 43,
+            "spec_accept_rate": 0.6160714285714286,
+            "spec_drafted": 112,
+            "spec_accepted": 69,
+            "mean_accept_len": 2.604651162790698,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -1588,7 +1588,7 @@
               14
             ],
             "text": "The user wants refactoring. This is benign code. Need produce refactored Rust module. Need be careful: public API compatible: get_entry and insert_entry signatures? They ask introduce CacheError enum. Public API compatible likely means methods still return Result<_, String>? But introducing CacheError enum changes error type. \"keep the public API compatible\" could mean keep method names/signatures? Introducing CacheError enum conflicts with Result<_, String>. Need interpret: keep public API compatible in behavior/signatures? Maybe they want CacheError enum but public API compatible means get_entry/",
-            "peak_rss_bytes": 18687766528
+            "peak_rss_bytes": 18706800640
           },
           {
             "id": "long_context",
@@ -4651,13 +4651,13 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 233.029566,
-            "prefill_ms": 233.029566,
-            "prefill_tok_s": 13109.924429074377,
-            "decode_ms": 448.196486,
-            "decode_tok_s": 283.35786639790837,
-            "total_ms": 681.226052,
-            "eff_gb_s": 1135.4919941250944,
+            "ttft_ms": 221.213602,
+            "prefill_ms": 221.213602,
+            "prefill_tok_s": 13810.181527625955,
+            "decode_ms": 439.558503,
+            "decode_tok_s": 288.9262729152574,
+            "total_ms": 660.772105,
+            "eff_gb_s": 1157.8061126666453,
             "verify_steps": 37,
             "spec_accept_rate": 0.819047619047619,
             "spec_drafted": 105,
@@ -4795,7 +4795,7 @@
               150025
             ],
             "text": "The user wants a structured technical response based strictly on the spec. Need answer three questions in detail. Need be careful: based strictly on spec, don't invent. Need identify exact numeric values from Section 1: lowered Raft election timeout 420 ms (from 1500 ms), WAL fsync batch coalescing interval pinned at 185 ms under heavy compaction backpressure, MERIDIAN_SEAL_EPOCH_LAG_LIMIT 92 segments on tier-0-nvme and 340 on tier-1-qlc. Explain interaction amplified 02:18 ou",
-            "peak_rss_bytes": 18687766528
+            "peak_rss_bytes": 18706800640
           },
           {
             "id": "story_gen",
@@ -4861,18 +4861,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.830132,
-            "prefill_ms": 32.830132,
-            "prefill_tok_s": 1766.6697167102466,
-            "decode_ms": 588.731276,
-            "decode_tok_s": 215.71811313112573,
-            "total_ms": 621.561408,
-            "eff_gb_s": 864.4411166768045,
-            "verify_steps": 48,
-            "spec_accept_rate": 0.5576923076923077,
-            "spec_drafted": 104,
-            "spec_accepted": 58,
-            "mean_accept_len": 2.2083333333333335,
+            "ttft_ms": 25.068079,
+            "prefill_ms": 25.068079,
+            "prefill_tok_s": 2313.6994262703574,
+            "decode_ms": 578.756482,
+            "decode_tok_s": 219.43598724134895,
+            "total_ms": 603.824561,
+            "eff_gb_s": 879.3396488438812,
+            "verify_steps": 47,
+            "spec_accept_rate": 0.5357142857142857,
+            "spec_drafted": 112,
+            "spec_accepted": 60,
+            "mean_accept_len": 2.276595744680851,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -5005,7 +5005,7 @@
               13
             ],
             "text": "The user asks for an original atmospheric SF short story about an acoustic cartographer beneath Europa's ice crust detecting an inexplicable geometric rhythm in the trench. This is benign creative writing. Need produce story with vivid sensory details and dialogue. Ensure original, not copyrighted. Need think through content.\n\nNeed craft final only. Let's compose a polished short story. Include setting: beneath Europa ice crust, acoustic cartographer, trench, geometric rhythm. Sensory: cold, pressure, sound, bioluminescence? Keep plausible. Dialogue with crew/AI.",
-            "peak_rss_bytes": 18687766528
+            "peak_rss_bytes": 18706800640
           }
         ]
       }
@@ -5017,9 +5017,9 @@
         "pp128": {
           "n_prompt": 128,
           "n_gen": 0,
-          "wall_ms": 31.711764000000002,
-          "tok_per_sec": 4036.356980961387,
-          "eff_gb_s": 16175.183575955982,
+          "wall_ms": 26.582854,
+          "tok_per_sec": 4815.133845297423,
+          "eff_gb_s": 19295.995152252213,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -5027,9 +5027,9 @@
         "pp2048": {
           "n_prompt": 2048,
           "n_gen": 0,
-          "wall_ms": 128.603469,
-          "tok_per_sec": 15924.920345655684,
-          "eff_gb_s": 63815.95750080037,
+          "wall_ms": 116.884623,
+          "tok_per_sec": 17521.55200089921,
+          "eff_gb_s": 70214.26681313381,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -5037,9 +5037,9 @@
         "pp512": {
           "n_prompt": 512,
           "n_gen": 0,
-          "wall_ms": 50.780198,
-          "tok_per_sec": 10082.670414164199,
-          "eff_gb_s": 40404.5755392986,
+          "wall_ms": 44.356358,
+          "tok_per_sec": 11542.877348045573,
+          "eff_gb_s": 46256.57656024001,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -5047,9 +5047,9 @@
         "tg128": {
           "n_prompt": 0,
           "n_gen": 128,
-          "wall_ms": 605.097641,
-          "tok_per_sec": 211.5361081039151,
-          "eff_gb_s": 847.682685763437,
+          "wall_ms": 605.083243,
+          "tok_per_sec": 211.54114162107112,
+          "eff_gb_s": 847.7028564349121,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -5057,9 +5057,9 @@
         "tg256": {
           "n_prompt": 0,
           "n_gen": 256,
-          "wall_ms": 1215.614697,
-          "tok_per_sec": 210.59304451630862,
-          "eff_gb_s": 843.9035736205811,
+          "wall_ms": 1215.236472,
+          "tok_per_sec": 210.65858859443446,
+          "eff_gb_s": 844.1662265580851,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -5113,18 +5113,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.064139999999995,
-            "prefill_ms": 32.064139999999995,
-            "prefill_tok_s": 1247.4995431032924,
-            "decode_ms": 521.0595770000001,
-            "decode_tok_s": 243.73412485996778,
-            "total_ms": 553.123717,
-            "eff_gb_s": 976.7088910986469,
+            "ttft_ms": 24.533769,
+            "prefill_ms": 24.533769,
+            "prefill_tok_s": 1630.405829613868,
+            "decode_ms": 523.862364,
+            "decode_tok_s": 242.43008990048386,
+            "total_ms": 548.396133,
+            "eff_gb_s": 971.483268547996,
             "verify_steps": 41,
-            "spec_accept_rate": 0.6836734693877551,
-            "spec_drafted": 98,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.6341463414634148,
+            "spec_accept_rate": 0.6470588235294118,
+            "spec_drafted": 102,
+            "spec_accepted": 66,
+            "mean_accept_len": 2.6097560975609757,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -5257,7 +5257,7 @@
               196976
             ],
             "text": "The user asks for explanation of why virtual memory uses multi-level page tables instead of flat array, covering TLB hits and 4-level translation. Need answer concise but complete. Need ensure technical accuracy.\n\nKey points:\n- Flat page table maps every virtual page to physical page: size = number of virtual pages * entry size. For 64-bit address space huge (e.g., 2^48 pages * 8 bytes = enormous), impractical; sparse address spaces waste memory; only allocated regions need entries.\n- Multi-level page tables divide virtual address into index fields (",
-            "peak_rss_bytes": 18687569920
+            "peak_rss_bytes": 18706796544
           },
           {
             "id": "code_refactor",
@@ -6001,18 +6001,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 72.770586,
-            "prefill_ms": 72.770586,
-            "prefill_tok_s": 10113.976545413556,
-            "decode_ms": 539.558725,
-            "decode_tok_s": 235.3775300362347,
-            "total_ms": 612.329311,
-            "eff_gb_s": 943.221744116917,
-            "verify_steps": 44,
-            "spec_accept_rate": 0.6767676767676768,
-            "spec_drafted": 99,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.522727272727273,
+            "ttft_ms": 65.457568,
+            "prefill_ms": 65.457568,
+            "prefill_tok_s": 11243.925224964058,
+            "decode_ms": 537.5528029999999,
+            "decode_tok_s": 236.2558604312589,
+            "total_ms": 603.010371,
+            "eff_gb_s": 946.7414527610603,
+            "verify_steps": 43,
+            "spec_accept_rate": 0.6160714285714286,
+            "spec_drafted": 112,
+            "spec_accepted": 69,
+            "mean_accept_len": 2.604651162790698,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -6145,7 +6145,7 @@
               14
             ],
             "text": "The user wants refactoring. This is benign code. Need produce refactored Rust module. Need be careful: public API compatible: get_entry and insert_entry signatures? They ask introduce CacheError enum. Public API compatible likely means methods still return Result<_, String>? But introducing CacheError enum changes error type. \"keep the public API compatible\" could mean keep method names/signatures? Introducing CacheError enum conflicts with Result<_, String>. Need interpret: keep public API compatible in behavior/signatures? Maybe they want CacheError enum but public API compatible means get_entry/",
-            "peak_rss_bytes": 18687569920
+            "peak_rss_bytes": 18706796544
           },
           {
             "id": "long_context",
@@ -9208,13 +9208,13 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 233.29052000000001,
-            "prefill_ms": 233.29052000000001,
-            "prefill_tok_s": 13095.259935980253,
-            "decode_ms": 448.112366,
-            "decode_tok_s": 283.41105855579093,
-            "total_ms": 681.4028860000001,
-            "eff_gb_s": 1135.705149560635,
+            "ttft_ms": 221.134163,
+            "prefill_ms": 221.134163,
+            "prefill_tok_s": 13815.142620003044,
+            "decode_ms": 438.938832,
+            "decode_tok_s": 289.33416399121415,
+            "total_ms": 660.072995,
+            "eff_gb_s": 1159.440643082588,
             "verify_steps": 37,
             "spec_accept_rate": 0.819047619047619,
             "spec_drafted": 105,
@@ -9352,7 +9352,7 @@
               150025
             ],
             "text": "The user wants a structured technical response based strictly on the spec. Need answer three questions in detail. Need be careful: based strictly on spec, don't invent. Need identify exact numeric values from Section 1: lowered Raft election timeout 420 ms (from 1500 ms), WAL fsync batch coalescing interval pinned at 185 ms under heavy compaction backpressure, MERIDIAN_SEAL_EPOCH_LAG_LIMIT 92 segments on tier-0-nvme and 340 on tier-1-qlc. Explain interaction amplified 02:18 ou",
-            "peak_rss_bytes": 18687569920
+            "peak_rss_bytes": 18706796544
           },
           {
             "id": "story_gen",
@@ -9418,18 +9418,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.843103,
-            "prefill_ms": 32.843103,
-            "prefill_tok_s": 1765.9719911361603,
-            "decode_ms": 587.703493,
-            "decode_tok_s": 216.09536358498383,
-            "total_ms": 620.546596,
-            "eff_gb_s": 865.9528617911413,
-            "verify_steps": 48,
-            "spec_accept_rate": 0.5576923076923077,
-            "spec_drafted": 104,
-            "spec_accepted": 58,
-            "mean_accept_len": 2.2083333333333335,
+            "ttft_ms": 25.054219999999997,
+            "prefill_ms": 25.054219999999997,
+            "prefill_tok_s": 2314.97927295282,
+            "decode_ms": 578.8062630000001,
+            "decode_tok_s": 219.41711435834964,
+            "total_ms": 603.860483,
+            "eff_gb_s": 879.2640200716004,
+            "verify_steps": 47,
+            "spec_accept_rate": 0.5357142857142857,
+            "spec_drafted": 112,
+            "spec_accepted": 60,
+            "mean_accept_len": 2.276595744680851,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -9562,7 +9562,7 @@
               13
             ],
             "text": "The user asks for an original atmospheric SF short story about an acoustic cartographer beneath Europa's ice crust detecting an inexplicable geometric rhythm in the trench. This is benign creative writing. Need produce story with vivid sensory details and dialogue. Ensure original, not copyrighted. Need think through content.\n\nNeed craft final only. Let's compose a polished short story. Include setting: beneath Europa ice crust, acoustic cartographer, trench, geometric rhythm. Sensory: cold, pressure, sound, bioluminescence? Keep plausible. Dialogue with crew/AI.",
-            "peak_rss_bytes": 18687569920
+            "peak_rss_bytes": 18706796544
           }
         ]
       }
@@ -9574,9 +9574,9 @@
         "pp128": {
           "n_prompt": 128,
           "n_gen": 0,
-          "wall_ms": 31.758883,
-          "tok_per_sec": 4030.3684484117402,
-          "eff_gb_s": 16151.114518130089,
+          "wall_ms": 26.622506,
+          "tok_per_sec": 4807.96210544567,
+          "eff_gb_s": 19267.208397639584,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -9584,9 +9584,9 @@
         "pp2048": {
           "n_prompt": 2048,
           "n_gen": 0,
-          "wall_ms": 129.05918499999999,
-          "tok_per_sec": 15868.688462584047,
-          "eff_gb_s": 63590.919277389425,
+          "wall_ms": 116.79324100000001,
+          "tok_per_sec": 17535.261308486162,
+          "eff_gb_s": 70269.18128040154,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -9594,9 +9594,9 @@
         "pp512": {
           "n_prompt": 512,
           "n_gen": 0,
-          "wall_ms": 50.816480999999996,
-          "tok_per_sec": 10075.471381026955,
-          "eff_gb_s": 40376.4874310538,
+          "wall_ms": 44.404704,
+          "tok_per_sec": 11530.309941937681,
+          "eff_gb_s": 46206.07989401976,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -9604,9 +9604,9 @@
         "tg128": {
           "n_prompt": 0,
           "n_gen": 128,
-          "wall_ms": 604.9700730000001,
-          "tok_per_sec": 211.5807140099639,
-          "eff_gb_s": 847.8614337539303,
+          "wall_ms": 605.0303700000001,
+          "tok_per_sec": 211.5596279902445,
+          "eff_gb_s": 847.7769363412284,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -9614,9 +9614,9 @@
         "tg256": {
           "n_prompt": 0,
           "n_gen": 256,
-          "wall_ms": 1215.48857,
-          "tok_per_sec": 210.61489702038088,
-          "eff_gb_s": 843.9911425444338,
+          "wall_ms": 1215.130471,
+          "tok_per_sec": 210.67696523923317,
+          "eff_gb_s": 844.2398667690064,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -9670,18 +9670,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.105810999999996,
-            "prefill_ms": 32.105810999999996,
-            "prefill_tok_s": 1245.8803797231599,
-            "decode_ms": 521.253812,
-            "decode_tok_s": 243.64330212322741,
-            "total_ms": 553.359623,
-            "eff_gb_s": 976.3449397047286,
+            "ttft_ms": 24.565875000000002,
+            "prefill_ms": 24.565875000000002,
+            "prefill_tok_s": 1628.2749952932675,
+            "decode_ms": 524.022938,
+            "decode_tok_s": 242.35580313470933,
+            "total_ms": 548.588813,
+            "eff_gb_s": 971.1855812846115,
             "verify_steps": 41,
-            "spec_accept_rate": 0.6836734693877551,
-            "spec_drafted": 98,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.6341463414634148,
+            "spec_accept_rate": 0.6470588235294118,
+            "spec_drafted": 102,
+            "spec_accepted": 66,
+            "mean_accept_len": 2.6097560975609757,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -9814,7 +9814,7 @@
               196976
             ],
             "text": "The user asks for explanation of why virtual memory uses multi-level page tables instead of flat array, covering TLB hits and 4-level translation. Need answer concise but complete. Need ensure technical accuracy.\n\nKey points:\n- Flat page table maps every virtual page to physical page: size = number of virtual pages * entry size. For 64-bit address space huge (e.g., 2^48 pages * 8 bytes = enormous), impractical; sparse address spaces waste memory; only allocated regions need entries.\n- Multi-level page tables divide virtual address into index fields (",
-            "peak_rss_bytes": 18687496192
+            "peak_rss_bytes": 18707025920
           },
           {
             "id": "code_refactor",
@@ -10558,18 +10558,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 72.755178,
-            "prefill_ms": 72.755178,
-            "prefill_tok_s": 10116.118470633113,
-            "decode_ms": 538.697347,
-            "decode_tok_s": 235.75389911842277,
-            "total_ms": 611.452525,
-            "eff_gb_s": 944.729957335394,
-            "verify_steps": 44,
-            "spec_accept_rate": 0.6767676767676768,
-            "spec_drafted": 99,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.522727272727273,
+            "ttft_ms": 65.44933,
+            "prefill_ms": 65.44933,
+            "prefill_tok_s": 11245.340479421257,
+            "decode_ms": 537.6077660000001,
+            "decode_tok_s": 236.23170651891215,
+            "total_ms": 603.0570960000001,
+            "eff_gb_s": 946.6446614686738,
+            "verify_steps": 43,
+            "spec_accept_rate": 0.6160714285714286,
+            "spec_drafted": 112,
+            "spec_accepted": 69,
+            "mean_accept_len": 2.604651162790698,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -10702,7 +10702,7 @@
               14
             ],
             "text": "The user wants refactoring. This is benign code. Need produce refactored Rust module. Need be careful: public API compatible: get_entry and insert_entry signatures? They ask introduce CacheError enum. Public API compatible likely means methods still return Result<_, String>? But introducing CacheError enum changes error type. \"keep the public API compatible\" could mean keep method names/signatures? Introducing CacheError enum conflicts with Result<_, String>. Need interpret: keep public API compatible in behavior/signatures? Maybe they want CacheError enum but public API compatible means get_entry/",
-            "peak_rss_bytes": 18687496192
+            "peak_rss_bytes": 18707025920
           },
           {
             "id": "long_context",
@@ -13765,13 +13765,13 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 233.16419199999999,
-            "prefill_ms": 233.16419199999999,
-            "prefill_tok_s": 13102.35492763829,
-            "decode_ms": 448.26441900000003,
-            "decode_tok_s": 283.31492444418166,
-            "total_ms": 681.428611,
-            "eff_gb_s": 1135.3199140438578,
+            "ttft_ms": 220.99787,
+            "prefill_ms": 220.99787,
+            "prefill_tok_s": 13823.662644350372,
+            "decode_ms": 439.733867,
+            "decode_tok_s": 288.8110503437753,
+            "total_ms": 660.731737,
+            "eff_gb_s": 1157.3443845024563,
             "verify_steps": 37,
             "spec_accept_rate": 0.819047619047619,
             "spec_drafted": 105,
@@ -13909,7 +13909,7 @@
               150025
             ],
             "text": "The user wants a structured technical response based strictly on the spec. Need answer three questions in detail. Need be careful: based strictly on spec, don't invent. Need identify exact numeric values from Section 1: lowered Raft election timeout 420 ms (from 1500 ms), WAL fsync batch coalescing interval pinned at 185 ms under heavy compaction backpressure, MERIDIAN_SEAL_EPOCH_LAG_LIMIT 92 segments on tier-0-nvme and 340 on tier-1-qlc. Explain interaction amplified 02:18 ou",
-            "peak_rss_bytes": 18687496192
+            "peak_rss_bytes": 18707025920
           },
           {
             "id": "story_gen",
@@ -13975,18 +13975,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.786798999999995,
-            "prefill_ms": 32.786798999999995,
-            "prefill_tok_s": 1769.0046533667412,
-            "decode_ms": 587.8169340000001,
-            "decode_tok_s": 216.05365999884583,
-            "total_ms": 620.603733,
-            "eff_gb_s": 865.7857441854508,
-            "verify_steps": 48,
-            "spec_accept_rate": 0.5576923076923077,
-            "spec_drafted": 104,
-            "spec_accepted": 58,
-            "mean_accept_len": 2.2083333333333335,
+            "ttft_ms": 25.08314,
+            "prefill_ms": 25.08314,
+            "prefill_tok_s": 2312.3101812611976,
+            "decode_ms": 578.781884,
+            "decode_tok_s": 219.42635647524864,
+            "total_ms": 603.865024,
+            "eff_gb_s": 879.3010557462437,
+            "verify_steps": 47,
+            "spec_accept_rate": 0.5357142857142857,
+            "spec_drafted": 112,
+            "spec_accepted": 60,
+            "mean_accept_len": 2.276595744680851,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -14119,7 +14119,7 @@
               13
             ],
             "text": "The user asks for an original atmospheric SF short story about an acoustic cartographer beneath Europa's ice crust detecting an inexplicable geometric rhythm in the trench. This is benign creative writing. Need produce story with vivid sensory details and dialogue. Ensure original, not copyrighted. Need think through content.\n\nNeed craft final only. Let's compose a polished short story. Include setting: beneath Europa ice crust, acoustic cartographer, trench, geometric rhythm. Sensory: cold, pressure, sound, bioluminescence? Keep plausible. Dialogue with crew/AI.",
-            "peak_rss_bytes": 18687496192
+            "peak_rss_bytes": 18707025920
           }
         ]
       }
@@ -14131,9 +14131,9 @@
         "pp128": {
           "n_prompt": 128,
           "n_gen": 0,
-          "wall_ms": 31.816867,
-          "tok_per_sec": 4023.023385677792,
-          "eff_gb_s": 16121.779973764784,
+          "wall_ms": 26.59187,
+          "tok_per_sec": 4813.501269372932,
+          "eff_gb_s": 19289.391741168674,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -14141,9 +14141,9 @@
         "pp2048": {
           "n_prompt": 2048,
           "n_gen": 0,
-          "wall_ms": 128.438053,
-          "tok_per_sec": 15945.4301288731,
-          "eff_gb_s": 63898.108190698484,
+          "wall_ms": 116.687605,
+          "tok_per_sec": 17551.13578687299,
+          "eff_gb_s": 70332.77707311056,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -14151,9 +14151,9 @@
         "pp512": {
           "n_prompt": 512,
           "n_gen": 0,
-          "wall_ms": 50.815506000000006,
-          "tok_per_sec": 10075.664699668638,
-          "eff_gb_s": 40376.56927308709,
+          "wall_ms": 44.364401,
+          "tok_per_sec": 11540.784693565454,
+          "eff_gb_s": 46247.79521616515,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -14161,9 +14161,9 @@
         "tg128": {
           "n_prompt": 0,
           "n_gen": 128,
-          "wall_ms": 605.174535,
-          "tok_per_sec": 211.5092301430033,
-          "eff_gb_s": 847.5749784679886,
+          "wall_ms": 605.387769,
+          "tok_per_sec": 211.43473085264793,
+          "eff_gb_s": 847.2764395608395,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -14171,9 +14171,9 @@
         "tg256": {
           "n_prompt": 0,
           "n_gen": 256,
-          "wall_ms": 1215.695661,
-          "tok_per_sec": 210.57901925011475,
-          "eff_gb_s": 843.8473705665385,
+          "wall_ms": 1215.7581989999999,
+          "tok_per_sec": 210.56818716959359,
+          "eff_gb_s": 843.8039634754708,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -14227,18 +14227,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.060103999999995,
-            "prefill_ms": 32.060103999999995,
-            "prefill_tok_s": 1247.656589011689,
-            "decode_ms": 521.17399,
-            "decode_tok_s": 243.6806180600072,
-            "total_ms": 553.234094,
-            "eff_gb_s": 976.4944748067724,
+            "ttft_ms": 24.555148,
+            "prefill_ms": 24.555148,
+            "prefill_tok_s": 1628.9863127683043,
+            "decode_ms": 523.891164,
+            "decode_tok_s": 242.41676273051246,
+            "total_ms": 548.446312,
+            "eff_gb_s": 971.4298629552759,
             "verify_steps": 41,
-            "spec_accept_rate": 0.6836734693877551,
-            "spec_drafted": 98,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.6341463414634148,
+            "spec_accept_rate": 0.6470588235294118,
+            "spec_drafted": 102,
+            "spec_accepted": 66,
+            "mean_accept_len": 2.6097560975609757,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -14371,7 +14371,7 @@
               196976
             ],
             "text": "The user asks for explanation of why virtual memory uses multi-level page tables instead of flat array, covering TLB hits and 4-level translation. Need answer concise but complete. Need ensure technical accuracy.\n\nKey points:\n- Flat page table maps every virtual page to physical page: size = number of virtual pages * entry size. For 64-bit address space huge (e.g., 2^48 pages * 8 bytes = enormous), impractical; sparse address spaces waste memory; only allocated regions need entries.\n- Multi-level page tables divide virtual address into index fields (",
-            "peak_rss_bytes": 18687655936
+            "peak_rss_bytes": 18706931712
           },
           {
             "id": "code_refactor",
@@ -15115,18 +15115,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 72.532167,
-            "prefill_ms": 72.532167,
-            "prefill_tok_s": 10147.22199048596,
-            "decode_ms": 539.489245,
-            "decode_tok_s": 235.40784395062408,
-            "total_ms": 612.0214119999999,
-            "eff_gb_s": 943.3432202119246,
-            "verify_steps": 44,
-            "spec_accept_rate": 0.6767676767676768,
-            "spec_drafted": 99,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.522727272727273,
+            "ttft_ms": 65.576207,
+            "prefill_ms": 65.576207,
+            "prefill_tok_s": 11223.582968133549,
+            "decode_ms": 537.7330850000001,
+            "decode_tok_s": 236.17665258592,
+            "total_ms": 603.309292,
+            "eff_gb_s": 946.424045394194,
+            "verify_steps": 43,
+            "spec_accept_rate": 0.6160714285714286,
+            "spec_drafted": 112,
+            "spec_accepted": 69,
+            "mean_accept_len": 2.604651162790698,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -15259,7 +15259,7 @@
               14
             ],
             "text": "The user wants refactoring. This is benign code. Need produce refactored Rust module. Need be careful: public API compatible: get_entry and insert_entry signatures? They ask introduce CacheError enum. Public API compatible likely means methods still return Result<_, String>? But introducing CacheError enum changes error type. \"keep the public API compatible\" could mean keep method names/signatures? Introducing CacheError enum conflicts with Result<_, String>. Need interpret: keep public API compatible in behavior/signatures? Maybe they want CacheError enum but public API compatible means get_entry/",
-            "peak_rss_bytes": 18687655936
+            "peak_rss_bytes": 18706931712
           },
           {
             "id": "long_context",
@@ -18322,13 +18322,13 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 233.16780300000002,
-            "prefill_ms": 233.16780300000002,
-            "prefill_tok_s": 13102.15201538782,
-            "decode_ms": 448.200016,
-            "decode_tok_s": 283.3556346860996,
-            "total_ms": 681.367819,
-            "eff_gb_s": 1135.483051049244,
+            "ttft_ms": 221.220322,
+            "prefill_ms": 221.220322,
+            "prefill_tok_s": 13809.76201634857,
+            "decode_ms": 439.62253499999997,
+            "decode_tok_s": 288.884190160998,
+            "total_ms": 660.842857,
+            "eff_gb_s": 1157.6374756312252,
             "verify_steps": 37,
             "spec_accept_rate": 0.819047619047619,
             "spec_drafted": 105,
@@ -18466,7 +18466,7 @@
               150025
             ],
             "text": "The user wants a structured technical response based strictly on the spec. Need answer three questions in detail. Need be careful: based strictly on spec, don't invent. Need identify exact numeric values from Section 1: lowered Raft election timeout 420 ms (from 1500 ms), WAL fsync batch coalescing interval pinned at 185 ms under heavy compaction backpressure, MERIDIAN_SEAL_EPOCH_LAG_LIMIT 92 segments on tier-0-nvme and 340 on tier-1-qlc. Explain interaction amplified 02:18 ou",
-            "peak_rss_bytes": 18687655936
+            "peak_rss_bytes": 18706931712
           },
           {
             "id": "story_gen",
@@ -18532,18 +18532,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.843733,
-            "prefill_ms": 32.843733,
-            "prefill_tok_s": 1765.9381167177312,
-            "decode_ms": 587.626742,
-            "decode_tok_s": 216.12358819435752,
-            "total_ms": 620.4704750000001,
-            "eff_gb_s": 866.065965473028,
-            "verify_steps": 48,
-            "spec_accept_rate": 0.5576923076923077,
-            "spec_drafted": 104,
-            "spec_accepted": 58,
-            "mean_accept_len": 2.2083333333333335,
+            "ttft_ms": 25.107949,
+            "prefill_ms": 25.107949,
+            "prefill_tok_s": 2310.025402712105,
+            "decode_ms": 578.874815,
+            "decode_tok_s": 219.39113036036986,
+            "total_ms": 603.982764,
+            "eff_gb_s": 879.1598951286211,
+            "verify_steps": 47,
+            "spec_accept_rate": 0.5357142857142857,
+            "spec_drafted": 112,
+            "spec_accepted": 60,
+            "mean_accept_len": 2.276595744680851,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -18676,7 +18676,7 @@
               13
             ],
             "text": "The user asks for an original atmospheric SF short story about an acoustic cartographer beneath Europa's ice crust detecting an inexplicable geometric rhythm in the trench. This is benign creative writing. Need produce story with vivid sensory details and dialogue. Ensure original, not copyrighted. Need think through content.\n\nNeed craft final only. Let's compose a polished short story. Include setting: beneath Europa ice crust, acoustic cartographer, trench, geometric rhythm. Sensory: cold, pressure, sound, bioluminescence? Keep plausible. Dialogue with crew/AI.",
-            "peak_rss_bytes": 18687655936
+            "peak_rss_bytes": 18706931712
           }
         ]
       }
@@ -18688,9 +18688,9 @@
         "pp128": {
           "n_prompt": 128,
           "n_gen": 0,
-          "wall_ms": 31.674936000000002,
-          "tok_per_sec": 4041.0499961231176,
-          "eff_gb_s": 16193.877202530271,
+          "wall_ms": 26.612223,
+          "tok_per_sec": 4809.819908693836,
+          "eff_gb_s": 19274.758450444544,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -18698,9 +18698,9 @@
         "pp2048": {
           "n_prompt": 2048,
           "n_gen": 0,
-          "wall_ms": 128.416909,
-          "tok_per_sec": 15948.05556330592,
-          "eff_gb_s": 63908.66698632581,
+          "wall_ms": 116.786643,
+          "tok_per_sec": 17536.251983884835,
+          "eff_gb_s": 70273.20240328075,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -18708,9 +18708,9 @@
         "pp512": {
           "n_prompt": 512,
           "n_gen": 0,
-          "wall_ms": 50.729088,
-          "tok_per_sec": 10092.82879282198,
-          "eff_gb_s": 40445.18362359362,
+          "wall_ms": 44.37559,
+          "tok_per_sec": 11537.874764031305,
+          "eff_gb_s": 46236.316308358604,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -18718,9 +18718,9 @@
         "tg128": {
           "n_prompt": 0,
           "n_gen": 128,
-          "wall_ms": 605.0952990000001,
-          "tok_per_sec": 211.53692684695605,
-          "eff_gb_s": 847.685966689356,
+          "wall_ms": 605.018646,
+          "tok_per_sec": 211.56372757476964,
+          "eff_gb_s": 847.7933644907863,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -18728,9 +18728,9 @@
         "tg256": {
           "n_prompt": 0,
           "n_gen": 256,
-          "wall_ms": 1215.3973170000002,
-          "tok_per_sec": 210.6307101548423,
-          "eff_gb_s": 844.0545100726101,
+          "wall_ms": 1215.5777050000002,
+          "tok_per_sec": 210.59945320402198,
+          "eff_gb_s": 843.9292549742838,
           "accept_rate": 0.0,
           "drafted": 0,
           "accepted": 0
@@ -18784,18 +18784,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.028674,
-            "prefill_ms": 32.028674,
-            "prefill_tok_s": 1248.8809246364679,
-            "decode_ms": 521.135599,
-            "decode_tok_s": 243.6985695156857,
-            "total_ms": 553.164273,
-            "eff_gb_s": 976.5664111693126,
+            "ttft_ms": 24.545802,
+            "prefill_ms": 24.545802,
+            "prefill_tok_s": 1629.6065616434128,
+            "decode_ms": 524.0331630000001,
+            "decode_tok_s": 242.35107425825262,
+            "total_ms": 548.578965,
+            "eff_gb_s": 971.1666313912274,
             "verify_steps": 41,
-            "spec_accept_rate": 0.6836734693877551,
-            "spec_drafted": 98,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.6341463414634148,
+            "spec_accept_rate": 0.6470588235294118,
+            "spec_drafted": 102,
+            "spec_accepted": 66,
+            "mean_accept_len": 2.6097560975609757,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -18928,7 +18928,7 @@
               196976
             ],
             "text": "The user asks for explanation of why virtual memory uses multi-level page tables instead of flat array, covering TLB hits and 4-level translation. Need answer concise but complete. Need ensure technical accuracy.\n\nKey points:\n- Flat page table maps every virtual page to physical page: size = number of virtual pages * entry size. For 64-bit address space huge (e.g., 2^48 pages * 8 bytes = enormous), impractical; sparse address spaces waste memory; only allocated regions need entries.\n- Multi-level page tables divide virtual address into index fields (",
-            "peak_rss_bytes": 18687643648
+            "peak_rss_bytes": 18706935808
           },
           {
             "id": "code_refactor",
@@ -19672,18 +19672,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 72.748994,
-            "prefill_ms": 72.748994,
-            "prefill_tok_s": 10116.978387357494,
-            "decode_ms": 539.43561,
-            "decode_tok_s": 235.43125008006055,
-            "total_ms": 612.184604,
-            "eff_gb_s": 943.4370149349245,
-            "verify_steps": 44,
-            "spec_accept_rate": 0.6767676767676768,
-            "spec_drafted": 99,
-            "spec_accepted": 67,
-            "mean_accept_len": 2.522727272727273,
+            "ttft_ms": 65.550036,
+            "prefill_ms": 65.550036,
+            "prefill_tok_s": 11228.06400899612,
+            "decode_ms": 538.002873,
+            "decode_tok_s": 236.05821896791244,
+            "total_ms": 603.552909,
+            "eff_gb_s": 945.949449693738,
+            "verify_steps": 43,
+            "spec_accept_rate": 0.6160714285714286,
+            "spec_drafted": 112,
+            "spec_accepted": 69,
+            "mean_accept_len": 2.604651162790698,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -19816,7 +19816,7 @@
               14
             ],
             "text": "The user wants refactoring. This is benign code. Need produce refactored Rust module. Need be careful: public API compatible: get_entry and insert_entry signatures? They ask introduce CacheError enum. Public API compatible likely means methods still return Result<_, String>? But introducing CacheError enum changes error type. \"keep the public API compatible\" could mean keep method names/signatures? Introducing CacheError enum conflicts with Result<_, String>. Need interpret: keep public API compatible in behavior/signatures? Maybe they want CacheError enum but public API compatible means get_entry/",
-            "peak_rss_bytes": 18687643648
+            "peak_rss_bytes": 18706935808
           },
           {
             "id": "long_context",
@@ -22879,13 +22879,13 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 233.079101,
-            "prefill_ms": 233.079101,
-            "prefill_tok_s": 13107.138250031263,
-            "decode_ms": 448.090332,
-            "decode_tok_s": 283.4249947619937,
-            "total_ms": 681.169433,
-            "eff_gb_s": 1135.7609957270847,
+            "ttft_ms": 221.365948,
+            "prefill_ms": 221.365948,
+            "prefill_tok_s": 13800.677238759414,
+            "decode_ms": 439.764373,
+            "decode_tok_s": 288.79101581973765,
+            "total_ms": 661.130321,
+            "eff_gb_s": 1157.2641007187729,
             "verify_steps": 37,
             "spec_accept_rate": 0.819047619047619,
             "spec_drafted": 105,
@@ -23023,7 +23023,7 @@
               150025
             ],
             "text": "The user wants a structured technical response based strictly on the spec. Need answer three questions in detail. Need be careful: based strictly on spec, don't invent. Need identify exact numeric values from Section 1: lowered Raft election timeout 420 ms (from 1500 ms), WAL fsync batch coalescing interval pinned at 185 ms under heavy compaction backpressure, MERIDIAN_SEAL_EPOCH_LAG_LIMIT 92 segments on tier-0-nvme and 340 on tier-1-qlc. Explain interaction amplified 02:18 ou",
-            "peak_rss_bytes": 18687643648
+            "peak_rss_bytes": 18706935808
           },
           {
             "id": "story_gen",
@@ -23089,18 +23089,18 @@
               200010
             ],
             "generated_tokens": 128,
-            "ttft_ms": 32.832419,
-            "prefill_ms": 32.832419,
-            "prefill_tok_s": 1766.5466562180507,
-            "decode_ms": 587.647013,
-            "decode_tok_s": 216.11613296841517,
-            "total_ms": 620.479432,
-            "eff_gb_s": 866.0360903561676,
-            "verify_steps": 48,
-            "spec_accept_rate": 0.5576923076923077,
-            "spec_drafted": 104,
-            "spec_accepted": 58,
-            "mean_accept_len": 2.2083333333333335,
+            "ttft_ms": 25.06699,
+            "prefill_ms": 25.06699,
+            "prefill_tok_s": 2313.799941676284,
+            "decode_ms": 579.958194,
+            "decode_tok_s": 218.9813012625527,
+            "total_ms": 605.0251840000001,
+            "eff_gb_s": 877.517598532283,
+            "verify_steps": 47,
+            "spec_accept_rate": 0.5357142857142857,
+            "spec_drafted": 112,
+            "spec_accepted": 60,
+            "mean_accept_len": 2.276595744680851,
             "stop_reason": "length",
             "token_ids": [
               200001,
@@ -23233,7 +23233,7 @@
               13
             ],
             "text": "The user asks for an original atmospheric SF short story about an acoustic cartographer beneath Europa's ice crust detecting an inexplicable geometric rhythm in the trench. This is benign creative writing. Need produce story with vivid sensory details and dialogue. Ensure original, not copyrighted. Need think through content.\n\nNeed craft final only. Let's compose a polished short story. Include setting: beneath Europa ice crust, acoustic cartographer, trench, geometric rhythm. Sensory: cold, pressure, sound, bioluminescence? Keep plausible. Dialogue with crew/AI.",
-            "peak_rss_bytes": 18687643648
+            "peak_rss_bytes": 18706935808
           }
         ]
       }

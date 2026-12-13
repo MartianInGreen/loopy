@@ -253,6 +253,9 @@ int32_t loopy_cuda_ds_joint(uint64_t stream, const DsJointArgs* args);
 // out_n_cta receives the number of partials (may be null).
 int32_t loopy_cuda_ds_markov(uint64_t stream, const DsMarkovArgs* args, uint32_t* out_n_cta);
 int32_t loopy_cuda_ds_argmax(uint64_t stream, const DsArgmaxArgs* args);
+// Load-time weight repacking helpers (non-PDL). src must have n_cols % 64 == 0 (NVFP4) or 32 (Q8_0).
+int32_t loopy_cuda_ds_mat_to_nvfp4(uint64_t stream, const DsMat* src, uint64_t dst_qs, uint64_t dst_scales);
+int32_t loopy_cuda_ds_mat_to_q8_0(uint64_t stream, const DsMat* src, uint64_t dst_qs, uint64_t dst_scales);
 
 #ifdef __cplusplus
 }

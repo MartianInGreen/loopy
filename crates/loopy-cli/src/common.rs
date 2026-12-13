@@ -12,7 +12,7 @@ use loopy_engine::MetalQwen4Engine as Qwen4EngineImpl;
 use loopy_engine::{DSparkWeights, Inkling2Weights, MetalDSparkDrafter, MetalInkling2Engine};
 #[cfg(not(target_os = "macos"))]
 use loopy_engine::{
-    dspark_policy_from_env, generate_dspark, warmup_dspark, CudaDSparkDrafter,
+    dspark_policy_from_env_with, generate_dspark, warmup_dspark, CudaDSparkDrafter,
     CudaInkling2Engine, DSparkCudaOptions, DSparkRunStats, GenerationOutput, Inkling2RepackMode,
     Inkling2Weights,
 };
@@ -465,8 +465,7 @@ where
     *last_dspark = None;
     match (cfg.spec_mode, dspark.as_mut()) {
         (SpecMode::Mtp { draft_len }, Some(drafter)) => {
-            let mut policy = dspark_policy_from_env(drafter.config());
-            policy.cap_max_draft(draft_len);
+            let mut policy = dspark_policy_from_env_with(drafter.config(), Some(draft_len));
             let mut stats = DSparkRunStats::default();
             let out = generate_dspark(engine, drafter, prompt_tokens, cfg, &mut policy, &mut stats, on_tokens)?;
             *last_dspark = Some(stats);
@@ -549,7 +548,11 @@ fn resolve_inkling2_spec_mode(
     has_drafter: bool,
 ) -> anyhow::Result<(SpecMode, usize)> {
     let dspark = || {
+        let env_k = std::env::var("LOOPY_DSPARK_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
         let k = draft_len
+            .or(env_k)
             .unwrap_or(DEFAULT_INKLING2_DSPARK_DRAFT_LEN)
             .clamp(1, MAX_INKLING2_DSPARK_DRAFT_LEN);
         (SpecMode::Mtp { draft_len: k }, k)

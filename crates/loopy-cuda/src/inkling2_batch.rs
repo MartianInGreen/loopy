@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::ffi::check_cuda;
 use crate::inkling2::Ink2Mat;
 
-pub const INK2B_MAX_BATCH: usize = 96;
+pub const INK2B_MAX_BATCH: usize = 128;
 pub const INK2B_MAX_SPLITS: usize = 32;
 
 #[repr(C)]
@@ -189,7 +189,7 @@ pub struct Ink2BatchArgmaxPartArgs {
     pub pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Ink2BatchState>() == 1928);
+const _: () = assert!(std::mem::size_of::<Ink2BatchState>() == 2568);
 const _: () = assert!(std::mem::size_of::<Ink2BatchEmbedArgs>() == 72);
 const _: () = assert!(std::mem::size_of::<Ink2BatchKvQuantArgs>() == 80);
 const _: () = assert!(std::mem::size_of::<Ink2BatchAttnArgs>() == 264);

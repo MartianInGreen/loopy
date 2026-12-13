@@ -1,4 +1,4 @@
-//! Batched Inkling 2 CUDA decode engine (up to `INK2B_MAX_BATCH = 96` concurrent sequences).
+//! Batched Inkling 2 CUDA decode engine (up to `INK2B_MAX_BATCH = 128` concurrent sequences).
 //!
 //! Combines `inkling2_batch.cu` kernels (batched embedding+norm, heterogeneous split-K F16/FP8 KV
 //! attention with short convs and dynamic taps, post-conv residual, output norm, soft-capped
@@ -56,8 +56,7 @@ use crate::StopReason;
 /// Maximum active batch size supported by `BatchInkling2Engine`.
 pub const INKLING2_MAX_BATCH_SEQS: usize = INK2B_MAX_BATCH;
 
-const HIST_ROWS: usize = 32;
-const SWA_EXTRA_ROWS: usize = 32;
+const SWA_EXTRA_ROWS: usize = 0;
 const DEFAULT_MAX_CONTEXT: usize = 32768;
 const CTRL_EPS: f32 = 1e-6;
 const LM_CHUNK: usize = 16;
@@ -116,7 +115,9 @@ fn env_fp4_tier(hidden_size: usize, max_batch: usize) -> Fp4Tier {
         .ok()
         .and_then(|s| Fp4Tier::parse(&s))
         .unwrap_or_else(|| {
-            if pf::fp4_available() && hidden_size >= 256 && max_batch >= 16 {
+            if pf::fp4_available() && hidden_size >= 256 && max_batch >= 32 {
+                Fp4Tier::Nvfp4
+            } else if pf::fp4_available() && hidden_size >= 256 && max_batch >= 16 {
                 Fp4Tier::Nvfp4x2
             } else {
                 Fp4Tier::Int
@@ -146,11 +147,15 @@ fn split_bucket(n_keys: usize, n_active: usize, n_kv_heads: usize, sm_count: u32
     if n_keys <= 128 {
         return 1;
     }
-    let target_ctas = (sm_count as usize).max(1) * 2;
+    static TARGET_MULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static MIN_SPLITS_LONG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let target_mult = *TARGET_MULT.get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_TARGET_MULT").unwrap_or(2).max(1));
+    let min_long = *MIN_SPLITS_LONG.get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_MIN_SPLITS").unwrap_or(1).max(1));
+    let target_ctas = (sm_count as usize).max(1) * target_mult;
     let base_ctas = (n_active * n_kv_heads).max(1);
     let want = target_ctas.div_ceil(base_ctas).next_power_of_two();
     let key_cap = n_keys.div_ceil(128).next_power_of_two();
-    let min_splits = if n_keys > 1024 { 2 } else { 1 };
+    let min_splits = if n_keys > 1024 { min_long } else { 1 };
     (want.max(min_splits).min(key_cap) as u32).min(INK2B_MAX_SPLITS as u32)
 }
 
@@ -256,6 +261,7 @@ pub struct BatchInkling2Engine {
     st_host: PinnedHostBuffer,
     max_batch: usize,
     max_context: usize,
+    hist_rows: usize,
     swa_cap: usize,
     full_cap: usize,
     fp8_kv: bool,
@@ -294,7 +300,12 @@ impl BatchInkling2Engine {
     ) -> Result<Self> {
         let cfg = weights.config().clone();
         let max_batch = config.max_batch.clamp(1, INKLING2_MAX_BATCH_SEQS);
-        let max_context = resolve_max_context(&cfg);
+        let ctx_env_set = std::env::var("LOOPY_INKLING2_CTX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some();
+        let mut max_context = resolve_max_context(&cfg);
+        let hist_rows = cfg.conv_kernel.next_power_of_two().max(4);
 
         if cfg.head_dim == 0
             || cfg.head_dim > 128
@@ -310,7 +321,7 @@ impl BatchInkling2Engine {
                 cfg.gqa_group()
             )));
         }
-        if cfg.conv_kernel == 0 || cfg.conv_kernel > INK2_MAX_CONV || cfg.conv_kernel > HIST_ROWS {
+        if cfg.conv_kernel == 0 || cfg.conv_kernel > INK2_MAX_CONV || cfg.conv_kernel > hist_rows {
             return Err(EngineError::Unsupported(format!(
                 "inkling2 batch: unsupported conv_kernel={}",
                 cfg.conv_kernel
@@ -371,6 +382,40 @@ impl BatchInkling2Engine {
         let profile = config.profile || env_flag("LOOPY_INKLING2_BATCH_PROFILE", false);
         let use_graph = !profile && env_flag("LOOPY_INKLING2_BATCH_GRAPH", true);
 
+        let elem_bytes = if fp8_kv { 1 } else { 2 };
+        let kv_row_bytes = cfg.kv_dim() * elem_bytes;
+        let sc_row_bytes = cfg.n_kv_heads * 4;
+        let hist_slot_bytes = hist_rows * cfg.conv_channels() * 4;
+        let n_slots = cfg.n_slots();
+        let n_full_cap_layers = (0..n_slots)
+            .filter(|&s| cfg.sliding_window == 0 || !cfg.layer_is_swa[cfg.layer_phys(s)])
+            .count();
+        let n_swa_layers = n_slots - n_full_cap_layers;
+        let swa_est_cap = if cfg.sliding_window > 0 {
+            cfg.sliding_window + SWA_EXTRA_ROWS
+        } else {
+            0
+        };
+        if !ctx_env_set && n_full_cap_layers > 0 {
+            if let Ok((free_bytes, _total_bytes)) = pf::mem_info() {
+                let reserve = 1_800u64 * 1024 * 1024;
+                let per_row_bytes = 2 * kv_row_bytes + if fp8_kv { 2 * sc_row_bytes } else { 0 };
+                let fixed_bytes = (n_swa_layers as u64)
+                    * (max_batch as u64)
+                    * (swa_est_cap as u64)
+                    * (per_row_bytes as u64)
+                    + (n_slots as u64) * (max_batch as u64) * (hist_slot_bytes as u64);
+                let budget = free_bytes.saturating_sub(reserve.saturating_add(fixed_bytes));
+                let per_tok_full = (max_batch as u64) * (n_full_cap_layers as u64) * (per_row_bytes as u64);
+                if per_tok_full > 0 {
+                    let fit_ctx = ((budget / per_tok_full) as usize / 64 * 64).max(64);
+                    if fit_ctx < max_context {
+                        max_context = fit_ctx;
+                    }
+                }
+            }
+        }
+
         let full_cap = config
             .initial_full_kv_capacity
             .max(64)
@@ -381,11 +426,7 @@ impl BatchInkling2Engine {
             full_cap
         };
 
-        let elem_bytes = if fp8_kv { 1 } else { 2 };
-        let kv_row_bytes = cfg.kv_dim() * elem_bytes;
-        let sc_row_bytes = cfg.n_kv_heads * 4;
-        let hist_slot_bytes = HIST_ROWS * cfg.conv_channels() * 4;
-        let mut cache_slots = Vec::with_capacity(cfg.n_slots());
+        let mut cache_slots = Vec::with_capacity(n_slots);
         for s in 0..cfg.n_slots() {
             let is_swa = cfg.layer_is_swa[cfg.layer_phys(s)];
             let kv_cap = if is_swa { swa_cap } else { full_cap };
@@ -448,6 +489,7 @@ impl BatchInkling2Engine {
             st_host,
             max_batch,
             max_context,
+            hist_rows,
             swa_cap,
             full_cap,
             fp8_kv,
@@ -611,7 +653,7 @@ impl BatchInkling2Engine {
         let slot_views: Vec<Inkling2PrefillSlot> = (0..self.cache_slots.len())
             .map(|k| {
                 let cs = &self.cache_slots[k];
-                let hist = cs.hist.dev_ptr() + (slot * HIST_ROWS * conv_channels * 4) as u64;
+                let hist = cs.hist.dev_ptr() + (slot * self.hist_rows * conv_channels * 4) as u64;
                 if let Some(stage) = self.fp8_stage_kv.as_ref() {
                     let st = &stage[k];
                     Inkling2PrefillSlot {
@@ -634,11 +676,11 @@ impl BatchInkling2Engine {
             })
             .collect();
 
-        self.fast_prefill.note_slots(&slot_views, HIST_ROWS);
+        self.fast_prefill.note_slots(&slot_views, self.hist_rows);
         self.ev_start.record(&self.stream)?;
         match self
             .fast_prefill
-            .run(&self.stream, &self.weights, &slot_views, HIST_ROWS, tokens, 0)
+            .run(&self.stream, &self.weights, &slot_views, self.hist_rows, tokens, 0)
         {
             Ok(()) => {}
             Err(EngineError::Unsupported(_)) => return Ok(None),
@@ -1187,7 +1229,7 @@ impl BatchInkling2Engine {
                     extent: lw.rel_extent,
                     window: if cs.is_swa { cfg.sliding_window as u32 } else { 0 },
                     kv_cap: cs.kv_cap as u32,
-                    hist_rows: HIST_ROWS as u32,
+                    hist_rows: self.hist_rows as u32,
                     hist_stride: cfg.conv_channels() as u32,
                     k_off: 0,
                     v_off: kv_dim,
@@ -1237,7 +1279,7 @@ impl BatchInkling2Engine {
                     n_active: n_u32,
                     d,
                     conv_k: cfg.conv_kernel as u32,
-                    hist_rows: HIST_ROWS as u32,
+                    hist_rows: self.hist_rows as u32,
                     hist_stride: cfg.conv_channels() as u32,
                     hist_off: 2 * kv_dim,
                     conv_scale: cfg.conv_out_scale(false),
@@ -1460,7 +1502,7 @@ impl BatchInkling2Engine {
                     d,
                     topk,
                     conv_k: cfg.conv_kernel as u32,
-                    hist_rows: HIST_ROWS as u32,
+                    hist_rows: self.hist_rows as u32,
                     hist_stride: cfg.conv_channels() as u32,
                     hist_off: 2 * kv_dim + d,
                     conv_scale: cfg.conv_out_scale(false),

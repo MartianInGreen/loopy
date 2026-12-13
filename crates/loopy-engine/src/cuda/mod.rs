@@ -25,8 +25,8 @@ pub use gemma4::{EngineConfig, ForwardWindowOutput, Gemma4Engine, PrefillOutput,
 pub use inkling2::{CudaInkling2Engine, INKLING2_MAX_WINDOW};
 pub use inkling2_batch::{BatchInkling2Engine, INKLING2_MAX_BATCH_SEQS};
 pub use inkling2_dspark::{
-    dspark_policy_from_env, generate_dspark, generate_dspark_with, warmup_dspark,
-    CudaDSparkDrafter, DSparkCudaOptions, DSparkRunStats,
+    dspark_policy_from_env, dspark_policy_from_env_with, generate_dspark, generate_dspark_with,
+    warmup_dspark, CudaDSparkDrafter, DSparkCudaOptions, DSparkRunStats,
 };
 pub use inkling2_prefill::{Inkling2FastPrefill, Inkling2PrefillSlot};
 pub use inkling2_weights::{

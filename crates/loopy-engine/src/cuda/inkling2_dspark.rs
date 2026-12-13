@@ -86,6 +86,8 @@ pub struct DSparkCudaOptions {
     pub debug_cols: bool,
     /// CUDA graphs for the draft pass, one per draft length.
     pub use_graph: bool,
+    /// Repack DSpark linear weights and its copy of `target_out` to NVFP4 (`LOOPY_DSPARK_NVFP4`).
+    pub nvfp4: bool,
 }
 
 impl DSparkCudaOptions {
@@ -97,6 +99,7 @@ impl DSparkCudaOptions {
                 .unwrap_or_else(|| engine.max_context().min(DEFAULT_DSPARK_CTX)),
             debug_cols: false,
             use_graph: std::env::var("LOOPY_DSPARK_GRAPH").map_or(true, |v| v.trim() != "0"),
+            nvfp4: env_flag("LOOPY_DSPARK_NVFP4", false),
         }
     }
 }
@@ -161,8 +164,15 @@ impl Uploader<'_> {
         self.upload_f32(&data, name)
     }
 
-    /// Matrix `[cols, rows]`. Q8_0 is repacked, BF16 stays BF16, other float types become F32.
-    fn mat(&mut self, name: &str, cols: usize, rows: usize) -> Result<DsMat> {
+    /// Matrix `[cols, rows]`. Q8_0 is repacked (to NVFP4 when `as_nvfp4 && cols % 64 == 0`),
+    /// BF16 stays BF16, other float types become F32.
+    fn mat_with_nvfp4(
+        &mut self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        as_nvfp4: bool,
+    ) -> Result<DsMat> {
         let info = self.gguf.require_tensor(name)?;
         if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
             return Err(tensor_err(
@@ -198,20 +208,37 @@ impl Uploader<'_> {
                     .device
                     .alloc_uninit(raw.len() + 64, Some("dspark.repack"))?;
                 self.device.ensure_staging_upload(&tmp, raw)?;
-                let qs = self.alloc(n_blocks * 32, name)?;
-                let scales = self.alloc(n_blocks * 2, name)?;
                 let stream = self.device.default_stream();
-                k2::repack_q8_0(
-                    stream,
-                    tmp.dev_ptr(),
-                    qs.dev_ptr(),
-                    scales.dev_ptr(),
-                    n_blocks as u64,
-                )?;
-                stream.synchronize()?;
-                m.fmt = DS_FMT_Q8_0;
-                m.qs = qs.dev_ptr();
-                m.scales = scales.dev_ptr();
+                if as_nvfp4 && cols % 64 == 0 {
+                    let n_pairs = n_blocks / 2;
+                    let qs = self.alloc(n_pairs * 32, name)?;
+                    let scales = self.alloc(n_pairs * 4, name)?;
+                    k2::q8_to_nvfp4(
+                        stream,
+                        tmp.dev_ptr(),
+                        qs.dev_ptr(),
+                        scales.dev_ptr(),
+                        n_blocks as u64,
+                    )?;
+                    stream.synchronize()?;
+                    m.fmt = DS_FMT_NVFP4;
+                    m.qs = qs.dev_ptr();
+                    m.scales = scales.dev_ptr();
+                } else {
+                    let qs = self.alloc(n_blocks * 32, name)?;
+                    let scales = self.alloc(n_blocks * 2, name)?;
+                    k2::repack_q8_0(
+                        stream,
+                        tmp.dev_ptr(),
+                        qs.dev_ptr(),
+                        scales.dev_ptr(),
+                        n_blocks as u64,
+                    )?;
+                    stream.synchronize()?;
+                    m.fmt = DS_FMT_Q8_0;
+                    m.qs = qs.dev_ptr();
+                    m.scales = scales.dev_ptr();
+                }
             }
             GgmlType::BF16 => {
                 if raw.len() != cols * rows * 2 {
@@ -233,6 +260,105 @@ impl Uploader<'_> {
             }
         }
         Ok(m)
+    }
+
+    fn mat(&mut self, name: &str, cols: usize, rows: usize) -> Result<DsMat> {
+        self.mat_with_nvfp4(name, cols, rows, false)
+    }
+
+    fn convert_to_nvfp4(&mut self, src: DsMat, label: &str) -> Result<DsMat> {
+        if src.fmt == DS_FMT_NVFP4 || (src.n_cols as usize) % 64 != 0 {
+            return Ok(src);
+        }
+        let n_blocks = (src.n_rows as usize) * (src.n_cols as usize) / 64;
+        let qs = self.alloc(n_blocks * 32, label)?;
+        let scales = self.alloc(n_blocks * 4, label)?;
+        let stream = self.device.default_stream();
+        kd::mat_to_nvfp4(stream, &src, qs.dev_ptr(), scales.dev_ptr())?;
+        stream.synchronize()?;
+        Ok(DsMat {
+            qs: qs.dev_ptr(),
+            scales: scales.dev_ptr(),
+            fmt: DS_FMT_NVFP4,
+            n_rows: src.n_rows,
+            n_cols: src.n_cols,
+            pad: 0,
+        })
+    }
+
+    fn upload_markov_w2(
+        &mut self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        fmt_pref: Option<&str>,
+    ) -> Result<DsMat> {
+        let info = self.gguf.require_tensor(name)?;
+        if info.dims[0] as usize != cols || info.n_elements() != cols * rows {
+            return Err(tensor_err(
+                name,
+                format!("expected [{cols}, {rows}], found {:?}", info.dims),
+            ));
+        }
+        let target_fmt = match fmt_pref {
+            Some("nvfp4") if cols % 64 == 0 => DS_FMT_NVFP4,
+            Some("q8") | Some("q8_0") if cols % 32 == 0 => DS_FMT_Q8_0,
+            _ => return self.mat(name, cols, rows),
+        };
+        let raw = self.gguf.tensor_data(info);
+        let tmp_src = match info.ggml_type {
+            GgmlType::BF16 => {
+                if raw.len() != cols * rows * 2 {
+                    return Err(tensor_err(name, "BF16 data size mismatch"));
+                }
+                let tmp = self.device.alloc_uninit(raw.len().max(16) + 64, Some(name))?;
+                self.device.ensure_staging_upload(&tmp, raw)?;
+                (
+                    tmp,
+                    DsMat {
+                        qs: 0,
+                        scales: 0,
+                        fmt: DS_FMT_BF16,
+                        n_rows: rows as u32,
+                        n_cols: cols as u32,
+                        pad: 0,
+                    },
+                )
+            }
+            _ => return self.mat_with_nvfp4(name, cols, rows, target_fmt == DS_FMT_NVFP4),
+        };
+        let mut src = tmp_src.1;
+        src.qs = tmp_src.0.dev_ptr();
+        let stream = self.device.default_stream();
+        if target_fmt == DS_FMT_NVFP4 {
+            let n_blocks = cols * rows / 64;
+            let qs = self.alloc(n_blocks * 32, name)?;
+            let scales = self.alloc(n_blocks * 4, name)?;
+            kd::mat_to_nvfp4(stream, &src, qs.dev_ptr(), scales.dev_ptr())?;
+            stream.synchronize()?;
+            Ok(DsMat {
+                qs: qs.dev_ptr(),
+                scales: scales.dev_ptr(),
+                fmt: DS_FMT_NVFP4,
+                n_rows: rows as u32,
+                n_cols: cols as u32,
+                pad: 0,
+            })
+        } else {
+            let n_blocks = cols * rows / 32;
+            let qs = self.alloc(n_blocks * 32, name)?;
+            let scales = self.alloc(n_blocks * 2, name)?;
+            kd::mat_to_q8_0(stream, &src, qs.dev_ptr(), scales.dev_ptr())?;
+            stream.synchronize()?;
+            Ok(DsMat {
+                qs: qs.dev_ptr(),
+                scales: scales.dev_ptr(),
+                fmt: DS_FMT_Q8_0,
+                n_rows: rows as u32,
+                n_cols: cols as u32,
+                pad: 0,
+            })
+        }
     }
 }
 
@@ -365,19 +491,24 @@ impl CudaDSparkDrafter {
         let device = engine.weights().device().clone();
         let tw = engine.weights();
         let target_embd = target_mat(&tw.token_embd, "token_embd.weight")?;
-        let target_out = target_mat(&tw.output, "output.weight")?;
-        if (target_out.n_rows as usize) < v || target_out.n_cols as usize != d {
-            return Err(tensor_err(
-                "output.weight",
-                "target LM head does not cover the drafter vocabulary",
-            ));
-        }
-
         let mut up = Uploader {
             device: &device,
             gguf: &gguf,
             owned: Vec::new(),
             bytes: 0,
+        };
+        let pack_nvfp4 = opts.nvfp4;
+        let target_out_orig = target_mat(&tw.output, "output.weight")?;
+        if (target_out_orig.n_rows as usize) < v || target_out_orig.n_cols as usize != d {
+            return Err(tensor_err(
+                "output.weight",
+                "target LM head does not cover the drafter vocabulary",
+            ));
+        }
+        let target_out = if pack_nvfp4 && d % 64 == 0 && target_out_orig.fmt == DS_FMT_Q8_0 {
+            up.convert_to_nvfp4(target_out_orig, "dspark.target_out.nvfp4")?
+        } else {
+            target_out_orig
         };
         let mask_info = gguf.require_tensor("mask_embd.weight")?;
         if mask_info.dims[0] as usize != d || (mask_info.dims[1] as usize) < cfg.max_draft() {
@@ -399,21 +530,21 @@ impl CudaDSparkDrafter {
             let (q_dim, kv_dim, ff) = (cfg.q_dim(), cfg.kv_dim(), cfg.ff_dim);
             layers.push(DLayer {
                 attn_norm: up.vec(&format!("{p}.attn_norm.weight"), d)?,
-                wq: up.mat(&format!("{p}.attn_q.weight"), d, q_dim)?,
-                wk: up.mat(&format!("{p}.attn_k.weight"), d, kv_dim)?,
-                wv: up.mat(&format!("{p}.attn_v.weight"), d, kv_dim)?,
-                wo: up.mat(&format!("{p}.attn_output.weight"), q_dim, d)?,
+                wq: up.mat_with_nvfp4(&format!("{p}.attn_q.weight"), d, q_dim, pack_nvfp4)?,
+                wk: up.mat_with_nvfp4(&format!("{p}.attn_k.weight"), d, kv_dim, pack_nvfp4)?,
+                wv: up.mat_with_nvfp4(&format!("{p}.attn_v.weight"), d, kv_dim, pack_nvfp4)?,
+                wo: up.mat_with_nvfp4(&format!("{p}.attn_output.weight"), q_dim, d, pack_nvfp4)?,
                 q_norm: up.vec(&format!("{p}.attn_q_norm.weight"), hd)?,
                 k_norm: up.vec(&format!("{p}.attn_k_norm.weight"), hd)?,
                 ctx_mix: up.vec(&format!("{p}.ctx_mix.weight"), nf)?,
                 ctx_norm: up.vec(&format!("{p}.ctx_norm.weight"), d)?,
-                wk_ctx: up.mat(&format!("{p}.attn_k_ctx.weight"), d, kv_dim)?,
-                wv_ctx: up.mat(&format!("{p}.attn_v_ctx.weight"), d, kv_dim)?,
+                wk_ctx: up.mat_with_nvfp4(&format!("{p}.attn_k_ctx.weight"), d, kv_dim, pack_nvfp4)?,
+                wv_ctx: up.mat_with_nvfp4(&format!("{p}.attn_v_ctx.weight"), d, kv_dim, pack_nvfp4)?,
                 k_ctx_norm: up.vec(&format!("{p}.attn_k_ctx_norm.weight"), hd)?,
                 ffn_norm: up.vec(&format!("{p}.ffn_norm.weight"), d)?,
-                gate: up.mat(&format!("{p}.ffn_gate.weight"), d, ff)?,
-                up: up.mat(&format!("{p}.ffn_up.weight"), d, ff)?,
-                down: up.mat(&format!("{p}.ffn_down.weight"), ff, d)?,
+                gate: up.mat_with_nvfp4(&format!("{p}.ffn_gate.weight"), d, ff, pack_nvfp4)?,
+                up: up.mat_with_nvfp4(&format!("{p}.ffn_up.weight"), d, ff, pack_nvfp4)?,
+                down: up.mat_with_nvfp4(&format!("{p}.ffn_down.weight"), ff, d, pack_nvfp4)?,
                 window: if cfg.layer_is_swa[il] {
                     cfg.sliding_window as u32
                 } else {
@@ -426,8 +557,31 @@ impl CudaDSparkDrafter {
         let markov_ctx_mix = up.vec("markov_ctx_mix.weight", nf)?;
         let markov_ctx_norm = up.vec("markov_ctx_norm.weight", d)?;
         let w1 = up.mat("markov_w1.weight", r, v)?;
-        let w2 = up.mat("markov_w2.weight", r, v)?;
-        let joint = up.mat("joint_proj.weight", cfg.joint_dim(), 3 * r)?;
+        let w2_fmt = std::env::var("LOOPY_DSPARK_W2_FMT")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let w2_pref = if opts.debug_cols {
+            w2_fmt.as_deref()
+        } else {
+            w2_fmt.as_deref().or(Some("q8_0"))
+        };
+        let joint_pref = if opts.debug_cols {
+            w2_fmt.as_deref()
+        } else if w2_fmt.as_deref() == Some("bf16") {
+            Some("bf16")
+        } else if pack_nvfp4 {
+            Some("nvfp4")
+        } else {
+            Some("q8_0")
+        };
+        let w2 = up.upload_markov_w2("markov_w2.weight", r, v, w2_pref)?;
+        let joint = up.upload_markov_w2(
+            "joint_proj.weight",
+            cfg.joint_dim(),
+            3 * r,
+            joint_pref,
+        )?;
         let joint_b = up.vec("joint_proj.bias", 3 * r)?;
 
         // State and scratch.
@@ -1112,9 +1266,16 @@ pub struct DSparkRunStats {
 /// Policy for `generate_dspark`. `LOOPY_DSPARK_GATE`, `LOOPY_DSPARK_FIRST_GATE`,
 /// `LOOPY_DSPARK_MIN` and `LOOPY_DSPARK_MAX` override the defaults.
 pub fn dspark_policy_from_env(cfg: &DSparkConfig) -> DSparkPolicy {
+    dspark_policy_from_env_with(cfg, None)
+}
+
+/// Same as `dspark_policy_from_env`, with an explicit CLI `--draft-len` override when present.
+pub fn dspark_policy_from_env_with(cfg: &DSparkConfig, cli_max_draft: Option<usize>) -> DSparkPolicy {
     let p = DSparkPolicyConfig {
         min_draft: env_usize("LOOPY_DSPARK_MIN").unwrap_or(1),
-        max_draft: env_usize("LOOPY_DSPARK_MAX").unwrap_or(3),
+        max_draft: cli_max_draft
+            .or_else(|| env_usize("LOOPY_DSPARK_MAX"))
+            .unwrap_or(3),
         gate: env_f32("LOOPY_DSPARK_GATE").unwrap_or(0.25),
         first_gate: env_f32("LOOPY_DSPARK_FIRST_GATE").unwrap_or(DSPARK_DEFAULT_FIRST_GATE),
         ema_alpha: 0.25,

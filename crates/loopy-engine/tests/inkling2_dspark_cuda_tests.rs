@@ -100,14 +100,14 @@ fn synthetic_pair() -> Pair {
     }
 }
 
-fn opts(engine: &CudaInkling2Engine, use_graph: bool) -> DSparkCudaOptions {
+fn opts(_engine: &CudaInkling2Engine, use_graph: bool) -> DSparkCudaOptions {
     DSparkCudaOptions {
         shortlist: 0,
         extra_rows: 0,
         max_context: 256,
         debug_cols: true,
         use_graph,
-        ..DSparkCudaOptions::for_engine(engine, 0)
+        nvfp4: false,
     }
 }
 
@@ -297,12 +297,11 @@ fn test_cuda_dspark_spec_matches_plain_greedy() {
         let prompt = test_tokens(11 + 7 * seed, seed, vocab);
         let want = plain_greedy(&mut p.engine, &prompt, n_gen, Vec::new());
         for use_graph in [false, true] {
-            let mut gpu = CudaDSparkDrafter::load(
-                &p.engine,
-                Arc::clone(&p.drafter),
-                &opts(&p.engine, use_graph),
-            )
-            .unwrap();
+            let mut dopts = opts(&p.engine, use_graph);
+            dopts.debug_cols = false;
+            dopts.nvfp4 = false;
+            let mut gpu =
+                CudaDSparkDrafter::load(&p.engine, Arc::clone(&p.drafter), &dopts).unwrap();
             // Real drafts.
             let mut policy = dspark_policy_from_env(gpu.config());
             let mut stats = DSparkRunStats::default();

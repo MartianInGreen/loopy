@@ -93,20 +93,27 @@ def main():
             out = subprocess.run([nvd, "-gi", cubin], capture_output=True, text=True).stdout
             funcs = collections.OrderedDict()
             func = None
-            cur = None
+            cur = ()
+            in_loc = False
             for ln in out.splitlines():
                 m = re.match(r"\s*\.text\.(\S+):", ln)
                 if m:
                     func = m.group(1)
                     funcs[func] = []
-                    cur = None
+                    cur = ()
+                    in_loc = False
                     continue
                 if "//## File" in ln:
-                    frames = loc_re.findall(ln)
-                    own = [(p, int(n)) for p, n in frames if "/kernels/" in p]
-                    cur = own[0] if own else (frames[0][0], int(frames[0][1]))
+                    if not in_loc:
+                        cur = ()
+                        in_loc = True
+                    for p, n in loc_re.findall(ln):
+                        item = (p, int(n))
+                        if item not in cur:
+                            cur = cur + (item,)
                     continue
                 if func and re.search(r"/\*[0-9a-f]{4,}\*/", ln):
+                    in_loc = False
                     funcs[func].append((re.sub(r"/\*[0-9a-f]+\*/", "", ln).strip(), cur))
             for f, ins in funcs.items():
                 if not any("ACQBULK" in i for i, _ in ins):
@@ -130,7 +137,9 @@ def main():
                         kind = "CG"
                     else:
                         kind = "LD"
-                    c[(src, kind, "post" if seen else "pre", op)] += 1
+                    own = tuple((p, n) for p, n in src if "/kernels/" in p)
+                    stack = own if own else (src[:1] if src else ())
+                    c[(stack, kind, "post" if seen else "pre", op)] += 1
                 if summary:
                     k = collections.Counter()
                     for (_, kind, ph, _), n in c.items():
@@ -138,13 +147,14 @@ def main():
                     print(f"{base:16s} {cubin_name:22s} {f[:90]:90s} post NC={k['NC']:4d} CA={k['CA']:4d} CG={k['CG']:4d} LD={k['LD']:4d} GEN={k['GEN']:4d} pre={k['pre']}")
                     continue
                 rows = []
-                for (src, kind, ph, op), n in sorted(c.items(), key=lambda kv: (kv[0][0] or ("", 0), kv[0][1])):
-                    text = src_line(src[0], src[1]) if src else ""
-                    where = f"{os.path.basename(src[0])}:{src[1]}" if src else "?"
+                for (stack, kind, ph, op), n in sorted(c.items(), key=lambda kv: (kv[0][0][0] if kv[0][0] else ("", 0), kv[0][1])):
                     if suspects:
-                        if not ((kind == "NC" and ph == "post") or ph == "pre") or WEIGHT_RE.search(text):
+                        if not ((kind == "NC" and ph == "post") or ph == "pre") or any(WEIGHT_RE.search(src_line(p, n)) for p, n in stack):
                             continue
                         n_bad += n
+                    disp = stack[1] if len(stack) >= 2 and "return __ldg" in src_line(*stack[0]) else (stack[0] if stack else None)
+                    text = src_line(*disp) if disp else ""
+                    where = f"{os.path.basename(disp[0])}:{disp[1]}" if disp else "?"
                     rows.append(f"   {kind} {ph:4s} {op:22s} x{n:<3d} {where:22s} | {text}")
                 if rows or not suspects:
                     print(f"## {base} [{cubin_name}] {f}")
