@@ -59,6 +59,24 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         expected_bytes: None,
         description: "Gemma 4 26B-A4B MTP draft head (Q8_0)",
     },
+    ModelSpec {
+        name: "inkling2-mini",
+        aliases: &["inkling2", "inkling2-mini-nvfp4"],
+        filename: "Inkling-2-Mini-NVFP4.gguf",
+        url: "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-NVFP4.gguf",
+        env_url_override: Some("LOOPY_INKLING2_URL"),
+        expected_bytes: Some(17_627_963_488),
+        description: "Inkling 2 Mini NVFP4 looped MoE (CUDA RTX 5090 + Metal)",
+    },
+    ModelSpec {
+        name: "inkling2-mini-dspark",
+        aliases: &["inkling2-dspark", "dspark-inkling2"],
+        filename: "dspark-Inkling-2-Mini-Q8_0.gguf",
+        url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf",
+        env_url_override: Some("LOOPY_INKLING2_DSPARK_URL"),
+        expected_bytes: Some(503_889_952),
+        description: "Inkling 2 Mini DSpark speculative drafter (Q8_0)",
+    },
 ];
 
 /// Returns the local cache directory where Loopy stores and searches for GGUF models.

@@ -838,22 +838,27 @@ pub fn generate_greedy_dspark(
     )
 }
 
+/// Default confidence floor of the first draft (below this, skip verifying any draft).
+pub const DSPARK_DEFAULT_FIRST_GATE: f32 = 0.55;
+
 /// Draft length and confidence gate for DSpark speculative decoding. Shared by the CPU loop and
 /// the CUDA engine so both are tested on the host.
 ///
 /// Block length runs between `min_draft + 1` and `max_draft + 1` slots (4 to 8 by default). It
 /// follows an exponential average of accepted drafts per step: two slots of headroom over what
-/// recent steps accepted, so a good streak grows the block and a bad one shrinks it. The gate
-/// cuts the verify window where the running product of draft confidences drops below `gate`,
-/// the probability that every kept draft is right as the drafter sees it. The first draft is
-/// always kept. DSpark has no confidence head, so the confidence is the softmax probability of
-/// the drafted token under its final column.
+/// recent steps accepted, so a good streak grows the block and a bad one shrinks it. `first_gate`
+/// skips the verify window altogether when the first draft's confidence falls below `first_gate`
+/// (`0` disables), and `gate` cuts later drafts where the running product of draft confidences
+/// drops below `gate`. DSpark has no confidence head, so the confidence is the softmax
+/// probability of the drafted token under its final column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DSparkPolicyConfig {
     pub min_draft: usize,
     pub max_draft: usize,
     /// Running confidence product below which drafts are not verified. `0` verifies all.
     pub gate: f32,
+    /// Confidence floor for draft 0; if `conf[0] < first_gate` (`> 0`), return `0`.
+    pub first_gate: f32,
     /// Weight of the newest step in the acceptance average.
     pub ema_alpha: f32,
     /// Slots of headroom over the average.
@@ -869,6 +874,7 @@ impl Default for DSparkPolicyConfig {
             min_draft: 3,
             max_draft: 7,
             gate: DSPARK_DEFAULT_GATE,
+            first_gate: 0.0,
             ema_alpha: 0.25,
             headroom: 2,
         }
@@ -928,6 +934,9 @@ impl DSparkPolicy {
     /// How many leading drafts to verify.
     pub fn gate(&self, confidence: &[f32]) -> usize {
         if confidence.is_empty() {
+            return 0;
+        }
+        if self.cfg.first_gate > 0.0 && confidence[0] < self.cfg.first_gate {
             return 0;
         }
         if self.cfg.gate <= 0.0 {
@@ -990,10 +999,20 @@ mod policy_tests {
         let off = DSparkPolicy::new(
             DSparkPolicyConfig {
                 gate: 0.0,
+                first_gate: 0.0,
                 ..Default::default()
             },
             7,
         );
         assert_eq!(off.gate(&[0.01, 0.01]), 2);
+        let first_gated = DSparkPolicy::new(
+            DSparkPolicyConfig {
+                first_gate: DSPARK_DEFAULT_FIRST_GATE,
+                ..Default::default()
+            },
+            7,
+        );
+        assert_eq!(first_gated.gate(&[0.50, 0.99]), 0);
+        assert_eq!(first_gated.gate(&[0.60, 0.99]), 2);
     }
 }

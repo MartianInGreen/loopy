@@ -1,4 +1,4 @@
-//! Inference scheduling backends (Gemma 4 single/batch and Qwen4 hybrid MTP + continuous batch).
+//! Inference scheduling backends (Gemma 4, Qwen4, and Inkling 2 single/batch workers).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,19 +8,22 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
-use loopy_core::{greedy_argmax, Sampler};
+use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
 use loopy_core::SamplingParams;
 use loopy_engine::{
     generate_with_callback, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
 };
 #[cfg(not(target_os = "macos"))]
-use loopy_engine::{BatchQwen4Engine, CudaQwen4Engine, GenerateConfig};
+use loopy_engine::{
+    BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaInkling2Engine, CudaQwen4Engine,
+    DSparkRunStats, GenerateConfig,
+};
 use loopy_gguf::{TokenStreamDecoder, Tokenizer};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::RuntimeOpts;
+use crate::common::{inkling2_generate, RuntimeOpts};
 use crate::common::{prepare_prefix_cache_safe, LoadedRuntime};
 use crate::sys::peak_rss_bytes;
 
@@ -213,6 +216,10 @@ pub enum ServeBackend {
     Qwen4Hybrid {
         tx: mpsc::Sender<InferenceJob>,
     },
+    #[cfg(not(target_os = "macos"))]
+    Inkling2Hybrid {
+        tx: mpsc::Sender<InferenceJob>,
+    },
 }
 
 fn make_decoder(tokenizer: &Tokenizer, preserve_special_tags: bool) -> TokenStreamDecoder<'_> {
@@ -266,6 +273,15 @@ pub async fn dispatch_job(
                 metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 return Err("qwen4 inference worker unavailable".to_string());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        ServeBackend::Inkling2Hybrid { tx } => {
+            if tx.send(job).is_err() {
+                metrics.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                return Err("inkling2 inference worker unavailable".to_string());
             }
             Ok(())
         }
@@ -836,7 +852,7 @@ fn run_qwen4_single_job(
         spec_mode: eff_spec,
         auto_mtp_draft_len: eff_draft,
         draft_conf: runtime_opts.draft_conf,
-        draft_shortlist: runtime_opts.draft_shortlist,
+        draft_shortlist: runtime_opts.draft_shortlist_or(DEFAULT_SHORTLIST_SIZE),
         chunk_size: engine.config().default_chunk_size,
         stop_token_ids: eog_ids.to_vec(),
         eos_token_id: Some(tokenizer.eos_token_id()),
@@ -1229,6 +1245,467 @@ fn run_qwen4_batch_drain(
                     if let Some(s) = slot_opt.take() {
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = s.tx.send(StreamEvent::Error(err.clone()));
+                        let _ = engine.reset_slot(slot_idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inkling 2 hybrid scheduler: DSpark/plain single-stream + Continuous Batch
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "macos"))]
+fn finish_stream_text(
+    tx: &UnboundedSender<StreamEvent>,
+    decoder: &mut TokenStreamDecoder<'_>,
+    stop_buf: &mut StopBuffer,
+    mut stopped: Option<String>,
+) -> Option<String> {
+    if stopped.is_none() && !tx.is_closed() {
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            let (emit, hit) = stop_buf.push(&tail);
+            if !emit.is_empty() {
+                let _ = tx.send(StreamEvent::Delta(emit));
+            }
+            stopped = hit;
+        }
+        if stopped.is_none() {
+            let rem = stop_buf.finish();
+            if !rem.is_empty() {
+                let _ = tx.send(StreamEvent::Delta(rem));
+            }
+        }
+    }
+    stopped
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_inkling2_hybrid_worker(
+    mut single_engine: CudaInkling2Engine,
+    mut dspark: Option<CudaDSparkDrafter>,
+    mut batch_engine: Option<BatchInkling2Engine>,
+    tokenizer: Arc<Tokenizer>,
+    spec_mode: SpecMode,
+    draft_len: usize,
+    runtime_opts: RuntimeOpts,
+    metrics: Arc<ServerMetrics>,
+) -> mpsc::Sender<InferenceJob> {
+    let (tx, rx) = mpsc::channel::<InferenceJob>();
+    std::thread::spawn(move || {
+        let mut pending: VecDeque<InferenceJob> = VecDeque::new();
+        let eog_ids = tokenizer.eog_token_ids().to_vec();
+        let mut last_dspark: Option<DSparkRunStats> = None;
+
+        loop {
+            if pending.is_empty() {
+                match rx.recv() {
+                    Ok(first) => pending.push_back(first),
+                    Err(_) => break,
+                }
+                if batch_engine.is_some() {
+                    if let Ok(second) = rx.recv_timeout(Duration::from_millis(2)) {
+                        pending.push_back(second);
+                    }
+                    while let Ok(more) = rx.try_recv() {
+                        pending.push_back(more);
+                    }
+                }
+            }
+
+            let use_batch = batch_engine.is_some()
+                && pending.len() >= 2
+                && pending.iter().take(2).all(|j| j.sampling.is_greedy());
+            if use_batch {
+                if let Some(ref mut b_eng) = batch_engine {
+                    run_inkling2_batch_drain(b_eng, &mut pending, &rx, &tokenizer, &eog_ids, &metrics);
+                }
+            } else if let Some(job) = pending.pop_front() {
+                let guard = ActiveMetricGuard::acquire_from_queue(&metrics);
+                run_inkling2_single_job(
+                    &mut single_engine,
+                    &mut dspark,
+                    &mut last_dspark,
+                    &tokenizer,
+                    &eog_ids,
+                    spec_mode,
+                    draft_len,
+                    &runtime_opts,
+                    &metrics,
+                    job,
+                );
+                drop(guard);
+                while let Ok(more) = rx.try_recv() {
+                    pending.push_back(more);
+                }
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn run_inkling2_single_job(
+    engine: &mut CudaInkling2Engine,
+    dspark: &mut Option<CudaDSparkDrafter>,
+    last_dspark: &mut Option<DSparkRunStats>,
+    tokenizer: &Tokenizer,
+    eog_ids: &[u32],
+    spec_mode: SpecMode,
+    draft_len: usize,
+    runtime_opts: &RuntimeOpts,
+    metrics: &ServerMetrics,
+    job: InferenceJob,
+) {
+    if job.tx.is_closed() {
+        return;
+    }
+    if job.prompt_tokens.is_empty() {
+        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        let _ = job
+            .tx
+            .send(StreamEvent::Error("prompt cannot be empty".to_string()));
+        return;
+    }
+    let max_context = engine.max_context();
+    let prompt_len = job.prompt_tokens.len();
+    if prompt_len >= max_context {
+        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+        let _ = job.tx.send(StreamEvent::Error(format!(
+            "prompt is {prompt_len} tokens but engine context is {max_context}; raise LOOPY_INKLING2_CTX"
+        )));
+        return;
+    }
+    let eff_max_tokens = job.max_tokens.max(1).min(max_context - prompt_len);
+
+    let (eff_spec, eff_draft) = if job.sampling.is_greedy() {
+        (spec_mode, draft_len)
+    } else {
+        (SpecMode::Off, 0)
+    };
+
+    let cfg = GenerateConfig {
+        max_tokens: eff_max_tokens,
+        sampling: job.sampling,
+        spec_mode: eff_spec,
+        auto_mtp_draft_len: eff_draft,
+        draft_conf: runtime_opts.draft_conf,
+        draft_shortlist: runtime_opts.draft_shortlist_or(0),
+        chunk_size: engine.config().default_chunk_size,
+        stop_token_ids: eog_ids.to_vec(),
+        eos_token_id: Some(tokenizer.eos_token_id()),
+        prefix_cache: false,
+    };
+
+    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+    let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
+    let mut stopped_early: Option<String> = None;
+    let mut emitted_tokens = 0usize;
+
+    let res = inkling2_generate(engine, dspark, last_dspark, &job.prompt_tokens, &cfg, |toks| {
+        if job.tx.is_closed() || stopped_early.is_some() {
+            return false;
+        }
+        for &tok in toks {
+            if eog_ids.contains(&tok) {
+                continue;
+            }
+            emitted_tokens += 1;
+            let piece = decoder.push(tok);
+            if !piece.is_empty() {
+                let (emit, hit) = stop_buf.push(&piece);
+                if !emit.is_empty() && job.tx.send(StreamEvent::Delta(emit)).is_err() {
+                    return false;
+                }
+                if let Some(matched) = hit {
+                    stopped_early = Some(matched);
+                    return false;
+                }
+            }
+        }
+        !job.tx.is_closed()
+    });
+
+    match res {
+        Ok(out) => {
+            if stopped_early.is_none() && !job.tx.is_closed() {
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let (emit, hit) = stop_buf.push(&tail);
+                    if !emit.is_empty() {
+                        let _ = job.tx.send(StreamEvent::Delta(emit));
+                    }
+                    stopped_early = hit;
+                }
+                if stopped_early.is_none() {
+                    let rem = stop_buf.finish();
+                    if !rem.is_empty() {
+                        let _ = job.tx.send(StreamEvent::Delta(rem));
+                    }
+                }
+            }
+            let finish_reason = if stopped_early.is_some() {
+                StopReason::Stop
+            } else {
+                out.stop_reason
+            };
+            metrics.record_completion(prompt_len, emitted_tokens, out.ttft_ms, out.decode_tok_s);
+            let _ = job.tx.send(StreamEvent::Done {
+                finish_reason,
+                prompt_tokens: prompt_len,
+                completion_tokens: emitted_tokens,
+                ttft_ms: out.ttft_ms,
+                decode_tok_s: out.decode_tok_s,
+                stop_sequence: stopped_early,
+            });
+        }
+        Err(err) => {
+            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+            let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_inkling2_batch_drain(
+    engine: &mut BatchInkling2Engine,
+    pending: &mut VecDeque<InferenceJob>,
+    rx: &mpsc::Receiver<InferenceJob>,
+    tokenizer: &Tokenizer,
+    eog_ids: &[u32],
+    metrics: &Arc<ServerMetrics>,
+) {
+    let max_batch = engine.max_batch();
+    let max_context = engine.max_context();
+    let mut slots: Vec<Option<ActiveQwen4Slot<'_>>> = (0..max_batch).map(|_| None).collect();
+
+    loop {
+        while let Ok(job) = rx.try_recv() {
+            pending.push_back(job);
+        }
+
+        // BatchInkling2Engine only emits argmax tokens in step_batch, so leave non-greedy jobs
+        // for single_engine once currently active greedy slots finish.
+        for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
+            if slot_opt.is_some() {
+                continue;
+            }
+            if pending.front().is_some_and(|j| !j.sampling.is_greedy()) {
+                break;
+            }
+            let Some(job) = pending.pop_front() else {
+                break;
+            };
+            let guard = ActiveMetricGuard::acquire_from_queue(metrics);
+            if job.tx.is_closed() {
+                continue;
+            }
+            if job.prompt_tokens.is_empty() {
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job
+                    .tx
+                    .send(StreamEvent::Error("prompt cannot be empty".to_string()));
+                continue;
+            }
+            let prompt_len = job.prompt_tokens.len();
+            if prompt_len >= max_context {
+                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = job.tx.send(StreamEvent::Error(format!(
+                    "prompt is {prompt_len} tokens but engine context is {max_context}; raise LOOPY_INKLING2_CTX"
+                )));
+                continue;
+            }
+            let eff_max_tokens = job.max_tokens.max(1).min(max_context - prompt_len);
+
+            let t_req = Instant::now();
+            match engine.prefill_slot(slot_idx, &job.prompt_tokens, 1024, SamplingMode::Greedy) {
+                Ok(out) => {
+                    let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                    let first_tok = out.next_token_id;
+                    if eog_ids.contains(&first_tok) {
+                        metrics.record_completion(prompt_len, 0, ttft_ms, 0.0);
+                        let _ = job.tx.send(StreamEvent::Done {
+                            finish_reason: StopReason::Eos,
+                            prompt_tokens: prompt_len,
+                            completion_tokens: 0,
+                            ttft_ms,
+                            decode_tok_s: 0.0,
+                            stop_sequence: None,
+                        });
+                        let _ = engine.reset_slot(slot_idx);
+                        continue;
+                    }
+
+                    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                    let mut stop_buf = StopBuffer::new(job.stop_sequences);
+                    let piece = decoder.push(first_tok);
+                    let mut stopped: Option<String> = None;
+                    if !piece.is_empty() {
+                        let (emit, hit) = stop_buf.push(&piece);
+                        if !emit.is_empty() {
+                            let _ = job.tx.send(StreamEvent::Delta(emit));
+                        }
+                        stopped = hit;
+                    }
+
+                    if eff_max_tokens <= 1 || stopped.is_some() {
+                        let stopped =
+                            finish_stream_text(&job.tx, &mut decoder, &mut stop_buf, stopped);
+                        let reason = if stopped.is_some() {
+                            StopReason::Stop
+                        } else {
+                            StopReason::Length
+                        };
+                        metrics.record_completion(prompt_len, 1, ttft_ms, 0.0);
+                        let _ = job.tx.send(StreamEvent::Done {
+                            finish_reason: reason,
+                            prompt_tokens: prompt_len,
+                            completion_tokens: 1,
+                            ttft_ms,
+                            decode_tok_s: 0.0,
+                            stop_sequence: stopped,
+                        });
+                        let _ = engine.reset_slot(slot_idx);
+                        continue;
+                    }
+
+                    *slot_opt = Some(ActiveQwen4Slot {
+                        tx: job.tx,
+                        prompt_tokens: prompt_len,
+                        max_tokens: eff_max_tokens,
+                        sampling: job.sampling,
+                        sampler: Sampler::new(job.sampling),
+                        generated_tokens: vec![first_tok],
+                        next_tok: first_tok,
+                        emitted: 1,
+                        decoder,
+                        stop_buf,
+                        ttft_ms,
+                        decode_start: Instant::now(),
+                        _guard: guard,
+                    });
+                }
+                Err(err) => {
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = job.tx.send(StreamEvent::Error(err.to_string()));
+                    let _ = engine.reset_slot(slot_idx);
+                }
+            }
+        }
+
+        let mut active_pairs = Vec::with_capacity(max_batch);
+        for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
+            if let Some(s) = slot_opt {
+                if s.tx.is_closed() {
+                    *slot_opt = None;
+                    let _ = engine.reset_slot(slot_idx);
+                    continue;
+                }
+                active_pairs.push((slot_idx, s.next_tok));
+            }
+        }
+
+        if active_pairs.is_empty() {
+            break;
+        }
+
+        match engine.step_batch(&active_pairs) {
+            Ok(step_out) => {
+                for (slot_idx, tok) in step_out.slot_tokens {
+                    let Some(mut s) = slots[slot_idx].take() else {
+                        continue;
+                    };
+
+                    if eog_ids.contains(&tok) {
+                        let stopped =
+                            finish_stream_text(&s.tx, &mut s.decoder, &mut s.stop_buf, None);
+                        let decode_secs = s.decode_start.elapsed().as_secs_f64();
+                        let decode_tok_s = if decode_secs > 0.0 && s.emitted > 1 {
+                            ((s.emitted - 1) as f64) / decode_secs
+                        } else {
+                            0.0
+                        };
+                        let reason = if stopped.is_some() {
+                            StopReason::Stop
+                        } else {
+                            StopReason::Eos
+                        };
+                        metrics.record_completion(
+                            s.prompt_tokens,
+                            s.emitted,
+                            s.ttft_ms,
+                            decode_tok_s,
+                        );
+                        let _ = s.tx.send(StreamEvent::Done {
+                            finish_reason: reason,
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.emitted,
+                            ttft_ms: s.ttft_ms,
+                            decode_tok_s,
+                            stop_sequence: stopped,
+                        });
+                        let _ = engine.reset_slot(slot_idx);
+                        continue;
+                    }
+
+                    s.emitted += 1;
+                    s.generated_tokens.push(tok);
+                    s.next_tok = tok;
+                    let piece = s.decoder.push(tok);
+                    let mut stopped: Option<String> = None;
+                    if !piece.is_empty() {
+                        let (emit, hit) = s.stop_buf.push(&piece);
+                        if !emit.is_empty() {
+                            let _ = s.tx.send(StreamEvent::Delta(emit));
+                        }
+                        stopped = hit;
+                    }
+
+                    if s.emitted >= s.max_tokens || stopped.is_some() || s.tx.is_closed() {
+                        let stopped =
+                            finish_stream_text(&s.tx, &mut s.decoder, &mut s.stop_buf, stopped);
+                        let decode_secs = s.decode_start.elapsed().as_secs_f64();
+                        let decode_tok_s = if decode_secs > 0.0 && s.emitted > 1 {
+                            ((s.emitted - 1) as f64) / decode_secs
+                        } else {
+                            0.0
+                        };
+                        let reason = if stopped.is_some() {
+                            StopReason::Stop
+                        } else {
+                            StopReason::Length
+                        };
+                        metrics.record_completion(
+                            s.prompt_tokens,
+                            s.emitted,
+                            s.ttft_ms,
+                            decode_tok_s,
+                        );
+                        let _ = s.tx.send(StreamEvent::Done {
+                            finish_reason: reason,
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.emitted,
+                            ttft_ms: s.ttft_ms,
+                            decode_tok_s,
+                            stop_sequence: stopped,
+                        });
+                        let _ = engine.reset_slot(slot_idx);
+                    } else {
+                        slots[slot_idx] = Some(s);
+                    }
+                }
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
+                    if let Some(s) = slot_opt.take() {
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = s.tx.send(StreamEvent::Error(err_msg.clone()));
                         let _ = engine.reset_slot(slot_idx);
                     }
                 }

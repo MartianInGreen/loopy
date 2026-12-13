@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Renders the compact 3-card Inkling 2 Mini RTX 5090 summary image.
+
+Usage:
+    python3 scripts/render_inkling2_card.py [--png out.png]
+
+Reads bench/results/comparison_inkling2_5090.json and (when present)
+bench/results/comparison_inkling2_dspark_5090.json, writes a temporary HTML page
+next to the PNG, and captures a 1520x1104 screenshot (760x552 CSS pixels at 2x)
+with headless Chrome. Same look as scripts/render_qwen4_card.py. There is no
+Ollama run for this model, so each card has two engines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import shutil
+import statistics
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RESULTS = ROOT / "bench" / "results"
+PROMPTS = ["short_qa", "code_refactor", "long_context", "story_gen"]
+COLORS = {"loopy": "#338ced", "llama": "#e76624", "ollama": "#00a888"}
+NAMES = {"loopy": "loopy", "llama": "llama.cpp", "ollama": "Ollama"}
+CHROME_CANDIDATES = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "google-chrome",
+    "chromium",
+]
+
+
+def med(entry: dict | None, key: str) -> float | None:
+    if not entry:
+        return None
+    v = entry.get(key)
+    return v.get("median") if isinstance(v, dict) else v
+
+
+def load_metrics(cmp_path: Path, dspark_path: Path | None) -> tuple[list[dict], str, int, float | None, float]:
+    cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
+    ds = json.loads(dspark_path.read_text(encoding="utf-8")) if dspark_path and dspark_path.exists() else {}
+    prompts = cmp_["prompts"]
+    syn = cmp_["synthetic"]
+    batches = {b["batch_size"]: b["modes"] for b in cmp_.get("batches", [])}
+
+    def decode_mean(src_prompts: dict, mode: str) -> float:
+        return statistics.fmean(med(src_prompts[p][mode], "decode_tok_s") for p in PROMPTS)
+
+    loopy_plain = decode_mean(prompts, "loopy:off")
+    llama_plain = decode_mean(prompts, "llama:none")
+    ds_prompts = ds.get("prompts") or {}
+    loopy_mtp = (
+        decode_mean(ds_prompts, "loopy:mtp")
+        if ds_prompts and all("loopy:mtp" in ds_prompts.get(p, {}) for p in PROMPTS)
+        else None
+    )
+    use_mtp = loopy_mtp is not None and loopy_mtp > loopy_plain
+
+    if use_mtp:
+        card1 = {
+            "title": "Decode, 1 user (loopy with DSpark)",
+            "sub": "tok/s, mean of 4 prompts, higher is better",
+            "rows": [("loopy", loopy_mtp), ("llama", llama_plain)],
+        }
+    else:
+        card1 = {
+            "title": "Decode, 1 user",
+            "sub": "tok/s, mean of 4 prompts, higher is better",
+            "rows": [("loopy", loopy_plain), ("llama", llama_plain)],
+        }
+
+    b16 = batches.get(16, {})
+    b16_loopy = med(b16.get("loopy:batch16"), "aggregate_decode_tok_s")
+    b16_llama = med(b16.get("llama:np16"), "aggregate_decode_tok_s")
+    if b16_loopy is not None and b16_llama is not None:
+        card3 = {
+            "title": "16 users at once",
+            "sub": "aggregate decode tok/s, higher is better",
+            "rows": [("loopy", b16_loopy), ("llama", b16_llama)],
+        }
+    else:
+        card3 = {
+            "title": "Prefill, 512-token prompt",
+            "sub": "tok/s (pp512), higher is better",
+            "rows": [
+                ("loopy", med(syn["pp512"]["loopy"], "tok_per_sec")),
+                ("llama", med(syn["pp512"]["llama"], "tok_per_sec")),
+            ],
+        }
+
+    cards = [
+        card1,
+        {
+            "title": "Prefill, 2048-token prompt",
+            "sub": "tok/s (pp2048), higher is better",
+            "rows": [
+                ("loopy", med(syn["pp2048"]["loopy"], "tok_per_sec")),
+                ("llama", med(syn["pp2048"]["llama"], "tok_per_sec")),
+            ],
+        },
+        card3,
+    ]
+
+    date_str = str(cmp_.get("generated_at_utc", ""))[:10] or "2026-12-13"
+    rounds = int(cmp_.get("rounds", 5))
+    return cards, date_str, rounds, (loopy_mtp if use_mtp else None), loopy_plain
+
+
+def render_card(card: dict) -> str:
+    rows = card["rows"]
+    vals = {eng: v for eng, v in rows if v is not None}
+    top = max(vals.values()) if vals else 1.0
+    next_best = max((v for eng, v in vals.items() if eng != "loopy"), default=0.0)
+    speedup = (vals["loopy"] / next_best) if (next_best and "loopy" in vals) else 0.0
+
+    if speedup >= 1.0:
+        ratio_cls, ratio_txt = "ratio", f"{speedup:.1f}x vs next best"
+    else:
+        ratio_cls, ratio_txt = "ratio behind", f"{speedup:.2f}x of llama.cpp"
+
+    row_html = []
+    for eng, v in rows:
+        pct = (100.0 * v / top) if (v is not None and top) else 0.0
+        val_txt = f"{round(v):,}" if v is not None else "n/a"
+        cls = "val me" if eng == "loopy" else "val"
+        row_html.append(
+            f'<div class="row">'
+            f'<span class="eng">{NAMES[eng]}</span>'
+            f'<span class="track"><span class="bar" style="width:{pct:.2f}%;background:{COLORS[eng]}"></span></span>'
+            f'<span class="{cls}">{val_txt}</span>'
+            f'</div>'
+        )
+
+    return (
+        f'<section class="card">'
+        f'<div class="chead">'
+        f'<div><div class="ctitle">{html.escape(card["title"])}</div>'
+        f'<div class="csub">{html.escape(card["sub"])}</div></div>'
+        f'<div class="{ratio_cls}">{ratio_txt}</div>'
+        f'</div>'
+        f'<div class="rows">{"".join(row_html)}</div>'
+        f'</section>'
+    )
+
+
+def build_html(
+    cards: list[dict], date_str: str, rounds: int, loopy_mtp: float | None, loopy_plain: float
+) -> str:
+    legend_items = [
+        ("loopy", "loopy"),
+        ("llama", "llama.cpp"),
+    ]
+    legend = "".join(
+        f'<span><i style="background:{COLORS[k]}"></i>{html.escape(label)}</span>'
+        for k, label in legend_items
+    )
+    cards_html = "".join(render_card(c) for c in cards)
+    if loopy_mtp is not None:
+        decode_note = (
+            f"loopy single-user uses DSpark MTP (plain decode {round(loopy_plain):,} tok/s); "
+            "llama.cpp uses plain decode (n-gram is slower)."
+        )
+    else:
+        decode_note = "Speculative decoding off."
+
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Inkling 2 Mini on one RTX 5090</title>
+<style>
+* {{ box-sizing:border-box; margin:0; padding:0; }}
+html, body {{
+  width:760px;
+  height:552px;
+  background:#0b0b0d;
+  color:#efefef;
+  font:13px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing:antialiased;
+}}
+body {{
+  padding:26px 28px 20px;
+  display:flex;
+  flex-direction:column;
+}}
+h1 {{
+  font-size:21px;
+  font-weight:700;
+  letter-spacing:-0.015em;
+  line-height:1.2;
+  color:#efefef;
+  margin-bottom:10px;
+}}
+.legend {{
+  display:flex;
+  align-items:center;
+  gap:22px;
+  color:#9c9c9c;
+  font-size:13px;
+  margin-bottom:18px;
+}}
+.legend span {{
+  display:inline-flex;
+  align-items:center;
+}}
+.legend i {{
+  display:inline-block;
+  width:10px;
+  height:10px;
+  border-radius:3px;
+  margin-right:7px;
+}}
+.cards {{
+  display:flex;
+  flex-direction:column;
+  gap:13px;
+}}
+.card {{
+  height:120px;
+  background:#0b0b0d;
+  border:1px solid #2a2a2e;
+  border-radius:11px;
+  padding:14px 18px 14px 18px;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+}}
+.chead {{
+  display:flex;
+  justify-content:space-between;
+  align-items:flex-start;
+}}
+.ctitle {{
+  font-size:14.5px;
+  font-weight:700;
+  color:#efefef;
+  line-height:1.25;
+}}
+.csub {{
+  font-size:12px;
+  color:#9c9c9c;
+  margin-top:2px;
+}}
+.ratio {{
+  font-size:13px;
+  font-weight:700;
+  color:#34d399;
+  font-variant-numeric:tabular-nums;
+  line-height:1.25;
+}}
+.rows {{
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+  margin-bottom:2px;
+}}
+.row {{
+  display:grid;
+  grid-template-columns:76px 514px 1fr;
+  align-items:center;
+  height:14px;
+}}
+.eng {{
+  color:#9c9c9c;
+  font-size:13px;
+}}
+.track {{
+  height:14px;
+  display:flex;
+  align-items:center;
+}}
+.bar {{
+  display:block;
+  height:14px;
+  border-radius:3px;
+}}
+.ratio.behind {{
+  color:#f59e0b;
+}}
+.val {{
+  text-align:right;
+  font-size:13.5px;
+  font-variant-numeric:tabular-nums;
+  color:#efefef;
+  font-weight:500;
+}}
+.val.me {{
+  font-weight:700;
+}}
+.foot {{
+  margin-top:16px;
+  color:#9c9c9c;
+  font-size:12px;
+  line-height:1.45;
+}}
+</style></head><body>
+<h1>Inkling 2 Mini on one RTX 5090</h1>
+<div class="legend">{legend}</div>
+<div class="cards">{cards_html}</div>
+<div class="foot">Inkling 2 Mini NVFP4 on one RTX 5090, same GGUF for both engines. {html.escape(decode_note)} Medians of {rounds} interleaved rounds per engine ({html.escape(date_str)}). Ollama not measured.</div>
+</body></html>"""
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--png", type=Path, default=RESULTS / "loopy_inkling2_5090.png")
+    ap.add_argument("--comparison", type=Path, default=RESULTS / "comparison_inkling2_5090.json")
+    ap.add_argument("--dspark", type=Path, default=RESULTS / "comparison_inkling2_dspark_5090.json")
+    args = ap.parse_args()
+
+    cards, date_str, rounds, loopy_mtp, loopy_plain = load_metrics(args.comparison, args.dspark)
+    html_path = args.png.with_suffix(".html")
+    html_path.write_text(build_html(cards, date_str, rounds, loopy_mtp, loopy_plain), encoding="utf-8")
+
+    chrome = next((c for c in CHROME_CANDIDATES if Path(c).exists() or shutil.which(c)), None)
+    if chrome is None:
+        raise RuntimeError("No Chrome or Chromium binary found for headless screenshot")
+
+    subprocess.run(
+        [
+            chrome,
+            "--headless",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--force-device-scale-factor=2",
+            f"--screenshot={args.png}",
+            "--window-size=760,552",
+            html_path.as_uri(),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    html_path.unlink()
+    print(f"wrote {args.png}")
+
+
+if __name__ == "__main__":
+    main()

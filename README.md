@@ -2,7 +2,20 @@
 
 Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GGUF models with zero-copy mmap weight loading, speculative decoding, continuous batching, OpenAI and Anthropic HTTP APIs, and an embedded Web UI.
 
-![Qwen4-35B-A3B benchmark on one RTX 5090](bench/results/loopy_qwen4_5090_final.png)
+## Supported models and benchmark gains
+
+Every row compares `loopy` against `llama.cpp` on the same GGUF across interleaved rounds, using native speculative decoding where available. Full tables and parity checks live in [Benchmarks](#benchmarks).
+
+| Model | Quant | Hardware | Single-user decode | Prefill | Concurrent batch |
+| --- | --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B | `Q4_K_M` | RTX 5090, CUDA | `504.6 tok/s` MTP, `2.51x` vs llama.cpp, `2.47x` vs Ollama | `14,720 tok/s` `pp2048`, `2.12x` | `1,373 tok/s` B=16, `2.72x` |
+| Qwen4-35B-A3B | `IQ2_XS` | Mac mini M4 Pro, Metal | `73.8 tok/s` MTP, `1.63x` | `566.6 tok/s` `pp512`, `1.80x` | `118.6 tok/s` B=8, `1.50x`; `120.9 tok/s` B=16 |
+| Inkling 2 Mini | `NVFP4` | RTX 5090, CUDA | `244.6 tok/s` DSpark, `1.94x`; `265.7 tok/s` with `--repack all` | `15,980 tok/s` `pp2048`, `2.36x` | `919.6 tok/s` B=16, `2.76x`; `2,652.5 tok/s` B=64 |
+| Inkling 2 Mini | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `37.6 tok/s` DSpark, `2.67x` | `350.3 tok/s` `pp512`, `1.35x` | `70.3 tok/s` B=8; `80.8 tok/s` B=16 |
+| Gemma 4 26B-A4B | `Q4_0` | RTX 5090, CUDA | `368.1 tok/s` `tg128`, `1.17x`; `362.7 tok/s` auto mean | `10,322 tok/s` `pp2048`, `0.66x` | `1,217 tok/s` B=16, `2.05x` |
+| Gemma 4 26B-A4B | `Q4_0` / `Q2_K` | Apple M1 Max, Metal | `81.1 tok/s` `tg128`, `1.16x`, `0.55 GB` host RSS | `506.7 tok/s` `pp2048`, `0.65x` | `147.9 tok/s` B=8, `1.58x` |
+
+`loopy` also supports Gemma 4 Dense, Gemma 4 Edge E2B and E4B, and Gemma 3.
 
 ## Quickstart
 
@@ -12,14 +25,15 @@ Requires Rust stable 1.80+, CUDA Toolkit 12.8+ on Linux NVIDIA hosts, or Xcode C
 cargo build --release -p loopy-cli
 
 # Pull a built-in alias or any hf://owner/repo/file.gguf
-./target/release/loopy pull qwen4-35b        # NVIDIA CUDA
+./target/release/loopy pull qwen4-35b        # NVIDIA CUDA or Apple Silicon
+./target/release/loopy pull inkling2-mini    # NVIDIA CUDA or Apple Silicon
 ./target/release/loopy pull gemma4-26b       # Apple Silicon or CUDA
 
 # Start the API server and Web UI on http://127.0.0.1:8080
 ./target/release/loopy serve qwen4-35b
 ```
 
-Set `LOOPY_MODELS_DIR` for a custom cache path, `HF_TOKEN` for gated Hugging Face repos, and `--api-key` or `LOOPY_API_KEY` whenever exposing `--host 0.0.0.0`. For Qwen4 on CUDA, `loopy serve` uses the MTP single-user engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
+Set `LOOPY_MODELS_DIR` for a custom cache path, `HF_TOKEN` for gated Hugging Face repos, and `--api-key` or `LOOPY_API_KEY` whenever exposing `--host 0.0.0.0`. For Qwen4 and Inkling 2 Mini on CUDA, `loopy serve` uses the single-user speculative engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
 
 ![loopy embedded Web UI](docs/web_ui.png)
 
@@ -64,6 +78,8 @@ msg = client.messages.create(
 
 ### Qwen4-35B-A3B Q4_K_M on one RTX 5090
 
+![Qwen4-35B-A3B benchmark on one RTX 5090](bench/results/loopy_qwen4_5090_final.png)
+
 Medians across 5 interleaved rounds with `max_tokens=128`. Full per-prompt tables, precision parity, and caveats live in [bench/results/loopy_qwen4_5090_final.md](bench/results/loopy_qwen4_5090_final.md) and [bench/results/ollama_qwen4_5090.json](bench/results/ollama_qwen4_5090.json).
 
 | Metric | loopy | llama.cpp | Ollama 0.40.21 |
@@ -76,10 +92,33 @@ Medians across 5 interleaved rounds with `max_tokens=128`. Full per-prompt table
 
 Single-user speculative modes match `loopy:off` across all `60/60` runs. Batched greedy parity hits `0/40` and `0/80` failures for `loopy`, compared to `11/40` and `12/80` for `llama.cpp` and `40/40` and `79/80` for Ollama.
 
+### Inkling 2 Mini NVFP4 on one RTX 5090
+
+![Inkling 2 Mini NVFP4 benchmark on one RTX 5090](bench/results/loopy_inkling2_5090.png)
+
+The CUDA backend runs `Inkling-2-Mini-NVFP4.gguf` and the `dspark-Inkling-2-Mini-Q8_0.gguf` drafter via `--spec mtp --assistant` on one RTX 5090, using `sm_120a` hardware FP4 MMA prefill kernels by default and FP8 E4M3 batched KV caches at `batch >= 32`. Medians across 5 interleaved rounds with `max_tokens=128` against CUDA `llama.cpp`; `batch32` and `batch64` numbers are 3-round standalone `loopy bench` medians because `llama-server` runs out of memory trying to allocate 7,680 MiB of KV cache at batch 32. Full tables live in [bench/results/comparison_inkling2_5090.md](bench/results/comparison_inkling2_5090.md) and [bench/results/comparison_inkling2_dspark_5090.md](bench/results/comparison_inkling2_dspark_5090.md), with kernel details in [docs/inkling2_mini_spec.md](docs/inkling2_mini_spec.md).
+
+| Metric | loopy | llama.cpp | Speedup |
+| --- | ---: | ---: | ---: |
+| Single-user DSpark 4-prompt mean | `244.64 tok/s` | `125.81 tok/s` | `1.94x` |
+| Single-user DSpark 4-prompt mean with `--repack all` | `265.7 tok/s` | `125.81 tok/s` | `2.11x` |
+| Plain decode 4-prompt mean | `206.72 tok/s` | `125.81 tok/s` | `1.64x` |
+| `tg128` raw decode | `211.70 tok/s` | `133.19 tok/s` | `1.59x` |
+| `pp128` prefill | `4,036.16 tok/s` | `3,585.25 tok/s` | `1.13x` |
+| `pp512` prefill | `10,095.79 tok/s` | `7,654.56 tok/s` | `1.32x` |
+| `pp2048` prefill | `15,979.53 tok/s` | `6,757.49 tok/s` | `2.36x` |
+| `long_context`, 3,055 tokens TTFT | `207.9 ms` | `621.4 ms` | `2.99x` |
+| `batch8` aggregate decode | `487.13 tok/s` | `317.23 tok/s` | `1.54x` |
+| `batch16` aggregate decode | `919.62 tok/s` | `333.19 tok/s` | `2.76x` |
+| `batch32` aggregate decode, FP8 KV standalone | `1,493.07 tok/s` | OOM | n/a |
+| `batch64` aggregate decode, FP8 KV standalone | `2,652.51 tok/s` | OOM | n/a |
+
+With DSpark, `loopy` decodes `243.68`, `235.41`, `283.36`, and `216.10 tok/s` on `short_qa`, `code_refactor`, `long_context`, and `story_gen`, accepting `2.21` to `3.32` drafts per verify step at a `55.8%` to `81.9%` acceptance rate and matching `loopy:off` across all `20/20` runs and `2560/2560` tokens. Opt-in `--repack all` converts `Q8_0` matrices to `NVFP4` at load, raising plain `tg128` to `242.1 tok/s` and `long_context` DSpark decode to `304.8 tok/s`. Batched serving hits `0/40` and `0/80` single-stream parity failures for `loopy`, against `5/40` and `3/80` for `llama.cpp`. Against the `f64` CPU reference in [bench/results/inkling2_f32_reference.json](bench/results/inkling2_f32_reference.json), every `loopy` mode diverges only at near-ties with margin `0.03` to `0.09`, while `llama.cpp` diverges on `story_gen` at margin `0.31` for `none` and `0.48` for `ngram-simple`.
+
 ### Gemma 4 26B-A4B Q4_0
 
-- **Apple M1 Max** in [bench/results/comparison.md](bench/results/comparison.md): `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, and `147.88 tok/s` `batch8` with `24/24` parity.
-- **RTX 5090** in [bench/results/comparison_5090.md](bench/results/comparison_5090.md): `368.10 tok/s` `tg128`, `376.55 tok/s` `short_qa` `loopy:auto`, and `1,217.04 tok/s` `batch16` with `32/32` parity.
+- **Apple M1 Max** in [bench/results/comparison.md](bench/results/comparison.md): `81.07 tok/s` `tg128`, `1.16x`, `84.32 tok/s` `short_qa` decode at `0.55 GB` peak host RSS vs `10.78 GB` for llama.cpp, `147.88 tok/s` `batch8`, `1.58x` with `24/24` parity, and prefill at `0.61x` to `0.70x` of llama.cpp.
+- **RTX 5090** in [bench/results/comparison_5090.md](bench/results/comparison_5090.md): `368.10 tok/s` `tg128`, `1.17x`, `376.55 tok/s` `short_qa` `loopy:auto`, `1,217.04 tok/s` `batch16`, `2.05x` with `32/32` parity, and prefill at `0.50x` to `0.72x` of llama.cpp.
 
 ### Qwen4-35B-A3B IQ2_XS on a Mac mini (M4 Pro VM, 16 GB)
 
@@ -135,6 +174,7 @@ node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js && nod
 # NVIDIA CUDA hosts
 python3 scripts/pdl_sass_scan.py target/release/build/loopy-cuda-*/out --arch sm_120 --suspects
 cargo test --release -p loopy-engine --test qwen4_cuda_tests -- --test-threads=1
+cargo test --release -p loopy-engine --test inkling2_cuda_tests --test inkling2_attn_cuda_tests --test inkling2_prefill_cuda_tests --test inkling2_dspark_cuda_tests --test inkling2_batch_cuda_tests -- --test-threads=1
 ```
 
 ## License

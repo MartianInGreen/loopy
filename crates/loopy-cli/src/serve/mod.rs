@@ -19,13 +19,19 @@ use axum::Router;
 use clap::Args;
 use loopy_core::ModelArch;
 #[cfg(not(target_os = "macos"))]
-use loopy_engine::{BatchQwen4Engine, CudaQwen4Engine, Device, EngineConfig, Qwen4Weights};
+use loopy_engine::{
+    warmup_dspark, BatchInkling2Engine, BatchQwen4Engine, CudaDSparkDrafter, CudaInkling2Engine,
+    CudaQwen4Engine, DSparkCudaOptions, Device, EngineConfig, Inkling2Weights, Qwen4Weights,
+    INKLING2_MAX_BATCH_SEQS,
+};
 use loopy_engine::{BatchEngineConfig, BatchGemma4Engine, MAX_BATCH_SEQS};
+#[cfg(not(target_os = "macos"))]
+use loopy_gguf::GgufFile;
 use loopy_gguf::{ReasoningEffort, Tokenizer};
 use tokio::sync::Mutex;
 
 #[cfg(not(target_os = "macos"))]
-use crate::common::resolve_spec_mode_for_arch;
+use crate::common::{resolve_inkling2_repack, resolve_spec_mode_for_arch};
 use crate::common::{
     detect_model_arch, open_weights, resolve_spec_mode, LoadedRuntime, RuntimeOpts,
 };
@@ -34,7 +40,7 @@ use crate::SpecArg;
 
 use self::engine_pool::{spawn_gemma_batch_worker, ServeBackend, ServerMetrics};
 #[cfg(not(target_os = "macos"))]
-use self::engine_pool::spawn_qwen4_hybrid_worker;
+use self::engine_pool::{spawn_inkling2_hybrid_worker, spawn_qwen4_hybrid_worker};
 
 /// Start a self-hosted OpenAI- and Anthropic-compatible HTTP server with built-in Web UI.
 #[derive(Debug, Args)]
@@ -376,14 +382,100 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         .map(|s| s.to_string());
 
     let arch = detect_model_arch(&model_path)?;
-    if arch == ModelArch::Inkling2 {
-        anyhow::bail!(crate::common::INKLING2_METAL_WIP_MSG);
-    }
     let metrics = Arc::new(ServerMetrics::new());
 
     let (tokenizer, backend, max_batch, spec_name): (Arc<Tokenizer>, ServeBackend, usize, String) =
         match arch {
-            ModelArch::Inkling2 => unreachable!("Inkling 2 is rejected above"),
+            ModelArch::Inkling2 => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let repack_mode = resolve_inkling2_repack(&args.runtime_opts);
+                    let device = Device::system_default()?;
+                    let weights = Arc::new(Inkling2Weights::load_from_gguf_with_repack(
+                        device,
+                        &model_path,
+                        repack_mode,
+                    )?);
+                    let tokenizer = Arc::new(Tokenizer::from_gguf(weights.gguf())?);
+                    let mut single_engine = CudaInkling2Engine::new(
+                        Arc::clone(&weights),
+                        EngineConfig {
+                            fp16_acc: args.fp16_acc,
+                            profile: false,
+                            ..EngineConfig::default()
+                        },
+                    )?;
+                    single_engine.warmup()?;
+                    let dspark = match args.assistant.as_deref() {
+                        Some(path) => {
+                            let gguf = Arc::new(GgufFile::open(path)?);
+                            let dopts = DSparkCudaOptions::for_engine(
+                                &single_engine,
+                                args.runtime_opts.draft_shortlist_or(0),
+                            );
+                            let mut drafter = CudaDSparkDrafter::load(&single_engine, gguf, &dopts)?;
+                            warmup_dspark(&mut single_engine, &mut drafter)?;
+                            Some(drafter)
+                        }
+                        None => None,
+                    };
+                    let (spec_mode, draft_len) = resolve_spec_mode_for_arch(
+                        ModelArch::Inkling2,
+                        args.spec,
+                        args.draft_len,
+                        dspark.is_some(),
+                    )?;
+                    let req_parallel = args
+                        .parallel
+                        .unwrap_or(if dspark.is_some() { 1 } else { 8 })
+                        .clamp(1, INKLING2_MAX_BATCH_SEQS);
+                    let batch_engine = if req_parallel > 1 {
+                        let mut be = BatchInkling2Engine::from_weights(
+                            Arc::clone(&weights),
+                            BatchEngineConfig {
+                                max_batch: req_parallel,
+                                initial_full_kv_capacity: 2048.min(args.ctx_size.max(256)),
+                                fp16_acc: args.fp16_acc,
+                                ..BatchEngineConfig::default()
+                            },
+                        )?;
+                        be.warmup()?;
+                        Some(be)
+                    } else {
+                        None
+                    };
+                    let eff_batch = batch_engine
+                        .as_ref()
+                        .map(|b| b.max_batch())
+                        .unwrap_or(1);
+                    let spec_label = if eff_batch > 1 {
+                        format!("{}+batch", spec_mode.name())
+                    } else {
+                        spec_mode.name().to_string()
+                    };
+                    let tx = spawn_inkling2_hybrid_worker(
+                        single_engine,
+                        dspark,
+                        batch_engine,
+                        Arc::clone(&tokenizer),
+                        spec_mode,
+                        draft_len,
+                        args.runtime_opts.clone(),
+                        Arc::clone(&metrics),
+                    );
+                    (
+                        tokenizer,
+                        ServeBackend::Inkling2Hybrid { tx },
+                        eff_batch,
+                        spec_label,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = &metrics;
+                    anyhow::bail!(crate::common::INKLING2_METAL_WIP_MSG);
+                }
+            }
             ModelArch::Qwen4 => {
                 #[cfg(not(target_os = "macos"))]
                 {

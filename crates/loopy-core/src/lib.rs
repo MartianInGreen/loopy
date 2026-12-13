@@ -20,7 +20,8 @@ pub use cpu_ref::{AssistantStepOutput, CpuGemma4Assistant, CpuGemma4Model, Forwa
 pub use dspark_config::DSparkConfig;
 pub use dspark_cpu_ref::{
     generate_greedy_dspark, generate_greedy_dspark_with, CpuDSparkDrafter, CpuDSparkState,
-    DSparkDraft, DSparkPolicy, DSparkPolicyConfig, DSparkSpecStats, DSPARK_DEFAULT_GATE,
+    DSparkDraft, DSparkPolicy, DSparkPolicyConfig, DSparkSpecStats, DSPARK_DEFAULT_FIRST_GATE,
+    DSPARK_DEFAULT_GATE,
 };
 pub use error::{CoreError, Result};
 pub use inkling2_config::{

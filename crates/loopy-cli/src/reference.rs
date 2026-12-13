@@ -334,11 +334,11 @@ pub fn execute(mut args: ReferenceArgs) -> anyhow::Result<()> {
                 args.device == RefDevice::Cpu,
                 "the Inkling 2 reference runs on the CPU only (no --device gpu yet)"
             );
-            if args.out == PathBuf::from(DEFAULT_QWEN4_OUT) {
+            if args.out == std::path::Path::new(DEFAULT_QWEN4_OUT) {
                 args.out = PathBuf::from(DEFAULT_INKLING2_OUT);
             }
-            if args.prompts_json == PathBuf::from(DEFAULT_QWEN4_PROMPTS)
-                && PathBuf::from(DEFAULT_INKLING2_PROMPTS).exists()
+            if args.prompts_json == std::path::Path::new(DEFAULT_QWEN4_PROMPTS)
+                && std::path::Path::new(DEFAULT_INKLING2_PROMPTS).exists()
             {
                 args.prompts_json = PathBuf::from(DEFAULT_INKLING2_PROMPTS);
             }

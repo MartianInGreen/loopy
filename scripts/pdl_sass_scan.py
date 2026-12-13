@@ -40,6 +40,13 @@ WEIGHT_RE = re.compile(
     r"|body\(b\)|qwen4_moe_dot_row_warp|qwen4_dot2_q8_row_warp|halfwarp|apply_qwen4_partial_imrope"
     r"|sc_dm|scdm|qwen4_ldg256|kQwen4ImropeInvFreq1e7|qwen4_moe_down_routed_px_acc|qwen4_moe_down_routed_t2_px_acc|qwen4_moe_gate_up_q4_k_nb8_ldg256|qwen4_moe_down_q4_k_direct_ldg256|qwen4_moe_gate_up_q4_k_nb8_direct_ldg256"
     r"|q4_qs\[|q5_qs\[|q5_qh\[|q8_wq\[|sh_sc\[|sh_w2\["
+    # Inkling 2 kernels route every weight and constant-table load through ink2_ldw / pf_ldw.
+    r"|ink2_ldw|pf_ldw|ink2_unit_load|ink2_row_acc|ink2_embed_val|pf_embed_val|bgemm_body|ink2_topk_cta"
+    # Decode units: ink2_unit_raw and ink2_rows_acc load weight units, ink2_row_f and ink2_ctrl_w
+    # F32 or BF16 matrix rows, and the mix helpers only take the column query and gamma by NC.
+    r"|ink2_unit_raw|ink2_rows_acc|ink2_row_f\(|ink2_ctrl_w\(|ink2_mix_prep\(|ink2_mix_col_body\b"
+    # DSpark drafter helpers only load immutable drafter weights and trig tables through __ldg.
+    r"|ds_ldw|ds_elem|ds_row_dot|ds_unit_load|ds_rope_pair"
 )
 
 
@@ -50,15 +57,15 @@ def main():
     objdir = sys.argv[1]
     summary = "--summary" in sys.argv
     suspects = "--suspects" in sys.argv
-    arch_filter = None
+    arch_filters = None
     if "--arch" in sys.argv:
         idx = sys.argv.index("--arch")
         if idx + 1 >= len(sys.argv):
             print("Missing value for --arch", file=sys.stderr)
             sys.exit(2)
         raw_arch = sys.argv[idx + 1].strip()
-        arch = raw_arch if raw_arch.startswith("sm_") else (f"sm_{raw_arch}" if raw_arch.isdigit() else raw_arch)
-        arch_filter = f".{arch}.cubin"
+        arch = raw_arch if raw_arch.startswith("sm_") else (f"sm_{raw_arch}" if raw_arch.rstrip("a").isdigit() else raw_arch)
+        arch_filters = (f".{arch}.cubin",) if arch.endswith("a") else (f".{arch}.cubin", f".{arch}a.cubin")
     nvd = os.environ.get("NVDISASM", "nvdisasm")
     tmp = tempfile.mkdtemp()
     src_cache = {}
@@ -81,7 +88,7 @@ def main():
         subprocess.run(["cuobjdump", "-xelf", "all", os.path.abspath(obj)], cwd=d, capture_output=True)
         for cubin in sorted(glob.glob(os.path.join(d, "*.cubin"))):
             cubin_name = os.path.basename(cubin)
-            if arch_filter and not cubin_name.endswith(arch_filter):
+            if arch_filters and not any(cubin_name.endswith(sfx) for sfx in arch_filters):
                 continue
             out = subprocess.run([nvd, "-gi", cubin], capture_output=True, text=True).stdout
             funcs = collections.OrderedDict()

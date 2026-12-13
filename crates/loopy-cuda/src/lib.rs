@@ -1,4 +1,7 @@
 pub mod error;
+pub mod inkling2_attn;
+pub mod inkling2_layout;
+pub mod inkling2_prefill_host;
 pub mod mmap_advice;
 pub mod pack;
 
@@ -10,6 +13,16 @@ pub mod device;
 pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod graph;
+#[cfg(feature = "cuda")]
+pub mod inkling2;
+#[cfg(feature = "cuda")]
+pub mod inkling2_batch;
+#[cfg(feature = "cuda")]
+pub mod inkling2_dspark;
+#[cfg(feature = "cuda")]
+pub mod inkling2_mega;
+#[cfg(feature = "cuda")]
+pub mod inkling2_prefill;
 #[cfg(feature = "cuda")]
 pub mod kernels;
 #[cfg(feature = "cuda")]
