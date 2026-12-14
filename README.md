@@ -1,5 +1,10 @@
 # loopy
 
+[![CI](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml/badge.svg)](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/v/release/itsthecsguy/loopy?label=version)](https://github.com/itsthecsguy/loopy/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
+
 Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GGUF models with zero-copy mmap weight loading, speculative decoding, continuous batching, OpenAI and Anthropic HTTP APIs, and an embedded Web UI.
 
 ## Supported models and benchmark gains
@@ -24,7 +29,7 @@ Rows marked "separate run" come from standalone runs on 2026-12-13 whose raw out
 
 ## Quickstart
 
-Requires Rust 1.88 or newer, plus CUDA Toolkit 12.8+ on Linux NVIDIA hosts or Xcode Command Line Tools on Apple Silicon.
+Prebuilt macOS Apple Silicon and Linux CUDA 12.8 tarballs with SHA-256 checksums live on [GitHub Releases](https://github.com/itsthecsguy/loopy/releases). Building from source requires Rust 1.88 or newer, plus CUDA Toolkit 12.8+ on Linux NVIDIA hosts or Xcode Command Line Tools on Apple Silicon.
 
 ```sh
 cargo build --release -p loopy-cli
@@ -38,7 +43,7 @@ cargo build --release -p loopy-cli
 ./target/release/loopy serve qwen4-35b
 ```
 
-Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging Face repos. `loopy serve` binds `127.0.0.1` by default. If you bind any other address with `--host`, set `--api-key` or `LOOPY_API_KEY`. Without a key the server prints a warning at startup and still starts. It sends no CORS headers unless you pass `--cors-origin`. For Qwen4 and Inkling 2 Mini on CUDA, `loopy serve` uses the single-user speculative engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
+Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging Face repos. Built-in `loopy pull` aliases resolve to pinned Hugging Face commit revisions and verify byte counts, the 4-byte `GGUF` header, and SHA-256 digests after download, with `--sha256` for custom URLs and `--no-verify` to opt out. `loopy serve` binds `127.0.0.1` by default. If you bind any other address with `--host`, set `--api-key` or `LOOPY_API_KEY`. Without a key the server prints a warning at startup and still starts. It sends no CORS headers unless you pass `--cors-origin`. For Qwen4 and Inkling 2 Mini on CUDA, `loopy serve` uses the single-user speculative engine at concurrency 1 and switches to continuous batching via `--parallel N` at concurrency 2+.
 
 ![loopy embedded Web UI](docs/web_ui.png)
 

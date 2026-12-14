@@ -4,50 +4,40 @@ All notable changes to loopy live in this file.
 
 ## [Unreleased]
 
-### Added
-
-- Inkling 2 Mini (`inkling2_loop`) on CUDA, with NVFP4 decode and prefill kernels for `sm_120a` and a batched engine for up to 128 concurrent sequences.
-- Inkling 2 Mini on Apple Silicon Metal.
-- Qwen4-35B-A3B on Apple Silicon Metal, with built-in MTP speculative decoding and batching.
-- DSpark drafting for Inkling 2 Mini on CUDA and Metal through `--spec mtp --assistant <dspark.gguf>`.
-- `--kv-offload` for single-stream Qwen4 on Metal. It keeps the attention K/V cache out of GPU memory so a long context does not have to fit beside the weights.
-- `--repack` for Inkling 2 Mini on CUDA. It converts `Q8_0` matrices to `NVFP4` at load and is off by default.
-- Gemma 4 IQ-quant GGUF files on Metal.
-- `scripts/inkling2_base_mlx`, which builds a 3-bit MLX model of Inkling 2 Mini Base for a 16 GB Mac and runs it with custom Metal kernels.
-- `loopy pull` aliases `inkling2-mini` and `inkling2-mini-dspark`.
-
-### Security
-
-- `loopy serve` has no default `--cors-origin` and sends no CORS headers unless you set the flag. The old default was `*`.
-- `loopy serve` prints a warning at startup when it binds a non-loopback address with no API key. It still starts.
-- `docker-compose.yml` publishes the port on `127.0.0.1` unless you set `LOOPY_PUBLISH_ADDR`.
-- The GGUF parser checks the counts and offsets it reads against the file size before it allocates.
-- The GGUF parser stops array nesting at depth 16, so a crafted file cannot overflow the stack.
-- The tokenizer finds special tokens in one pass. A 256 KiB request used to take 82 s to tokenize. Token output is unchanged.
-- Gemma 4 files fail to load when `expert_used_count` is 0, above `expert_count`, or above the kernel's slot count.
-- `loopy pull` pins built-in aliases to immutable Hugging Face commit revisions and verifies SHA-256 digests after download, with `--sha256` for custom URLs and `--no-verify` to opt out.
-- `loopy pull` sends `HF_TOKEN` only to `https://huggingface.co` and its subdomains, and passes it to `curl` on stdin.
-- Inkling 2 Metal and Qwen4 CUDA engines enforce MoE expert count and top-k bounds against kernel array limits alongside Gemma 4.
-- The pack cache fingerprint samples 64 places across the tensor data. Packs are rebuilt once on the next load, and old files in `~/.cache/loopy/packs` can be deleted.
-- A streaming client that disconnects frees its slot at once.
-- Requests with more than 16 stop sequences, or a stop sequence over 256 bytes, get a 400.
-- `scripts/dashboard.py` binds `127.0.0.1` by default, checks `Host` and `Origin`, and hides keys in process lists.
-- CI and release workflows pin actions to commit SHAs and grant write permissions per job.
-
-### Fixed
-
-- The CLI builds on Linux again. A Metal-only change had left two calls the CUDA weights type did not have.
-
-## [0.1.0] - 2026-12-08
+## [0.1.0] - 2026-12-13
 
 ### Added
 
 - Qwen4-35B-A3B `Q4_K_M` CUDA backend for NVIDIA GPUs with built-in MTP speculative decoding, PDL weight prefetching, CUDA Graphs, and continuous batching.
-- Gemma 4 `26B-A4B`, dense, edge PLE, and Gemma 3 backends on Apple Silicon Metal and CUDA, with 16 KiB aligned `.lpack` caches, SWA ring buffers, and external MTP draft heads.
+- Qwen4-35B-A3B on Apple Silicon Metal with built-in MTP speculative decoding, continuous batching, and `--kv-offload` for single-stream long context up to 153K tokens.
+- Inkling 2 Mini CUDA backend with NVFP4 decode and `sm_120a` FP4 MMA prefill kernels, batched FP8 KV cache engine up to 128 concurrent sequences, and opt-in `--repack` for `Q8_0` matrices.
+- Inkling 2 Mini on Apple Silicon Metal and `scripts/inkling2_base_mlx` for 3-bit MLX checkpoints with custom Metal kernels.
+- DSpark drafting for Inkling 2 Mini on CUDA and Metal through `--spec mtp --assistant <dspark.gguf>`.
+- Gemma 4 `26B-A4B`, dense `31B`, edge PLE, IQ-quant, and Gemma 3 backends on Apple Silicon Metal and CUDA, with 16 KiB aligned `.lpack` caches, SWA ring buffers, and external MTP draft heads.
 - Multi-architecture CUDA fatbin compilation via `LOOPY_CUDA_ARCHS` and runtime compute capability detection for pre-Hopper GPUs.
 - OpenAI and Anthropic HTTP server at `loopy serve` supporting `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/models`, `/v1/status`, `/metrics`, `/health`, and `/ready`.
-- Hybrid Qwen4 server scheduler switching between MTP single-user decode at concurrency 1 and continuous batching with greedy CUDA Graphs or per-slot logit sampling with `presence_penalty`, `frequency_penalty`, and `repetition_penalty`.
-- Canonical Qwen4 and Gemma 4 tool calling (`tools`, `tool_choice`, `tool_calls`, `role: tool`) and reasoning separation (`reasoning_effort`, `reasoning_content`, Anthropic `thinking` blocks).
+- Hybrid Qwen4 and Inkling 2 server schedulers switching between speculative single-user decode at concurrency 1 and continuous batching at concurrency 2+ via `--parallel N`, with `presence_penalty`, `frequency_penalty`, and `repetition_penalty`.
+- Canonical Qwen4 and Gemma 4 tool calling and reasoning separation across OpenAI `reasoning_content` and Anthropic `thinking` blocks.
 - Single-binary Web UI served at `/` with chat threads, thinking toggle, sampler controls, live speed telemetry, SDK snippets, and server status monitoring.
-- CLI subcommands `pull`, `models`, `serve`, `run`, `inspect`, `pack`, `bench`, `compare`, and `reference`.
-- Multi-stage CUDA 12.8 `Dockerfile`, `docker-compose.yml`, GitHub Actions CI, and dual MIT / Apache-2.0 licensing.
+- CLI subcommands `pull`, `models`, `serve`, `run`, `inspect`, `pack`, `bench`, `compare`, and `reference`, including `inkling2-mini` and `inkling2-mini-dspark` aliases.
+- Multi-stage CUDA 12.8 `Dockerfile`, `docker-compose.yml`, GitHub Actions CI, release workflows, and dual MIT / Apache-2.0 licensing.
+
+### Security
+
+- `loopy serve` sends no CORS headers by default unless `--cors-origin` is set, and warns at startup when binding a non-loopback address without an API key.
+- `docker-compose.yml` publishes on `127.0.0.1` unless `LOOPY_PUBLISH_ADDR` is set.
+- `loopy pull` pins built-in aliases to immutable Hugging Face commit revisions and verifies byte counts, the 4-byte `GGUF` magic header, and SHA-256 digests, with `--sha256` for custom URLs and `--no-verify` to opt out.
+- `loopy pull` sends `HF_TOKEN` only to `https://huggingface.co` and its subdomains and passes it to `curl` on stdin.
+- The GGUF parser validates counts and offsets against file size before allocating and caps nested array depth at 16, while tokenization runs in linear time for special tokens.
+- Gemma 4, Inkling 2 Metal, and Qwen4 CUDA engines reject models whose MoE expert count or active top-k count exceeds kernel limits.
+- The pack cache fingerprint samples 64 regions across tensor data; old caches in `~/.cache/loopy/packs` rebuild once on load.
+- HTTP streaming drops free server slots promptly, and requests with more than 16 stop sequences or any stop sequence over 256 bytes return 400.
+- `scripts/dashboard.py` binds `127.0.0.1` by default, checks `Host` and `Origin`, and avoids exposing keys in process arguments.
+- CI and release workflows pin third-party GitHub Actions to commit SHAs and scope write permissions to individual release jobs.
+
+### Fixed
+
+- Rewrote Metal `q4o_ple_fusion` to use 256 threads per threadgroup and match Apple Silicon hardware limits.
+- Fixed the Inkling 2 Metal DSpark verification loop so rejecting the final draft token never commits an unverified bonus token.
+- Handled paravirtual macOS VM GPU constraints for `MTLResidencySet` checks and `hcs_fused` spin-wait kernel scheduling in tests.
+- Resolved Linux CLI compilation and Rust 1.100 Clippy compatibility across the workspace while keeping MSRV `1.88`.
