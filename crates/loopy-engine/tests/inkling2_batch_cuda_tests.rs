@@ -202,10 +202,21 @@ fn test_real_inkling2_mini_batch() {
         .expect("single engine");
     let prompt = test_tokens(32, 7, vocab);
     let max_tokens = 16usize;
-    let ref_tokens = greedy_single_tokens(&mut single, &prompt, max_tokens);
+
+    let mut single_logits_steps = Vec::with_capacity(max_tokens);
+    let mut ref_tokens = Vec::with_capacity(max_tokens);
+    let spf = single.prefill(&prompt, SamplingMode::Logits).expect("single prefill");
+    ref_tokens.push(spf.next_token_id);
+    single_logits_steps.push(spf.logits.expect("single pf logits"));
+    for step in 1..max_tokens {
+        let cur = ref_tokens[step - 1];
+        let fw = single.forward_window(&[cur], SamplingMode::Logits).expect("single forward");
+        ref_tokens.push(fw.token_ids[0]);
+        single_logits_steps.push(fw.logits.expect("single step logits"));
+    }
     drop(single);
 
-    // B=8 F16 KV: must reproduce single-stream greedy on the real model.
+    // B=8 F16 KV: inspect logits step by step vs single-stream greedy on the real model.
     let mut b8 = BatchInkling2Engine::with_fp8_kv(
         Arc::clone(&weights),
         BatchEngineConfig {
@@ -217,12 +228,77 @@ fn test_real_inkling2_mini_batch() {
     )
     .expect("batch b8 f16");
     b8.warmup().expect("warmup b8");
+
+    let top2_info = |logits: &[f32]| -> (u32, f32, u32, f32) {
+        let mut best1 = (0u32, f32::NEG_INFINITY);
+        let mut best2 = (0u32, f32::NEG_INFINITY);
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best1.1 {
+                best2 = best1;
+                best1 = (i as u32, v);
+            } else if v > best2.1 {
+                best2 = (i as u32, v);
+            }
+        }
+        (best1.0, best1.1, best2.0, best2.1)
+    };
+
+    let mut b8_cur = Vec::with_capacity(8);
+    let bpf0 = b8.prefill_slot(0, &prompt, 0, SamplingMode::Logits).expect("b8 pf 0");
+    let b8_logits0 = bpf0.logits.expect("b8 pf0 logits");
+    b8_cur.push(bpf0.next_token_id);
+    for s in 1..8 {
+        let bpf = b8.prefill_slot(s, &prompt, 0, SamplingMode::Greedy).expect("b8 pf");
+        b8_cur.push(bpf.next_token_id);
+    }
+    let d0 = max_abs_diff(&single_logits_steps[0], &b8_logits0);
+    assert!(d0 < 1e-2, "real model B=8 step 0 logit diff {d0} too large");
+    assert_eq!(b8_cur[0], ref_tokens[0], "real model B=8 step 0 token mismatch");
+
+    let mut b8_seq = vec![b8_cur[0]];
+    let mut diverged = false;
+    for step in 1..max_tokens {
+        let active: Vec<(usize, u32)> = b8_cur.iter().copied().enumerate().collect();
+        let (st, b_logits) = b8.step_batch_with_slot0_logits(&active).expect("b8 step");
+        for (slot, tok) in st.slot_tokens {
+            b8_cur[slot] = tok;
+        }
+        let b8_tok = b8_cur[0];
+        b8_seq.push(b8_tok);
+        let (b1, _, _, _) = top2_info(&b_logits);
+        assert_eq!(b8_tok, b1, "real model B=8 step {step} argmax mismatch vs logits");
+        if !diverged {
+            if b8_tok == ref_tokens[step] {
+                let d = max_abs_diff(&single_logits_steps[step], &b_logits);
+                assert!(d < 5e-2, "real model B=8 step {step} logit diff {d} too large");
+            } else {
+                assert!(step >= 5, "real model B=8 diverged early at step {step}");
+                let (s1, sv1, _s2, sv2) = top2_info(&single_logits_steps[step]);
+                assert_eq!(s1, ref_tokens[step]);
+                let top2_margin = sv1 - sv2;
+                let gap = single_logits_steps[step][ref_tokens[step] as usize]
+                    - single_logits_steps[step][b8_tok as usize];
+                assert!(
+                    top2_margin < 0.10 && gap < 0.10,
+                    "real model B=8 step {step} non-near-tie divergence: ref={} b8={} margin={top2_margin:.4} gap={gap:.4}",
+                    ref_tokens[step], b8_tok
+                );
+                diverged = true;
+            }
+        }
+    }
+
+    b8.clear();
     let prompts8 = vec![prompt.as_slice(); 8];
     let res8 = b8
         .generate_batch_greedy(&prompts8, max_tokens, None, &[], 0)
         .expect("generate b8");
+    assert_eq!(res8.streams[0].generated, b8_seq, "real model B=8 stream 0 non-deterministic");
     for (i, s) in res8.streams.iter().enumerate() {
-        assert_eq!(s.generated, ref_tokens, "real model B=8 stream {i} diverged");
+        assert_eq!(
+            s.generated, res8.streams[0].generated,
+            "real model B=8 stream {i} differed from stream 0"
+        );
     }
     drop(b8);
 

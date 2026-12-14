@@ -1,32 +1,32 @@
 # loopy vs llama.cpp Benchmark Comparison
 
-- Timestamp (UTC): `2026-12-13T22:39:29.269163+00:00`
+- Timestamp (UTC): `2026-12-14T22:28:12.896034+00:00`
 - Model: `/data/home/.cache/loopy/models/Inkling-2-Mini-NVFP4.gguf`
 - Assistant MTP model: `/data/home/.cache/loopy/models/dspark-Inkling-2-Mini-Q8_0.gguf`
 - Greedy parity reference: `live loopy:off`
 - Precision reference: `bench/results/inkling2_f32_reference.json` (Ref Parity column)
 - Interleaved rounds: `5`
 - Max generated tokens per prompt: `128`
-- Draft length: `native defaults (loopy K_max=6, suffix=4; llama.cpp 3)`
+- Draft length: `native defaults (loopy K_max=6, or 3 for MoE models with IQ-quantized experts; suffix=4; llama.cpp 3)`
 
 ## Synthetic Throughput (Median Across Interleaved Rounds)
 
 | Case | llama.cpp tok/s | loopy tok/s | Speedup | llama.cpp ms | loopy ms | loopy GB/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pp128` | N/A | 4813.50 | N/A | N/A | 26.59 | 19289.4 |
-| `pp512` | N/A | 11540.78 | N/A | N/A | 44.36 | 46247.8 |
-| `pp2048` | N/A | 17536.25 | N/A | N/A | 116.79 | 70273.2 |
-| `tg128` | N/A | 211.56 | N/A | N/A | 605.03 | 847.8 |
-| `tg256` | N/A | 210.66 | N/A | N/A | 1215.24 | 844.2 |
+| `pp128` | N/A | 5004.42 | N/A | N/A | 25.58 | 20054.5 |
+| `pp512` | N/A | 12403.57 | N/A | N/A | 41.28 | 49705.2 |
+| `pp2048` | N/A | 19955.09 | N/A | N/A | 102.63 | 79966.3 |
+| `tg128` | N/A | 227.23 | N/A | N/A | 563.29 | 910.6 |
+| `tg256` | N/A | 225.52 | N/A | N/A | 1135.14 | 903.7 |
 
 ## End-to-End Prompt Suite (Median Across Interleaved Rounds)
 
 | Prompt | Engine / Spec | Prompt Toks | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | Mean Accept | Accept Rate | Peak RSS (GB) | Greedy Parity | Ref Parity |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `short_qa` | `loopy:mtp` | 40 | 24.6 | 1629.0 | 242.42 | 2.61 | 64.7% | 18.71 | NO_REF | DIFF @52 (m 0.03, gap 0.03) near-tie |
-| `code_refactor` | `loopy:mtp` | 736 | 65.5 | 11243.9 | 236.23 | 2.60 | 61.6% | 18.71 | NO_REF | DIFF @23 (m 0.09, gap 0.09) near-tie |
-| `long_context` | `loopy:mtp` | 3055 | 221.2 | 13810.2 | 288.88 | 3.32 | 81.9% | 18.71 | NO_REF | DIFF @41 (m 0.05, gap 0.05) near-tie |
-| `story_gen` | `loopy:mtp` | 58 | 25.1 | 2313.7 | 219.42 | 2.28 | 53.6% | 18.71 | NO_REF | DIFF @9 (m 0.09, gap 0.18) near-tie |
+| `short_qa` | `loopy:mtp` | 40 | 25.8 | 1552.0 | 276.82 | 2.88 | 86.1% | 18.82 | NO_REF | DIFF @52 (m 0.03, gap 0.03) near-tie |
+| `code_refactor` | `loopy:mtp` | 736 | 57.0 | 12902.8 | 306.24 | 3.19 | 82.3% | 18.82 | NO_REF | DIFF @29 (m 0.03, gap 0.03) near-tie |
+| `long_context` | `loopy:mtp` | 3055 | 179.2 | 17051.0 | 316.57 | 3.24 | 90.2% | 18.82 | NO_REF | DIFF @65 (m 0.01, gap 0.01) near-tie |
+| `story_gen` | `loopy:mtp` | 58 | 26.1 | 2224.7 | 262.34 | 2.81 | 80.6% | 18.82 | NO_REF | DIFF @9 (m 0.09, gap 0.18) near-tie |
 
 ## Precision Reference Parity
 
@@ -37,8 +37,8 @@ Reference: `bench/results/inkling2_f32_reference.json`. Method: CpuInkling2Model
 | Prompt | Ref min margin | Ref near-ties | `loopy:mtp` |
 | --- | ---: | ---: | --- |
 | `short_qa` | 0.035 | 8 | DIFF @52 (m 0.03, gap 0.03) near-tie |
-| `code_refactor` | 0.015 | 8 | DIFF @23 (m 0.09, gap 0.09) near-tie |
-| `long_context` | 0.011 | 4 | DIFF @41 (m 0.05, gap 0.05) near-tie |
+| `code_refactor` | 0.015 | 8 | DIFF @29 (m 0.03, gap 0.03) near-tie |
+| `long_context` | 0.011 | 4 | DIFF @65 (m 0.01, gap 0.01) near-tie |
 | `story_gen` | 0.008 | 6 | DIFF @9 (m 0.09, gap 0.18) near-tie |
 
 - `loopy:mtp`: 0/4 prompts match the reference; 4 of the divergences are near-ties

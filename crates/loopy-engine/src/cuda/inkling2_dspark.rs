@@ -28,7 +28,9 @@ use loopy_core::{
     DSparkConfig, DSparkPolicy, DSparkPolicyConfig, SuffixDrafter, SuffixDrafterConfig,
     DSPARK_DEFAULT_FIRST_GATE,
 };
-use loopy_cuda::inkling2::{self as k2, Ink2Mat, INK2_FMT_F32, INK2_FMT_NVFP4, INK2_FMT_Q8_0};
+use loopy_cuda::inkling2::{
+    self as k2, Ink2Mat, INK2_FMT_BF16, INK2_FMT_F32, INK2_FMT_NVFP4, INK2_FMT_Q8_0,
+};
 use loopy_cuda::inkling2_dspark::{
     self as kd, DsArgmaxArgs, DsAttnArgs, DsBaseArgs, DsEmbedArgs, DsGemvArgs, DsJointArgs,
     DsMarkovArgs, DsMat, DsMixArgs, DsNormArgs, DsSeg, DsStep, DsStoreArgs, DS_FMT_BF16,
@@ -99,7 +101,7 @@ impl DSparkCudaOptions {
                 .unwrap_or_else(|| engine.max_context().min(DEFAULT_DSPARK_CTX)),
             debug_cols: false,
             use_graph: std::env::var("LOOPY_DSPARK_GRAPH").map_or(true, |v| v.trim() != "0"),
-            nvfp4: env_flag("LOOPY_DSPARK_NVFP4", false),
+            nvfp4: env_flag("LOOPY_DSPARK_NVFP4", true),
         }
     }
 }
@@ -366,11 +368,12 @@ fn target_mat(m: &Ink2Mat, name: &str) -> Result<DsMat> {
     let fmt = match m.fmt {
         INK2_FMT_Q8_0 => DS_FMT_Q8_0,
         INK2_FMT_NVFP4 => DS_FMT_NVFP4,
+        INK2_FMT_BF16 => DS_FMT_BF16,
         INK2_FMT_F32 => DS_FMT_F32,
         _ => {
             return Err(tensor_err(
                 name,
-                "the DSpark drafter reads the target's token_embd and output as Q8_0, NVFP4 or F32",
+                "the DSpark drafter reads the target's token_embd and output as Q8_0, NVFP4, BF16 or F32",
             ))
         }
     };
@@ -453,9 +456,12 @@ pub struct CudaDSparkDrafter {
     graphs: Vec<Option<CudaGraphExec>>,
     use_graph: bool,
     debug_cols: bool,
+    attn_splits: u32,
     inject_stream: CudaStream,
     taps_ready_ev: CudaEvent,
+    taps_consumed_ev: CudaEvent,
     inject_done_ev: CudaEvent,
+    taps_pending: bool,
     inject_pending: bool,
     vram_bytes: u64,
     _owned: Vec<Arc<CudaBuffer>>,
@@ -505,7 +511,10 @@ impl CudaDSparkDrafter {
                 "target LM head does not cover the drafter vocabulary",
             ));
         }
-        let target_out = if pack_nvfp4 && d % 64 == 0 && target_out_orig.fmt == DS_FMT_Q8_0 {
+        let target_out = if pack_nvfp4
+            && d % 64 == 0
+            && (target_out_orig.fmt == DS_FMT_Q8_0 || target_out_orig.fmt == DS_FMT_BF16)
+        {
             up.convert_to_nvfp4(target_out_orig, "dspark.target_out.nvfp4")?
         } else {
             target_out_orig
@@ -564,7 +573,7 @@ impl CudaDSparkDrafter {
         let w2_pref = if opts.debug_cols {
             w2_fmt.as_deref()
         } else {
-            w2_fmt.as_deref().or(Some("q8_0"))
+            w2_fmt.as_deref().or(Some("nvfp4"))
         };
         let joint_pref = if opts.debug_cols {
             w2_fmt.as_deref()
@@ -586,7 +595,7 @@ impl CudaDSparkDrafter {
 
         // State and scratch.
         let cap = opts.max_context.max(DS_MAX_TOK);
-        let n_splits = 32usize;
+        let n_splits = env_usize("LOOPY_DSPARK_ATTN_SPLITS").unwrap_or(16).clamp(1, 32);
         let scratch_keys = cap + DS_MAX_TOK;
         let n_base = if opts.shortlist == 0 {
             v
@@ -680,9 +689,12 @@ impl CudaDSparkDrafter {
             graphs: (0..DS_MAX_TOK).map(|_| None).collect(),
             use_graph: opts.use_graph,
             debug_cols: opts.debug_cols,
+            attn_splits: n_splits as u32,
             inject_stream: CudaStream::new()?,
             taps_ready_ev: CudaEvent::new()?,
+            taps_consumed_ev: CudaEvent::new()?,
             inject_done_ev: CudaEvent::new()?,
+            taps_pending: false,
             inject_pending: false,
             vram_bytes,
             _owned: owned,
@@ -729,6 +741,7 @@ impl CudaDSparkDrafter {
     pub fn reset(&mut self) {
         if self.inject_pending {
             let _ = self.inject_stream.synchronize();
+            self.taps_pending = false;
             self.inject_pending = false;
         }
         self.n_ctx = 0;
@@ -808,7 +821,19 @@ impl CudaDSparkDrafter {
         self.inject_stream.wait_event(&self.taps_ready_ev)?;
         self.inject_on(None, taps, pos0, n_tok)?;
         self.inject_done_ev.record(&self.inject_stream)?;
+        self.taps_pending = true;
         self.inject_pending = true;
+        Ok(())
+    }
+
+    /// Makes `engine_stream` wait only until the async injection has finished reading `taps`,
+    /// letting target verify overlap with drafter KV projection and store when drafts come from
+    /// suffix matching or `k == 0`.
+    pub fn wait_async_taps(&mut self, engine_stream: &CudaStream) -> Result<()> {
+        if self.taps_pending {
+            engine_stream.wait_event(&self.taps_consumed_ev)?;
+            self.taps_pending = false;
+        }
         Ok(())
     }
 
@@ -816,6 +841,7 @@ impl CudaDSparkDrafter {
     pub fn wait_async_inject(&mut self, engine_stream: &CudaStream) -> Result<()> {
         if self.inject_pending {
             engine_stream.wait_event(&self.inject_done_ev)?;
+            self.taps_pending = false;
             self.inject_pending = false;
         }
         Ok(())
@@ -866,6 +892,9 @@ impl CudaDSparkDrafter {
         mix.gamma[nl] = self.markov_ctx_norm;
         mix.out[nl] = b.mix_out[nl];
         kd::ctx_mix(s, &mix)?;
+        if stream.is_none() {
+            self.taps_consumed_ev.record(s)?;
+        }
 
         let kv_dim = cfg.kv_dim() as u32;
         let mut g = DsGemvArgs {
@@ -945,19 +974,21 @@ impl CudaDSparkDrafter {
         let q_dim = cfg.q_dim() as u32;
         let kv_dim = cfg.kv_dim() as u32;
         for (l, lw) in self.layers.iter().enumerate() {
-            // x stays the residual stream. nn = rms(x) * attn_norm.
-            kd::norm(
-                stream,
-                &DsNormArgs {
-                    a: b.x,
-                    gamma: lw.attn_norm,
-                    out: b.nn,
-                    n_tok: len,
-                    d,
-                    eps,
-                    ..DsNormArgs::default()
-                },
-            )?;
+            // Layer l > 0 receives b.nn already normalized by layer l - 1's fused residual-add norm.
+            if l == 0 {
+                kd::norm(
+                    stream,
+                    &DsNormArgs {
+                        a: b.x,
+                        gamma: lw.attn_norm,
+                        out: b.nn,
+                        n_tok: len,
+                        d,
+                        eps,
+                        ..DsNormArgs::default()
+                    },
+                )?;
+            }
             let mut g = DsGemvArgs {
                 n_seg: 3,
                 n_tok: len,
@@ -1005,7 +1036,7 @@ impl CudaDSparkDrafter {
                     head_dim: cfg.head_dim as u32,
                     rope_dim: cfg.rope_dim as u32,
                     window: lw.window,
-                    scratch_keys: 32,
+                    scratch_keys: self.attn_splits,
                     eps,
                     scale: cfg.attn_scale,
                     theta: cfg.rope_theta,
@@ -1269,17 +1300,24 @@ pub fn dspark_policy_from_env(cfg: &DSparkConfig) -> DSparkPolicy {
     dspark_policy_from_env_with(cfg, None)
 }
 
+fn env_use_legacy_gate() -> bool {
+    std::env::var("LOOPY_DSPARK_GATE_MODE")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("legacy"))
+}
+
 /// Same as `dspark_policy_from_env`, with an explicit CLI `--draft-len` override when present.
 pub fn dspark_policy_from_env_with(cfg: &DSparkConfig, cli_max_draft: Option<usize>) -> DSparkPolicy {
+    let legacy = env_use_legacy_gate();
+    let default_first_gate = if legacy { DSPARK_DEFAULT_FIRST_GATE } else { 0.0 };
     let p = DSparkPolicyConfig {
         min_draft: env_usize("LOOPY_DSPARK_MIN").unwrap_or(1),
         max_draft: cli_max_draft
             .or_else(|| env_usize("LOOPY_DSPARK_MAX"))
-            .unwrap_or(3),
+            .unwrap_or(6),
         gate: env_f32("LOOPY_DSPARK_GATE").unwrap_or(0.25),
-        first_gate: env_f32("LOOPY_DSPARK_FIRST_GATE").unwrap_or(DSPARK_DEFAULT_FIRST_GATE),
+        first_gate: env_f32("LOOPY_DSPARK_FIRST_GATE").unwrap_or(default_first_gate),
         ema_alpha: 0.25,
-        headroom: 1,
+        headroom: env_usize("LOOPY_DSPARK_HEADROOM").unwrap_or(2),
     };
     DSparkPolicy::new(p, cfg.max_draft().min(DS_MAX_TOK - 1))
 }
@@ -1464,11 +1502,17 @@ where
     }
 
     let async_inject = env_flag("LOOPY_DSPARK_ASYNC_INJECT", true);
+    let legacy_gate = env_use_legacy_gate();
+    let timing_model = loopy_core::dspark_cpu_ref::DSparkTimingModel {
+        draft_cost: env_f32("LOOPY_DSPARK_DRAFT_COST").unwrap_or(0.0),
+        verify_base: env_f32("LOOPY_DSPARK_VERIFY_BASE").unwrap_or(1.35),
+        verify_per_tok: env_f32("LOOPY_DSPARK_VERIFY_PER_TOK").unwrap_or(0.50),
+    };
     let mut suffix = env_flag("LOOPY_DSPARK_SUFFIX", false).then(|| {
         let mut s = SuffixDrafter::new(SuffixDrafterConfig {
             max_draft_len: policy.config().max_draft.max(1),
-            min_match_len: 2,
-            max_match_len: 4,
+            min_match_len: 3,
+            max_match_len: 6,
             max_history: 16_384,
         });
         s.push_slice(prompt_tokens);
@@ -1503,11 +1547,16 @@ where
                 let td = Instant::now();
                 let (toks, conf) = drafter.draft(engine.dspark_stream(), cur_tok, k)?;
                 run_stats.draft_ms += td.elapsed().as_secs_f64() * 1000.0;
-                let keep = policy.gate(&conf);
+                let keep = if legacy_gate {
+                    policy.gate(&conf)
+                } else {
+                    policy.gate_expected_throughput(&conf, &timing_model)
+                };
                 if keep == 0
                     && !conf.is_empty()
-                    && policy.config().first_gate > 0.0
-                    && conf[0] < policy.config().first_gate
+                    && (!legacy_gate
+                        || (policy.config().first_gate > 0.0
+                            && conf[0] < policy.config().first_gate))
                 {
                     run_stats.first_gated += 1;
                 }
@@ -1522,7 +1571,7 @@ where
         let mut window = Vec::with_capacity(1 + draft.len());
         window.push(cur_tok);
         window.extend_from_slice(&draft);
-        drafter.wait_async_inject(engine.dspark_stream())?;
+        drafter.wait_async_taps(engine.dspark_stream())?;
         let verify_start = engine.seq_len();
         let tv = Instant::now();
         let out = engine.forward_verify_with_replay(&window, SamplingMode::Greedy)?;

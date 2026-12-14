@@ -881,6 +881,28 @@ impl Default for DSparkPolicyConfig {
     }
 }
 
+/// Expected-throughput cost model for DSpark verification steps, normalized to a plain
+/// single-token target decode step (`1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DSparkTimingModel {
+    /// Relative cost of one drafter forward pass compared with a plain single-token step (`1.0`).
+    pub draft_cost: f32,
+    /// Fixed relative cost of entering a verify step compared with a plain single-token step.
+    pub verify_base: f32,
+    /// Marginal relative cost per verified draft token.
+    pub verify_per_tok: f32,
+}
+
+impl Default for DSparkTimingModel {
+    fn default() -> Self {
+        Self {
+            draft_cost: 0.0,
+            verify_base: 1.35,
+            verify_per_tok: 0.50,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DSparkPolicy {
     cfg: DSparkPolicyConfig,
@@ -952,6 +974,39 @@ impl DSparkPolicy {
         confidence.len()
     }
 
+    /// Picks the prefix length `m` in `0..=confidence.len()` maximizing expected accepted
+    /// throughput `(1 + sum_{j=1..=m} prod_{t<j} conf[t]) / cost(m)` under `timing`.
+    pub fn gate_expected_throughput(&self, confidence: &[f32], timing: &DSparkTimingModel) -> usize {
+        if confidence.is_empty() {
+            return 0;
+        }
+        if self.cfg.first_gate > 0.0 && confidence[0] < self.cfg.first_gate {
+            return 0;
+        }
+        if self.cfg.gate <= 0.0 {
+            return confidence.len();
+        }
+        let draft = timing.draft_cost.max(0.0);
+        let mut best_m = 0usize;
+        let mut best_tps = 1.0f32 / (draft + 1.0f32);
+        let mut expected_toks = 1.0f32;
+        let mut cum_p = 1.0f32;
+        let base = timing.verify_base.max(0.1);
+        let per = timing.verify_per_tok.max(0.01);
+        for (i, &c) in confidence.iter().enumerate() {
+            cum_p *= c.clamp(0.0, 1.0);
+            expected_toks += cum_p;
+            let m = i + 1;
+            let cost = draft + base + per * (m as f32);
+            let tps = expected_toks / cost;
+            if tps > best_tps {
+                best_tps = tps;
+                best_m = m;
+            }
+        }
+        best_m
+    }
+
     /// Records one verify step: `verified` drafts went to the target, `accepted` matched.
     pub fn observe(&mut self, verified: usize, accepted: usize) {
         let _ = verified;
@@ -1014,5 +1069,29 @@ mod policy_tests {
         );
         assert_eq!(first_gated.gate(&[0.50, 0.99]), 0);
         assert_eq!(first_gated.gate(&[0.60, 0.99]), 2);
+    }
+
+    #[test]
+    fn expected_throughput_gate_scales_with_confidence() {
+        let p = DSparkPolicy::new(DSparkPolicyConfig::default(), 7);
+        let t = DSparkTimingModel::default();
+        assert_eq!(p.gate_expected_throughput(&[], &t), 0);
+        // Low first-draft probability falls below plain step throughput.
+        assert_eq!(p.gate_expected_throughput(&[0.10, 0.95, 0.95], &t), 0);
+        // High streak accepts prefixes while marginal gain outweighs verify_per_tok.
+        assert_eq!(
+            p.gate_expected_throughput(&[0.95, 0.90, 0.85, 0.70, 0.50, 0.30], &t),
+            3
+        );
+        // Below single-draft breakeven (~0.85) skips verification; above it verifies 1 draft.
+        assert_eq!(p.gate_expected_throughput(&[0.70, 0.10], &t), 0);
+        assert_eq!(p.gate_expected_throughput(&[0.90, 0.10], &t), 1);
+        // Non-zero draft_cost lowers the baseline plain-step rate 1 / (1 + draft_cost), so a
+        // slightly lower first-draft confidence can pay off once drafting is already paid for.
+        let with_draft = DSparkTimingModel {
+            draft_cost: 0.25,
+            ..t
+        };
+        assert_eq!(p.gate_expected_throughput(&[0.70, 0.10], &with_draft), 1);
     }
 }

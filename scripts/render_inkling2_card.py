@@ -84,11 +84,20 @@ def load_metrics(
         else med(b16.get("loopy:batch16"), "aggregate_decode_tok_s")
     )
     b16_llama = med(b16.get("llama:np16"), "aggregate_decode_tok_s")
+    b8 = batches.get(8, {})
+    b8_loopy = med(b8.get("loopy:batch8"), "aggregate_decode_tok_s")
+    b8_llama = med(b8.get("llama:np8"), "aggregate_decode_tok_s")
     if b16_loopy is not None and b16_llama is not None:
         card3 = {
             "title": "16 users at once",
             "sub": "aggregate decode tok/s, higher is better",
             "rows": [("loopy", b16_loopy), ("llama", b16_llama)],
+        }
+    elif b8_loopy is not None and b8_llama is not None:
+        card3 = {
+            "title": "8 users at once",
+            "sub": "aggregate decode tok/s, higher is better",
+            "rows": [("loopy", b8_loopy), ("llama", b8_llama)],
         }
     else:
         card3 = {
@@ -120,10 +129,15 @@ def load_metrics(
 
     date_str = str(cmp_.get("generated_at_utc", ""))[:10]
     rounds = int(cmp_.get("rounds", 5))
+    llama_ngram = (
+        decode_mean(prompts, "llama:ngram-simple")
+        if all("llama:ngram-simple" in prompts.get(p, {}) for p in PROMPTS)
+        else None
+    )
     dspark_run = {
         "date": str(ds.get("generated_at_utc", ""))[:10],
         "rounds": int(ds.get("rounds", 0)),
-        "llama_ngram": decode_mean(prompts, "llama:ngram-simple"),
+        "llama_ngram": llama_ngram,
         "llama_plain": llama_plain,
         "overridden": loopy_mtp_override is not None,
     }
@@ -198,11 +212,15 @@ def build_html(
     if footnote is None:
         ds_run = dspark_run or {}
         if loopy_mtp is not None:
+            ngram_note = (
+                f", and its n-gram mode was slower at {round(ds_run['llama_ngram']):,} tok/s."
+                if ds_run.get("llama_ngram") is not None
+                else "."
+            )
             decode_note = (
                 f"The 1-user card is loopy with its DSpark Q8_0 drafter against llama.cpp plain decode. "
                 f"loopy decodes {round(loopy_plain):,} tok/s without the drafter. "
-                f"llama.cpp ran no drafter in this comparison, and its n-gram mode was slower "
-                f"at {round(ds_run.get('llama_ngram', 0.0)):,} tok/s."
+                f"llama.cpp ran no drafter in this comparison{ngram_note}"
             )
             if ds_run.get("overridden"):
                 ds_note = " The DSpark number was passed on the command line."

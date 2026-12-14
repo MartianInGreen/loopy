@@ -489,7 +489,20 @@ pub(crate) fn load_prompts_file(path: &Path) -> anyhow::Result<Vec<PromptEntry>>
     Ok(parsed.into_prompts())
 }
 
-fn resolve_prompts_path(explicit: Option<PathBuf>, arch: ModelArch) -> Option<PathBuf> {
+fn inkling2_has_chat_template(model_path: &Path) -> bool {
+    loopy_gguf::GgufFile::open(model_path)
+        .ok()
+        .is_some_and(|gguf| {
+            gguf.get_str("tokenizer.chat_template")
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
+fn resolve_prompts_path(
+    explicit: Option<PathBuf>,
+    arch: ModelArch,
+    model_path: &Path,
+) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p);
     }
@@ -499,6 +512,12 @@ fn resolve_prompts_path(explicit: Option<PathBuf>, arch: ModelArch) -> Option<Pa
             return Some(qwen4_path);
         }
     } else if arch == ModelArch::Inkling2 {
+        if !inkling2_has_chat_template(model_path) {
+            let base_path = PathBuf::from("bench/prompts_inkling2_base.json");
+            if base_path.exists() {
+                return Some(base_path);
+            }
+        }
         let inkling2_path = PathBuf::from("bench/prompts_inkling2.json");
         if inkling2_path.exists() {
             return Some(inkling2_path);
@@ -1820,7 +1839,9 @@ fn execute_inkling2_bench(
             spec_mode,
             auto_mtp_draft_len: draft_len,
             draft_conf: rt.runtime_opts.draft_conf,
-            draft_shortlist: rt.runtime_opts.draft_shortlist_or(0),
+            draft_shortlist: rt
+                .runtime_opts
+                .draft_shortlist_or(crate::common::DEFAULT_INKLING2_DSPARK_SHORTLIST),
             chunk_size: rt.engine.config().default_chunk_size,
             stop_token_ids: Vec::new(),
             eos_token_id: None,
@@ -2256,7 +2277,7 @@ pub fn execute(args: BenchArgs) -> anyhow::Result<()> {
     }
 
     let arch = detect_model_arch(&args.model)?;
-    let prompts_path = resolve_prompts_path(args.prompts_json.clone(), arch);
+    let prompts_path = resolve_prompts_path(args.prompts_json.clone(), arch, &args.model);
     let prompt_entries = match prompts_path {
         Some(ref path) => {
             if !path.exists() {

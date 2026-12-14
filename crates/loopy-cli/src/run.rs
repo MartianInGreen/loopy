@@ -539,11 +539,15 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = format_chat_for_arch(
-                ModelArch::Inkling2,
-                &messages,
-                ChatFormatOptions::default(),
-            );
+            let formatted = if rt.tokenizer.has_chat_template() {
+                format_chat_for_arch(
+                    ModelArch::Inkling2,
+                    &messages,
+                    ChatFormatOptions::default(),
+                )
+            } else {
+                trimmed.to_string()
+            };
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -556,7 +560,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template {
+    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {
@@ -712,11 +716,15 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = format_chat_for_arch(
-                ModelArch::Inkling2,
-                &messages,
-                ChatFormatOptions::default(),
-            );
+            let formatted = if rt.tokenizer.has_chat_template() {
+                format_chat_for_arch(
+                    ModelArch::Inkling2,
+                    &messages,
+                    ChatFormatOptions::default(),
+                )
+            } else {
+                trimmed.to_string()
+            };
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -729,7 +737,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template {
+    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {

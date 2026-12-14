@@ -437,7 +437,8 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
                             let gguf = Arc::new(GgufFile::open(path)?);
                             let dopts = DSparkCudaOptions::for_engine(
                                 &single_engine,
-                                args.runtime_opts.draft_shortlist_or(0),
+                                args.runtime_opts
+                                    .draft_shortlist_or(crate::common::DEFAULT_INKLING2_DSPARK_SHORTLIST),
                             );
                             let mut drafter = CudaDSparkDrafter::load(&single_engine, gguf, &dopts)?;
                             warmup_dspark(&mut single_engine, &mut drafter)?;

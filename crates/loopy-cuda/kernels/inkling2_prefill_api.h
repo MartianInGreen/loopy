@@ -43,12 +43,16 @@ extern "C" {
 //   INT8   q: s8 byte plane [n][k], scale: f32 [n][k / 32], symmetric per 32-element block.
 //   FP4    q: e2m1x2 [n][k / 2] in the NVFP4 v2 nibble order, scale: UE4M3 [n][k / 16].
 //          value = e2m1(code) * ue4m3(scale) * G, with G = gscale[row] or gconst.
-//   FP4X2  FP4 plus a second term (q2, scale2) that encodes the residual of the first with the
-//          same G. value = term 1 + term 2.
+//   FP4X2      FP4 plus a second term (q2, scale2) that encodes the residual of the first with
+//              the same G. value = term 1 + term 2.
+//   BF16       q: bf16 [n][k].
+//   BF16_SPLIT q: bf16 hi [n][k], q2: bf16 lo [n][k]. value = hi + lo.
 #define INK2PF_ACT_INT16 0u
 #define INK2PF_ACT_FP4 1u
 #define INK2PF_ACT_FP4X2 2u
 #define INK2PF_ACT_INT8 3u
+#define INK2PF_ACT_BF16 4u
+#define INK2PF_ACT_BF16_SPLIT 5u
 
 // Field for field the same as Ink2Mat.
 typedef struct {
@@ -125,6 +129,12 @@ typedef struct {
     uint32_t pad;
 } Ink2PfPrepArgs;
 
+typedef struct {
+    Ink2PfPrepArgs item[3];
+    uint32_t n_items;
+    uint32_t pad;
+} Ink2PfPrepMultiArgs;
+
 // One weight matrix of a dense GEMM: out[col * ldo + r] = W[r, :] . x[col, :].
 typedef struct {
     Ink2PfMat w;
@@ -143,6 +153,7 @@ typedef struct {
 #define INK2PF_MM_CURSOR1 4u // advance plan->cursor[1] instead of plan->cursor[0]
 #define INK2PF_MM_BN64 8u    // uniform persistent tile width BN=64 (default 32 when unset)
 #define INK2PF_MM_BN16 16u   // uniform persistent tile width BN=16
+#define INK2PF_MM_BN128 32u  // uniform persistent tile width BN=128
 
 // Quantized GEMM on the tensor cores (Q8_0 and NVFP4 weights).
 // Dense: seg[0 .. n_seg) share the activation `act`, columns are tokens 0 .. n_tok.
@@ -372,6 +383,7 @@ typedef struct {
 int32_t loopy_cuda_ink2pf_embed(uint64_t stream, const Ink2PfEmbedArgs* args);
 int32_t loopy_cuda_ink2pf_mix(uint64_t stream, const Ink2PfMixArgs* args);
 int32_t loopy_cuda_ink2pf_prep(uint64_t stream, const Ink2PfPrepArgs* args);
+int32_t loopy_cuda_ink2pf_prep_multi(uint64_t stream, const Ink2PfPrepMultiArgs* args);
 // INT16 planes of x [n][k] without a norm (the attention output). k must be a multiple of 32.
 int32_t loopy_cuda_ink2pf_quantize(uint64_t stream, uint64_t x, uint32_t n, uint32_t k, const Ink2PfAct* act);
 int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* args);

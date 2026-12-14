@@ -33,6 +33,8 @@ pub const INK2PF_ACT_INT16: u32 = 0;
 pub const INK2PF_ACT_FP4: u32 = 1;
 pub const INK2PF_ACT_FP4X2: u32 = 2;
 pub const INK2PF_ACT_INT8: u32 = 3;
+pub const INK2PF_ACT_BF16: u32 = 4;
+pub const INK2PF_ACT_BF16_SPLIT: u32 = 5;
 
 pub const INK2PF_PREP_INT16: u32 = 1;
 pub const INK2PF_PREP_FP4: u32 = 2;
@@ -49,6 +51,7 @@ pub const INK2PF_MM_PERSIST: u32 = 2;
 pub const INK2PF_MM_CURSOR1: u32 = 4;
 pub const INK2PF_MM_BN64: u32 = 8;
 pub const INK2PF_MM_BN16: u32 = 16;
+pub const INK2PF_MM_BN128: u32 = 32;
 
 pub const INK2PF_BEPI_STORE: u32 = 0;
 pub const INK2PF_BEPI_SPLIT: u32 = 1;
@@ -116,6 +119,14 @@ pub struct Ink2PfPrepArgs {
     pub norm: u32,
     pub flags: u32,
     pub eps: f32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ink2PfPrepMultiArgs {
+    pub item: [Ink2PfPrepArgs; 3],
+    pub n_items: u32,
     pub pad: u32,
 }
 
@@ -353,6 +364,7 @@ const _: () = {
     assert!(std::mem::size_of::<Ink2PfMixArgs>() == 848);
     assert!(std::mem::size_of::<Ink2PfAct>() == 48);
     assert!(std::mem::size_of::<Ink2PfPrepArgs>() == 168);
+    assert!(std::mem::size_of::<Ink2PfPrepMultiArgs>() == 512);
     assert!(std::mem::size_of::<Ink2PfSeg>() == 56);
     assert!(std::mem::size_of::<Ink2PfMmArgs>() == 608);
     assert!(std::mem::size_of::<Ink2PfPlan>() == 64);
@@ -370,6 +382,7 @@ extern "C" {
     fn loopy_cuda_ink2pf_embed(stream: u64, args: *const Ink2PfEmbedArgs) -> i32;
     fn loopy_cuda_ink2pf_mix(stream: u64, args: *const Ink2PfMixArgs) -> i32;
     fn loopy_cuda_ink2pf_prep(stream: u64, args: *const Ink2PfPrepArgs) -> i32;
+    fn loopy_cuda_ink2pf_prep_multi(stream: u64, args: *const Ink2PfPrepMultiArgs) -> i32;
     fn loopy_cuda_ink2pf_quantize(stream: u64, x: u64, n: u32, k: u32, act: *const Ink2PfAct) -> i32;
     fn loopy_cuda_ink2pf_mm(stream: u64, args: *const Ink2PfMmArgs) -> i32;
     fn loopy_cuda_ink2pf_bgemm(stream: u64, args: *const Ink2PfBgemmArgs) -> i32;
@@ -403,6 +416,11 @@ pub fn mix(stream: &CudaStream, args: &Ink2PfMixArgs) -> Result<()> {
 /// Norm of one or two inputs per token, written in every encoding the GEMMs of that input need.
 pub fn prep(stream: &CudaStream, args: &Ink2PfPrepArgs) -> Result<()> {
     check_cuda(unsafe { loopy_cuda_ink2pf_prep(stream.raw(), args) })
+}
+
+/// Up to three independent `Ink2PfPrepArgs` batches launched in a single 2D grid.
+pub fn prep_multi(stream: &CudaStream, args: &Ink2PfPrepMultiArgs) -> Result<()> {
+    check_cuda(unsafe { loopy_cuda_ink2pf_prep_multi(stream.raw(), args) })
 }
 
 /// INT16 planes of the f32 matrix `x` with `n` rows of `k` values, no norm.

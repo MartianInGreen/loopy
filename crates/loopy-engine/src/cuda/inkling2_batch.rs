@@ -32,12 +32,12 @@ use loopy_cuda::inkling2_batch::{
 };
 use loopy_cuda::inkling2_prefill::{
     self as pf, Ink2PfAct, Ink2PfBgemmArgs, Ink2PfMixArgs, Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPlan,
-    Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2,
-    INK2PF_ACT_INT16, INK2PF_ACT_INT8, INK2PF_BEPI_STORE, INK2PF_BM, INK2PF_EPI_ARGMAX,
-    INK2PF_EPI_SITU, INK2PF_EPI_STORE, INK2PF_FMT_BF16, INK2PF_FMT_F32, INK2PF_FMT_NVFP4,
-    INK2PF_FMT_Q8_0, INK2PF_MAX_EXPERTS, INK2PF_MAX_TOPK, INK2PF_MM_BN16, INK2PF_MM_CURSOR1,
-    INK2PF_MM_PERSIST, INK2PF_PREP_BF16, INK2PF_PREP_FP4, INK2PF_PREP_INT16, INK2PF_PREP_INT8,
-    INK2PF_SITU_ROWS,
+    Ink2PfPrepArgs, Ink2PfPrepMultiArgs, Ink2PfRouteArgs, Ink2PfSeg, INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT,
+    INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16, INK2PF_ACT_INT8, INK2PF_BEPI_STORE,
+    INK2PF_BM, INK2PF_EPI_ARGMAX, INK2PF_EPI_SITU, INK2PF_EPI_STORE, INK2PF_FMT_BF16,
+    INK2PF_FMT_F32, INK2PF_FMT_NVFP4, INK2PF_FMT_Q8_0, INK2PF_MAX_EXPERTS, INK2PF_MAX_TOPK,
+    INK2PF_MM_BN16, INK2PF_MM_CURSOR1, INK2PF_MM_PERSIST, INK2PF_PREP_BF16, INK2PF_PREP_FP4,
+    INK2PF_PREP_INT16, INK2PF_PREP_INT8, INK2PF_SITU_ROWS,
 };
 use loopy_cuda::inkling2_prefill_host::{self as host, Fp4Tier, SPLITK_PART_BYTES};
 use loopy_cuda::{
@@ -115,10 +115,8 @@ fn env_fp4_tier(hidden_size: usize, max_batch: usize) -> Fp4Tier {
         .ok()
         .and_then(|s| Fp4Tier::parse(&s))
         .unwrap_or_else(|| {
-            if pf::fp4_available() && hidden_size >= 256 && max_batch >= 32 {
+            if pf::fp4_available() && hidden_size >= 256 && max_batch >= 16 {
                 Fp4Tier::Nvfp4
-            } else if pf::fp4_available() && hidden_size >= 256 && max_batch >= 16 {
-                Fp4Tier::Nvfp4x2
             } else {
                 Fp4Tier::Int
             }
@@ -143,19 +141,45 @@ fn is_bf_mat(m: &Ink2Mat) -> bool {
     m.fmt == INK2PF_FMT_F32 || m.fmt == INK2PF_FMT_BF16
 }
 
+fn bf_act(p: BfPair) -> Ink2PfAct {
+    Ink2PfAct {
+        q: p.hi,
+        q2: p.lo,
+        kind: if p.lo != 0 {
+            INK2PF_ACT_BF16_SPLIT
+        } else {
+            INK2PF_ACT_BF16
+        },
+        ..Ink2PfAct::default()
+    }
+}
+
 fn split_bucket(n_keys: usize, n_active: usize, n_kv_heads: usize, sm_count: u32) -> u32 {
     if n_keys <= 128 {
         return 1;
     }
     static TARGET_MULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static MIN_SPLITS_LONG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let target_mult = *TARGET_MULT.get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_TARGET_MULT").unwrap_or(2).max(1));
-    let min_long = *MIN_SPLITS_LONG.get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_MIN_SPLITS").unwrap_or(1).max(1));
+    static MIN_SPLITS_LT32: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static MIN_SPLITS_GE32: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let target_mult =
+        *TARGET_MULT.get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_TARGET_MULT").unwrap_or(2).max(1));
+    let min_lt32 = *MIN_SPLITS_LT32
+        .get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_MIN_SPLITS").unwrap_or(8).max(1));
+    let min_ge32 = *MIN_SPLITS_GE32
+        .get_or_init(|| env_usize("LOOPY_INKLING2_BATCH_MIN_SPLITS").unwrap_or(4).max(1));
     let target_ctas = (sm_count as usize).max(1) * target_mult;
     let base_ctas = (n_active * n_kv_heads).max(1);
     let want = target_ctas.div_ceil(base_ctas).next_power_of_two();
     let key_cap = n_keys.div_ceil(128).next_power_of_two();
-    let min_splits = if n_keys > 1024 { min_long } else { 1 };
+    let min_splits = if n_keys > 1024 {
+        if n_active >= 32 {
+            min_ge32
+        } else {
+            min_lt32
+        }
+    } else {
+        1
+    };
     (want.max(min_splits).min(key_cap) as u32).min(INK2B_MAX_SPLITS as u32)
 }
 
@@ -179,6 +203,19 @@ struct DenseSeg {
     w: Ink2Mat,
     out: u64,
     ldo: u32,
+}
+
+struct PreparedDenseGroup {
+    x: u64,
+    gamma: u64,
+    k_dim: u32,
+    gemm_segs: Vec<DenseSeg>,
+    gemv_segs: Vec<DenseSeg>,
+    prep_args: Option<Ink2PfPrepArgs>,
+    act_q8: Ink2PfAct,
+    act_int16: Ink2PfAct,
+    fp4_buf: Option<Ink2PfAct>,
+    bf_buf: BfPair,
 }
 
 struct CacheSlot {
@@ -239,6 +276,7 @@ struct BatchBufs {
     bf_ao: BfPair,
     bf_ffn: BfPair,
     act_mid: Ink2PfAct,
+    bf_mid: BfPair,
     fp4_ffn: Ink2PfAct,
     fp4_mid: Ink2PfAct,
     bf_ctrl: BfPair,
@@ -375,6 +413,11 @@ impl BatchInkling2Engine {
         let stream = CudaStream::new()?;
         let sm_count = dev.info().sm_count.max(1) as u32;
         let fp4_tier = env_fp4_tier(cfg.hidden_size, max_batch);
+        let bf16_split = env_flag("LOOPY_INKLING2_BATCH_BF16_SPLIT", fp4_tier == Fp4Tier::Int);
+        let needs_bf_experts = weights
+            .layers
+            .iter()
+            .any(|lw| lw.gate_up.fmt == INK2PF_FMT_BF16 || lw.down.fmt == INK2PF_FMT_BF16);
         let q8_int8 = env_flag("LOOPY_INKLING2_BATCH_Q8_INT8", fp4_tier != Fp4Tier::Int);
         let dense_fp4 = env_flag("LOOPY_INKLING2_BATCH_DENSE_FP4", true);
         let moe_persist = env_flag("LOOPY_INKLING2_BATCH_MOE_PERSIST", true);
@@ -473,7 +516,15 @@ impl BatchInkling2Engine {
             false
         };
 
-        let bufs = alloc_batch_bufs(&dev, &cfg, &plan, max_batch, fp4_tier.terms())?;
+        let bufs = alloc_batch_bufs(
+            &dev,
+            &cfg,
+            &plan,
+            max_batch,
+            fp4_tier.terms(),
+            bf16_split,
+            needs_bf_experts,
+        )?;
         let st_host = PinnedHostBuffer::alloc(std::mem::size_of::<Ink2BatchState>())?;
         let ev_start = CudaEvent::new()?;
         let ev_end = CudaEvent::new()?;
@@ -1061,6 +1112,38 @@ impl BatchInkling2Engine {
         })
     }
 
+    /// Runs [`Self::step_batch`] and materializes slot 0's soft-capped logits (diagnostic helper).
+    #[doc(hidden)]
+    pub fn step_batch_with_slot0_logits(
+        &mut self,
+        active: &[(usize, u32)],
+    ) -> Result<(BatchStepOutput, Vec<f32>)> {
+        let step = self.step_batch(active)?;
+        let cfg = self.weights.config();
+        let d = cfg.hidden_size as u32;
+        let vocab = cfg.vocab_size_unpadded as u32;
+        let cnt = active.len().min(LM_CHUNK);
+        if cnt > 0 {
+            let seg = [DenseSeg {
+                w: self.weights.output,
+                out: self.bufs.lm_logits,
+                ldo: vocab,
+            }];
+            self.run_dense_group(
+                self.bufs.h_norm,
+                0,
+                d,
+                &seg,
+                self.bufs.act_in[0],
+                self.bufs.fp4_in[0],
+                self.bufs.bf_in[0],
+                cnt,
+            )?;
+        }
+        let logits = self.read_lm_logits_row0()?;
+        Ok((step, logits))
+    }
+
     fn launch_step_ops(
         &self,
         n_active: usize,
@@ -1186,8 +1269,31 @@ impl BatchInkling2Engine {
                 k_taps = b.k_taps;
                 v_taps = b.v_taps;
             }
-            for (i, &(x, gamma)) in keys.iter().enumerate() {
-                self.run_dense_group(x, gamma, d, &segs[i], b.act_in[i], b.fp4_in[i], b.bf_in[i], n_active)?;
+            if keys.len() > 1 && n_active >= self.gemm_min {
+                let mut groups = Vec::with_capacity(keys.len());
+                let mut multi = Ink2PfPrepMultiArgs::default();
+                for (i, &(x, gamma)) in keys.iter().enumerate() {
+                    let g = self.prepare_dense_group(
+                        x, gamma, d, &segs[i], b.act_in[i], b.fp4_in[i], b.bf_in[i], n_active,
+                    );
+                    if let Some(p) = g.prep_args {
+                        multi.item[multi.n_items as usize] = p;
+                        multi.n_items += 1;
+                    }
+                    groups.push(g);
+                }
+                if multi.n_items > 1 {
+                    pf::prep_multi(&self.stream, &multi)?;
+                } else if multi.n_items == 1 {
+                    pf::prep(&self.stream, &multi.item[0])?;
+                }
+                for g in &groups {
+                    self.execute_prepared_dense_group(g, n_active)?;
+                }
+            } else {
+                for (i, &(x, gamma)) in keys.iter().enumerate() {
+                    self.run_dense_group(x, gamma, d, &segs[i], b.act_in[i], b.fp4_in[i], b.bf_in[i], n_active)?;
+                }
             }
             if let Some(t0) = t_st {
                 self.stream.synchronize()?;
@@ -1329,21 +1435,24 @@ impl BatchInkling2Engine {
                 && self.fp4_tier != Fp4Tier::Int
                 && b.fp4_ffn.q != 0;
             let router_int = router_gemm && !router_bf && !router_f4;
+            let gu_bf = lw.gate_up.fmt == INK2PF_FMT_BF16;
             let gu_fp4 =
                 lw.gate_up.fmt == INK2PF_FMT_NVFP4 && self.fp4_tier != Fp4Tier::Int && b.fp4_ffn.q != 0;
+            let down_bf = lw.down.fmt == INK2PF_FMT_BF16;
             let down_fp4 = lw.down.fmt == INK2PF_FMT_NVFP4
                 && self.fp4_tier != Fp4Tier::Int
                 && b.fp4_mid.q != 0
                 && situ_g.is_some();
-            let need_ffn_int = router_int || !gu_fp4;
+            let need_ffn_bf = router_bf || gu_bf;
+            let need_ffn_int = router_int || (!gu_bf && !gu_fp4);
             let ffn_needs_int16 = (router_int && lw.router.fmt != INK2PF_FMT_Q8_0)
-                || (!gu_fp4 && lw.gate_up.fmt != INK2PF_FMT_Q8_0);
+                || (!gu_bf && !gu_fp4 && lw.gate_up.fmt != INK2PF_FMT_Q8_0);
             let mut ffn_act = b.act_in[0];
             if need_ffn_int && self.q8_int8 && !ffn_needs_int16 {
                 ffn_act.kind = INK2PF_ACT_INT8;
             }
             let mut prep_flags = 0u32;
-            if router_bf {
+            if need_ffn_bf {
                 prep_flags |= INK2PF_PREP_BF16;
             }
             if gu_fp4 || router_f4 {
@@ -1431,10 +1540,12 @@ impl BatchInkling2Engine {
                 0
             };
             let mut mid_int = b.act_mid;
-            if !down_fp4 && self.q8_int8 && lw.down.fmt == INK2PF_FMT_Q8_0 {
+            if !down_bf && !down_fp4 && self.q8_int8 && lw.down.fmt == INK2PF_FMT_Q8_0 {
                 mid_int.kind = INK2PF_ACT_INT8;
             }
-            let mid = if down_fp4 {
+            let mid = if down_bf {
+                bf_act(b.bf_mid)
+            } else if down_fp4 {
                 Ink2PfAct {
                     gconst: situ_g.unwrap_or(0.0),
                     ..b.fp4_mid
@@ -1443,7 +1554,13 @@ impl BatchInkling2Engine {
                 mid_int
             };
             let mut gate_up = Ink2PfMmArgs {
-                act: if gu_fp4 { b.fp4_ffn } else { ffn_act },
+                act: if gu_bf {
+                    bf_act(b.bf_ffn)
+                } else if gu_fp4 {
+                    b.fp4_ffn
+                } else {
+                    ffn_act
+                },
                 act_out: mid,
                 plan: b.plan,
                 gather: b.pair_tok,
@@ -1545,19 +1662,23 @@ impl BatchInkling2Engine {
         let vocab = cfg.vocab_size_unpadded as u32;
         let out_w = self.weights.output;
         if n_active >= self.gemm_min
-            && !is_bf_mat(&out_w)
+            && out_w.fmt != INK2PF_FMT_F32
             && pf::gemm_supported(out_w.fmt, d, false)
         {
-            let lm_fp4 = self.dense_fp4
+            let lm_bf = out_w.fmt == INK2PF_FMT_BF16;
+            let lm_fp4 = !lm_bf
+                && self.dense_fp4
                 && out_w.fmt == INK2PF_FMT_NVFP4
                 && self.fp4_tier != Fp4Tier::Int
                 && b.fp4_in[0].q != 0;
-            let lm_q8_int8 = self.q8_int8 && out_w.fmt == INK2PF_FMT_Q8_0;
+            let lm_q8_int8 = !lm_bf && self.q8_int8 && out_w.fmt == INK2PF_FMT_Q8_0;
             let mut lm_act = b.act_in[0];
             if lm_q8_int8 {
                 lm_act.kind = INK2PF_ACT_INT8;
             }
-            let flags = if lm_fp4 {
+            let flags = if lm_bf {
+                INK2PF_PREP_BF16
+            } else if lm_fp4 {
                 INK2PF_PREP_FP4
             } else if lm_q8_int8 {
                 INK2PF_PREP_INT8
@@ -1581,7 +1702,13 @@ impl BatchInkling2Engine {
                 },
             )?;
             let mut lm_mm = Ink2PfMmArgs {
-                act: if lm_fp4 { b.fp4_in[0] } else { lm_act },
+                act: if lm_bf {
+                    bf_act(b.bf_in[0])
+                } else if lm_fp4 {
+                    b.fp4_in[0]
+                } else {
+                    lm_act
+                },
                 act_out: Ink2PfAct {
                     q: b.lm_part_idx,
                     ..Ink2PfAct::default()
@@ -1722,6 +1849,99 @@ impl BatchInkling2Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn prepare_dense_group(
+        &self,
+        x: u64,
+        gamma: u64,
+        k_dim: u32,
+        segs: &[DenseSeg],
+        act_buf: Ink2PfAct,
+        fp4_buf: Ink2PfAct,
+        bf_buf: BfPair,
+        n_active: usize,
+    ) -> PreparedDenseGroup {
+        let mut gemm_segs = Vec::with_capacity(segs.len());
+        let mut gemv_segs = Vec::with_capacity(segs.len());
+        for &s in segs {
+            if n_active >= self.gemm_min && pf::gemm_supported(s.w.fmt, s.w.n_cols, false) {
+                gemm_segs.push(s);
+            } else {
+                gemv_segs.push(s);
+            }
+        }
+        let mut act_q8 = act_buf;
+        let mut use_f4 = false;
+        let prep_args = if !gemm_segs.is_empty() {
+            let any_q8 = gemm_segs.iter().any(|s| s.w.fmt == INK2PF_FMT_Q8_0);
+            let any_f4 = gemm_segs.iter().any(|s| s.w.fmt == INK2PF_FMT_NVFP4);
+            let any_bf = gemm_segs.iter().any(|s| is_bf_mat(&s.w));
+            use_f4 = self.dense_fp4
+                && any_f4
+                && self.fp4_tier != Fp4Tier::Int
+                && fp4_buf.q != 0;
+            let need_int16 = any_f4 && !use_f4;
+            let use_int8 = self.q8_int8 && any_q8 && !need_int16;
+            if use_int8 {
+                act_q8.kind = INK2PF_ACT_INT8;
+            }
+            let mut flags = if any_bf { INK2PF_PREP_BF16 } else { 0 };
+            if use_f4 {
+                flags |= INK2PF_PREP_FP4;
+            }
+            if use_int8 {
+                flags |= INK2PF_PREP_INT8;
+            } else if any_q8 || need_int16 {
+                flags |= INK2PF_PREP_INT16;
+            }
+            Some(Ink2PfPrepArgs {
+                x,
+                gamma,
+                bf_hi: bf_buf.hi,
+                bf_lo: bf_buf.lo,
+                a_int: act_q8,
+                a_fp4: if use_f4 { fp4_buf } else { Ink2PfAct::default() },
+                n_tok: n_active as u32,
+                d: k_dim,
+                norm: u32::from(gamma != 0),
+                flags,
+                eps: self.weights.config().rms_norm_eps,
+                ..Ink2PfPrepArgs::default()
+            })
+        } else {
+            None
+        };
+        PreparedDenseGroup {
+            x,
+            gamma,
+            k_dim,
+            gemm_segs,
+            gemv_segs,
+            prep_args,
+            act_q8,
+            act_int16: act_buf,
+            fp4_buf: if use_f4 { Some(fp4_buf) } else { None },
+            bf_buf,
+        }
+    }
+
+    fn execute_prepared_dense_group(&self, g: &PreparedDenseGroup, n_active: usize) -> Result<()> {
+        if !g.gemm_segs.is_empty() {
+            self.launch_dense_gemm_only(
+                &g.gemm_segs,
+                &g.act_q8,
+                &g.act_int16,
+                g.fp4_buf,
+                g.bf_buf,
+                n_active as u32,
+            )?;
+        }
+        if !g.gemv_segs.is_empty() {
+            self.launch_dense_gemv_only(g.x, g.gamma, g.k_dim, &g.gemv_segs, n_active)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_dense_group(
         &self,
         x: u64,
@@ -1736,70 +1956,11 @@ impl BatchInkling2Engine {
         if segs.is_empty() {
             return Ok(());
         }
-        let mut gemm_segs = Vec::with_capacity(segs.len());
-        let mut gemv_segs = Vec::with_capacity(segs.len());
-        for &s in segs {
-            if n_active >= self.gemm_min && pf::gemm_supported(s.w.fmt, s.w.n_cols, false) {
-                gemm_segs.push(s);
-            } else {
-                gemv_segs.push(s);
-            }
+        let g = self.prepare_dense_group(x, gamma, k_dim, segs, act_buf, fp4_buf, bf_buf, n_active);
+        if let Some(ref prep) = g.prep_args {
+            pf::prep(&self.stream, prep)?;
         }
-
-        if !gemm_segs.is_empty() {
-            let any_q8 = gemm_segs.iter().any(|s| s.w.fmt == INK2PF_FMT_Q8_0);
-            let any_f4 = gemm_segs.iter().any(|s| s.w.fmt == INK2PF_FMT_NVFP4);
-            let any_bf = gemm_segs.iter().any(|s| is_bf_mat(&s.w));
-            let use_f4 = self.dense_fp4
-                && any_f4
-                && self.fp4_tier != Fp4Tier::Int
-                && fp4_buf.q != 0;
-            let need_int16 = any_f4 && !use_f4;
-            let use_int8 = self.q8_int8 && any_q8 && !need_int16;
-            let mut act_q8 = act_buf;
-            if use_int8 {
-                act_q8.kind = INK2PF_ACT_INT8;
-            }
-            let mut flags = if any_bf { INK2PF_PREP_BF16 } else { 0 };
-            if use_f4 {
-                flags |= INK2PF_PREP_FP4;
-            }
-            if use_int8 {
-                flags |= INK2PF_PREP_INT8;
-            } else if any_q8 || need_int16 {
-                flags |= INK2PF_PREP_INT16;
-            }
-            pf::prep(
-                &self.stream,
-                &Ink2PfPrepArgs {
-                    x,
-                    gamma,
-                    bf_hi: bf_buf.hi,
-                    bf_lo: bf_buf.lo,
-                    a_int: act_q8,
-                    a_fp4: if use_f4 { fp4_buf } else { Ink2PfAct::default() },
-                    n_tok: n_active as u32,
-                    d: k_dim,
-                    norm: u32::from(gamma != 0),
-                    flags,
-                    eps: self.weights.config().rms_norm_eps,
-                    ..Ink2PfPrepArgs::default()
-                },
-            )?;
-            self.launch_dense_gemm_only(
-                &gemm_segs,
-                &act_q8,
-                &act_buf,
-                if use_f4 { Some(fp4_buf) } else { None },
-                bf_buf,
-                n_active as u32,
-            )?;
-        }
-
-        if !gemv_segs.is_empty() {
-            self.launch_dense_gemv_only(x, gamma, k_dim, &gemv_segs, n_active)?;
-        }
-        Ok(())
+        self.execute_prepared_dense_group(&g, n_active)
     }
 
     fn launch_dense_gemm_only(
@@ -1811,12 +1972,13 @@ impl BatchInkling2Engine {
         bf: BfPair,
         n: u32,
     ) -> Result<()> {
-        let mut quant: Vec<DenseSeg> = segs.iter().copied().filter(|s| !is_bf_mat(&s.w)).collect();
+        let mut quant: Vec<DenseSeg> = segs.iter().copied().filter(|s| s.w.fmt != INK2PF_FMT_F32).collect();
         while !quant.is_empty() {
             let key = (quant[0].w.fmt, quant[0].w.n_cols);
             let act = match key.0 {
                 INK2PF_FMT_Q8_0 => *act_q8,
                 INK2PF_FMT_NVFP4 => act_fp4.unwrap_or(*act_int16),
+                INK2PF_FMT_BF16 => bf_act(bf),
                 _ => *act_int16,
             };
             let mut a = Ink2PfMmArgs {
@@ -1847,7 +2009,7 @@ impl BatchInkling2Engine {
             pf::mm(&self.stream, &a)?;
         }
 
-        for s in segs.iter().filter(|s| is_bf_mat(&s.w)) {
+        for s in segs.iter().filter(|s| s.w.fmt == INK2PF_FMT_F32) {
             pf::bgemm(
                 &self.stream,
                 &Ink2PfBgemmArgs {
@@ -2108,6 +2270,8 @@ fn alloc_batch_bufs(
     plan: &PfPlan,
     max_batch: usize,
     fp4_terms: usize,
+    bf16_split: bool,
+    needs_bf_experts: bool,
 ) -> Result<BatchBufs> {
     let owned = std::cell::RefCell::new(Vec::new());
     let alloc = |bytes: usize, label: &str, zero: bool| -> Result<Arc<CudaBuffer>> {
@@ -2215,7 +2379,11 @@ fn alloc_batch_bufs(
     let bf = |rows: usize, k: usize, label: &str, zero: bool| -> Result<BfPair> {
         Ok(BfPair {
             hi: alloc(rows * k * 2, label, zero)?.dev_ptr(),
-            lo: alloc(rows * k * 2, label, zero)?.dev_ptr(),
+            lo: if bf16_split {
+                alloc(rows * k * 2, label, zero)?.dev_ptr()
+            } else {
+                0
+            },
         })
     };
     let bf_in = [
@@ -2225,6 +2393,11 @@ fn alloc_batch_bufs(
     ];
     let bf_ao = bf(max_batch, q_dim, "ink2b.bf_ao", false)?;
     let bf_ffn = bf(max_batch, d, "ink2b.bf_ffn", false)?;
+    let bf_mid = if needs_bf_experts {
+        bf(pairs, ff, "ink2b.bf_mid", false)?
+    } else {
+        BfPair::default()
+    };
     let (bf_ctrl, bf_g, ctrl_g) = if cfg.has_loop() {
         (
             bf(3 * max_batch, 2 * d, "ink2b.bf_ctrl", false)?,
@@ -2321,6 +2494,7 @@ fn alloc_batch_bufs(
         bf_ao,
         bf_ffn,
         act_mid,
+        bf_mid,
         fp4_ffn,
         fp4_mid,
         bf_ctrl,

@@ -75,6 +75,16 @@ pub const BUILTIN_MODELS: &[ModelSpec] = &[
         description: "Inkling 2 Mini NVFP4 looped MoE (CUDA RTX 5090 + Metal)",
     },
     ModelSpec {
+        name: "inkling2-mini-base",
+        aliases: &["inkling2-base", "inkling2-mini-base-q4_k_m"],
+        filename: "Inkling-2-Mini-Base-Q4_K_M.gguf",
+        url: "https://huggingface.co/bartowski/Inkling-2-Mini-Base-GGUF/resolve/aee4648a088e059686bcc38054e3ca7477188c77/Inkling-2-Mini-Base-Q4_K_M.gguf",
+        env_url_override: Some("LOOPY_INKLING2_BASE_URL"),
+        expected_bytes: Some(18_313_042_240),
+        expected_sha256: Some("342abda78d22e9b68591403a27b30648ec77959c737d8281be6e226a5b0f188b"),
+        description: "Inkling 2 Mini Base Q4_K_M pretrained looped MoE (CUDA RTX 5090)",
+    },
+    ModelSpec {
         name: "inkling2-mini-dspark",
         aliases: &["inkling2-dspark", "dspark-inkling2"],
         filename: "dspark-Inkling-2-Mini-Q8_0.gguf",
@@ -183,6 +193,15 @@ pub fn parse_pull_source(
                 spec.expected_sha256.map(str::to_string),
             ),
         };
+        if url.is_empty() {
+            anyhow::bail!(
+                "Built-in model '{}' has no default download URL; set {} or place {} in {}.",
+                spec.name,
+                spec.env_url_override.unwrap_or("the override URL env var"),
+                spec.filename,
+                default_models_dir().display(),
+            );
+        }
         let filename = custom_filename
             .map(|f| f.trim().to_string())
             .filter(|f| !f.is_empty())

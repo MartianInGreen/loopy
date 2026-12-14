@@ -1,6 +1,9 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 fn find_nvcc() -> PathBuf {
     for var in ["CUDA_HOME", "CUDA_PATH"] {
@@ -141,61 +144,134 @@ fn main() {
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
-    let nvcc_threads = env::var("LOOPY_NVCC_THREADS")
+    let nvcc_threads_env = env::var("LOOPY_NVCC_THREADS")
         .ok()
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "2".to_string());
+        .filter(|v| !v.is_empty());
+
+    let flags_sig = format!(
+        "gencodes={};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt}",
+        gencodes.join(",")
+    );
+    let flags_stamp = out_dir.join(".nvcc_flags.stamp");
+    let prev_flags = fs::read_to_string(&flags_stamp).ok();
+    if prev_flags.as_deref() != Some(flags_sig.as_str()) {
+        fs::write(&flags_stamp, &flags_sig).expect("failed to write nvcc flags stamp");
+    }
+
+    let max_dep_mtime = |dir: &Path| -> SystemTime {
+        let mut newest = SystemTime::UNIX_EPOCH;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                    if matches!(ext, "h" | "cuh") {
+                        if let Ok(m) = fs::metadata(&p).and_then(|md| md.modified()) {
+                            newest = newest.max(m);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(m) = fs::metadata(manifest_dir.join("build.rs")).and_then(|md| md.modified()) {
+            newest = newest.max(m);
+        }
+        if let Ok(m) = fs::metadata(&flags_stamp).and_then(|md| md.modified()) {
+            newest = newest.max(m);
+        }
+        newest
+    };
+    let shared_mtime = max_dep_mtime(&kernels_dir);
 
     let mut objs = Vec::with_capacity(cu_files.len());
-    for file in &cu_files {
+    let mut stale: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
+    for &file in &cu_files {
         let src = kernels_dir.join(file);
         let obj = out_dir.join(format!("{file}.o"));
-        let mut cmd = Command::new(&nvcc);
-        cmd.arg("-c")
-            .arg("-O3")
-            .arg("-std=c++17")
-            .arg("--generate-line-info")
-            .arg("--threads")
-            .arg(&nvcc_threads)
-            .arg("-Xcompiler")
-            .arg("-fPIC")
-            .arg(format!("-I{}", kernels_dir.display()));
-        for g in &gencodes {
-            cmd.arg(g);
+        let src_mtime = fs::metadata(&src)
+            .and_then(|md| md.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let obj_mtime = fs::metadata(&obj).and_then(|md| md.modified()).ok();
+        let up_to_date = obj_mtime.is_some_and(|om| om > src_mtime && om > shared_mtime);
+        if !up_to_date {
+            stale.push((file, src, obj.clone()));
         }
-        let no_fmad = match *file {
-            "qwen4_ref_f64.cu" | "inkling2_attn.cu" | "inkling2_dspark.cu" => true,
-            "inkling2.cu" => !ink2_fmad,
-            _ => false,
-        };
-        if no_fmad {
-            // The f64 reference kernels and Inkling 2 kernels require explicit fmaf rounding without contraction.
-            cmd.arg("--fmad=false");
-        }
-        if *file == "inkling2.cu" && ink2_trig_rt {
-            cmd.arg("-DINK2_TRIG_RUNTIME");
-        }
-        cmd.arg(&src).arg("-o").arg(&obj);
-        let status = cmd
-            .status()
-            .unwrap_or_else(|e| panic!("failed to spawn nvcc ({}): {e}", nvcc.display()));
-        assert!(
-            status.success(),
-            "nvcc failed compiling {} with status {status}",
-            src.display()
-        );
         objs.push(obj);
     }
 
     let archive = out_dir.join("libloopy_cuda_kernels.a");
-    let mut ar_cmd = Command::new("ar");
-    ar_cmd.arg("rcs").arg(&archive);
-    for obj in &objs {
-        ar_cmd.arg(obj);
+    let any_rebuilt = !stale.is_empty();
+    if any_rebuilt {
+        let nvcc_threads = nvcc_threads_env.unwrap_or_else(|| {
+            if stale.len() <= 2 {
+                "4".to_string()
+            } else {
+                "2".to_string()
+            }
+        });
+        let workers = stale.len().min(4);
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    while let Some((file, src, obj)) = {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        stale.get(idx)
+                    } {
+                        let mut cmd = Command::new(&nvcc);
+                        cmd.arg("-c")
+                            .arg("-O3")
+                            .arg("-std=c++17")
+                            .arg("--generate-line-info")
+                            .arg("--threads")
+                            .arg(&nvcc_threads)
+                            .arg("-Xcompiler")
+                            .arg("-fPIC")
+                            .arg(format!("-I{}", kernels_dir.display()));
+                        for g in &gencodes {
+                            cmd.arg(g);
+                        }
+                        let no_fmad = match *file {
+                            "qwen4_ref_f64.cu" | "inkling2_attn.cu" => true,
+                            "inkling2.cu" => !ink2_fmad,
+                            _ => false,
+                        };
+                        if no_fmad {
+                            // The f64 reference kernels and Inkling 2 kernels require explicit fmaf rounding without contraction.
+                            cmd.arg("--fmad=false");
+                        }
+                        if *file == "inkling2.cu" && ink2_trig_rt {
+                            cmd.arg("-DINK2_TRIG_RUNTIME");
+                        }
+                        cmd.arg(src).arg("-o").arg(obj);
+                        let status = cmd
+                            .status()
+                            .unwrap_or_else(|e| panic!("failed to spawn nvcc ({}): {e}", nvcc.display()));
+                        assert!(
+                            status.success(),
+                            "nvcc failed compiling {} with status {status}",
+                            src.display()
+                        );
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("nvcc worker panicked");
+            }
+        });
     }
-    let ar_status = ar_cmd.status().expect("failed to invoke ar");
-    assert!(ar_status.success(), "ar failed archiving CUDA objects");
+
+    if any_rebuilt || !archive.exists() {
+        let _ = fs::remove_file(&archive);
+        let mut ar_cmd = Command::new("ar");
+        ar_cmd.arg("rcs").arg(&archive);
+        for obj in &objs {
+            ar_cmd.arg(obj);
+        }
+        let ar_status = ar_cmd.status().expect("failed to invoke ar");
+        assert!(ar_status.success(), "ar failed archiving CUDA objects");
+    }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     for var in ["CUDA_HOME", "CUDA_PATH"] {

@@ -258,8 +258,24 @@ static __host__ __device__ __forceinline__ size_t mega_row_s_bytes(uint32_t fmt,
         : (fmt == INK2_FMT_NVFP4 ? static_cast<size_t>(n_cols) / 16u : 0u);
 }
 
+static __device__ __forceinline__ void mega_ldg256_u4x2(const void* w_qs, uint4& q0, uint4& q1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
+    ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    asm("ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(q0.x), "=r"(q0.y), "=r"(q0.z), "=r"(q0.w),
+          "=r"(q1.x), "=r"(q1.y), "=r"(q1.z), "=r"(q1.w)
+        : "l"(w_qs));
+#else
+    const uint4* p4 = reinterpret_cast<const uint4*>(w_qs);
+    q0 = __ldg(p4);
+    q1 = __ldg(p4 + 1);
+#endif
+}
+
 static __device__ __forceinline__ uint32_t mega_lpr_val(uint32_t fmt, uint32_t n_units, bool prefer_down16) {
-    if (prefer_down16 && fmt == INK2_FMT_NVFP4 && n_units >= 16u) return 16u;
+    if (prefer_down16 && fmt == INK2_FMT_NVFP4 && n_units >= 16u) {
+        return n_units <= 64u ? 8u : 16u;
+    }
     for (uint32_t l = 32u; l >= 4u; l >>= 1) {
         if (n_units % l == 0u) return l;
     }
@@ -313,60 +329,147 @@ static __device__ __forceinline__ float mega_row_dot_smem(
     const size_t sb = mega_row_s_bytes(m.fmt, m.n_cols);
     const uint8_t* rq = mega_p<const uint8_t>(m.qs) + row * qb;
     const uint8_t* rs = mega_p<const uint8_t>(m.scales) + row * sb;
+    const bool aligned32 = (reinterpret_cast<uintptr_t>(rq) & 31u) == 0u && (n_units & 1u) == 0u;
     float acc = 0.0f;
 
     if (m.fmt == INK2_FMT_NVFP4) {
-        const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
-        const uint16_t* rs16 = reinterpret_cast<const uint16_t*>(rs);
-        uint32_t u = sl;
-        for (; u + lpr < n_units; u += 2u * lpr) {
-            const uint4 q0 = mega_ldw(rq4 + u);
-            const uint32_t s0 = mega_ldw(rs16 + u);
-            const uint4 q1 = mega_ldw(rq4 + u + lpr);
-            const uint32_t s1 = mega_ldw(rs16 + u + lpr);
-            acc = mega_nvfp4_unit(q0, s0, xs + u * 8u, acc);
-            acc = mega_nvfp4_unit(q1, s1, xs + (u + lpr) * 8u, acc);
-        }
-        if (u < n_units) {
-            const uint4 q = mega_ldw(rq4 + u);
-            const uint32_t s = mega_ldw(rs16 + u);
-            acc = mega_nvfp4_unit(q, s, xs + u * 8u, acc);
+        const uint32_t n_pairs = n_units >> 1;
+        if (aligned32 && (reinterpret_cast<uintptr_t>(rs) & 3u) == 0u) {
+            const uint32_t* rs32 = reinterpret_cast<const uint32_t*>(rs);
+            uint32_t p = sl;
+            for (; p + lpr < n_pairs; p += 2u * lpr) {
+                uint4 q0a, q0b, q1a, q1b;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, q0a, q0b);
+                const uint32_t s0 = mega_ldw(rs32 + p);
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p + lpr) * 32u, q1a, q1b);
+                const uint32_t s1 = mega_ldw(rs32 + p + lpr);
+                acc = mega_nvfp4_unit(q0a, s0 & 0xFFFFu, xs + p * 16u, acc);
+                acc = mega_nvfp4_unit(q0b, s0 >> 16, xs + p * 16u + 8u, acc);
+                acc = mega_nvfp4_unit(q1a, s1 & 0xFFFFu, xs + (p + lpr) * 16u, acc);
+                acc = mega_nvfp4_unit(q1b, s1 >> 16, xs + (p + lpr) * 16u + 8u, acc);
+            }
+            if (p < n_pairs) {
+                uint4 qa, qb_v;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, qa, qb_v);
+                const uint32_t s = mega_ldw(rs32 + p);
+                acc = mega_nvfp4_unit(qa, s & 0xFFFFu, xs + p * 16u, acc);
+                acc = mega_nvfp4_unit(qb_v, s >> 16, xs + p * 16u + 8u, acc);
+            }
+        } else {
+            const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
+            const uint16_t* rs16 = reinterpret_cast<const uint16_t*>(rs);
+            uint32_t u = sl;
+            for (; u + lpr < n_units; u += 2u * lpr) {
+                const uint4 q0 = mega_ldw(rq4 + u);
+                const uint32_t s0 = mega_ldw(rs16 + u);
+                const uint4 q1 = mega_ldw(rq4 + u + lpr);
+                const uint32_t s1 = mega_ldw(rs16 + u + lpr);
+                acc = mega_nvfp4_unit(q0, s0, xs + u * 8u, acc);
+                acc = mega_nvfp4_unit(q1, s1, xs + (u + lpr) * 8u, acc);
+            }
+            if (u < n_units) {
+                const uint4 q = mega_ldw(rq4 + u);
+                const uint32_t s = mega_ldw(rs16 + u);
+                acc = mega_nvfp4_unit(q, s, xs + u * 8u, acc);
+            }
         }
     } else if (m.fmt == INK2_FMT_Q8_0) {
-        const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
         const uint16_t* rs16 = reinterpret_cast<const uint16_t*>(rs);
-        uint32_t u = sl;
-        for (; u + lpr < n_units; u += 2u * lpr) {
-            const uint4 q0 = mega_ldw(rq4 + u);
-            const uint32_t s0 = mega_ldw(rs16 + (u >> 1));
-            const uint4 q1 = mega_ldw(rq4 + u + lpr);
-            const uint32_t s1 = mega_ldw(rs16 + ((u + lpr) >> 1));
-            acc = mega_q8_unit(q0, s0, xs + u * 4u, acc);
-            acc = mega_q8_unit(q1, s1, xs + (u + lpr) * 4u, acc);
-        }
-        if (u < n_units) {
-            const uint4 q = mega_ldw(rq4 + u);
-            const uint32_t s = mega_ldw(rs16 + (u >> 1));
-            acc = mega_q8_unit(q, s, xs + u * 4u, acc);
+        const uint32_t n_pairs = n_units >> 1;
+        if (aligned32) {
+            uint32_t p = sl;
+            for (; p + lpr < n_pairs; p += 2u * lpr) {
+                uint4 q0a, q0b, q1a, q1b;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, q0a, q0b);
+                const uint32_t s0 = mega_ldw(rs16 + p);
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p + lpr) * 32u, q1a, q1b);
+                const uint32_t s1 = mega_ldw(rs16 + p + lpr);
+                acc = mega_q8_unit(q0a, s0, xs + p * 8u, acc);
+                acc = mega_q8_unit(q0b, s0, xs + p * 8u + 4u, acc);
+                acc = mega_q8_unit(q1a, s1, xs + (p + lpr) * 8u, acc);
+                acc = mega_q8_unit(q1b, s1, xs + (p + lpr) * 8u + 4u, acc);
+            }
+            if (p < n_pairs) {
+                uint4 qa, qb_v;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, qa, qb_v);
+                const uint32_t s = mega_ldw(rs16 + p);
+                acc = mega_q8_unit(qa, s, xs + p * 8u, acc);
+                acc = mega_q8_unit(qb_v, s, xs + p * 8u + 4u, acc);
+            }
+        } else {
+            const uint4* rq4 = reinterpret_cast<const uint4*>(rq);
+            uint32_t u = sl;
+            for (; u + lpr < n_units; u += 2u * lpr) {
+                const uint4 q0 = mega_ldw(rq4 + u);
+                const uint32_t s0 = mega_ldw(rs16 + (u >> 1));
+                const uint4 q1 = mega_ldw(rq4 + u + lpr);
+                const uint32_t s1 = mega_ldw(rs16 + ((u + lpr) >> 1));
+                acc = mega_q8_unit(q0, s0, xs + u * 4u, acc);
+                acc = mega_q8_unit(q1, s1, xs + (u + lpr) * 4u, acc);
+            }
+            if (u < n_units) {
+                const uint4 q = mega_ldw(rq4 + u);
+                const uint32_t s = mega_ldw(rs16 + (u >> 1));
+                acc = mega_q8_unit(q, s, xs + u * 4u, acc);
+            }
         }
     } else if (m.fmt == INK2_FMT_BF16) {
-        for (uint32_t u = sl; u < n_units; u += lpr) {
-            const uint4 q = mega_ldw(reinterpret_cast<const uint4*>(rq) + u);
-            const float w[8] = {
-                __uint_as_float(q.x << 16), __uint_as_float(q.x & 0xFFFF0000u),
-                __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xFFFF0000u),
-                __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xFFFF0000u),
-                __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xFFFF0000u),
+        if (aligned32) {
+            const uint32_t n_pairs = n_units >> 1;
+            auto bf16_acc = [](const uint4& q, const float4* xp, float a) {
+                const float w[8] = {
+                    __uint_as_float(q.x << 16), __uint_as_float(q.x & 0xFFFF0000u),
+                    __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xFFFF0000u),
+                    __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xFFFF0000u),
+                    __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xFFFF0000u),
+                };
+                return __fadd_rn(a, mega_dot8(w, xp[0], xp[1]));
             };
-            const float4* xp = xs + u * 2u;
-            acc = __fadd_rn(acc, mega_dot8(w, xp[0], xp[1]));
+            uint32_t p = sl;
+            for (; p + lpr < n_pairs; p += 2u * lpr) {
+                uint4 q0a, q0b, q1a, q1b;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, q0a, q0b);
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p + lpr) * 32u, q1a, q1b);
+                acc = bf16_acc(q0a, xs + p * 4u, acc);
+                acc = bf16_acc(q0b, xs + p * 4u + 2u, acc);
+                acc = bf16_acc(q1a, xs + (p + lpr) * 4u, acc);
+                acc = bf16_acc(q1b, xs + (p + lpr) * 4u + 2u, acc);
+            }
+            if (p < n_pairs) {
+                uint4 qa, qb_v;
+                mega_ldg256_u4x2(rq + static_cast<size_t>(p) * 32u, qa, qb_v);
+                acc = bf16_acc(qa, xs + p * 4u, acc);
+                acc = bf16_acc(qb_v, xs + p * 4u + 2u, acc);
+            }
+        } else {
+            for (uint32_t u = sl; u < n_units; u += lpr) {
+                const uint4 q = mega_ldw(reinterpret_cast<const uint4*>(rq) + u);
+                const float w[8] = {
+                    __uint_as_float(q.x << 16), __uint_as_float(q.x & 0xFFFF0000u),
+                    __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xFFFF0000u),
+                    __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xFFFF0000u),
+                    __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xFFFF0000u),
+                };
+                const float4* xp = xs + u * 2u;
+                acc = __fadd_rn(acc, mega_dot8(w, xp[0], xp[1]));
+            }
         }
     } else {
+        const bool f32_aligned32 = (reinterpret_cast<uintptr_t>(rq) & 31u) == 0u;
         for (uint32_t u = sl; u < n_units; u += lpr) {
-            const float4* fq = reinterpret_cast<const float4*>(rq) + 2u * u;
-            const float4 a = mega_ldw(fq);
-            const float4 b = mega_ldw(fq + 1u);
-            const float w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            const uint8_t* rp = rq + static_cast<size_t>(u) * 32u;
+            uint4 ua, ub;
+            if (f32_aligned32) {
+                mega_ldg256_u4x2(rp, ua, ub);
+            } else {
+                const uint4* fq = reinterpret_cast<const uint4*>(rp);
+                ua = mega_ldw(fq);
+                ub = mega_ldw(fq + 1u);
+            }
+            const float w[8] = {
+                __uint_as_float(ua.x), __uint_as_float(ua.y), __uint_as_float(ua.z), __uint_as_float(ua.w),
+                __uint_as_float(ub.x), __uint_as_float(ub.y), __uint_as_float(ub.z), __uint_as_float(ub.w),
+            };
             const float4* xp = xs + u * 2u;
             acc = __fadd_rn(acc, mega_dot8(w, xp[0], xp[1]));
         }
@@ -391,31 +494,119 @@ static __device__ __forceinline__ void mega_row_dot_pair_smem(
     const uint32_t n_units = m.n_cols / epu;
     const size_t qb = mega_row_q_bytes(m.fmt, m.n_cols);
     const size_t sb = mega_row_s_bytes(m.fmt, m.n_cols);
-    const uint4* rqa = reinterpret_cast<const uint4*>(mega_p<const uint8_t>(m.qs) + row_a * qb);
-    const uint16_t* rsa = reinterpret_cast<const uint16_t*>(mega_p<const uint8_t>(m.scales) + row_a * sb);
-    const uint4* rqb = reinterpret_cast<const uint4*>(mega_p<const uint8_t>(m.qs) + row_b * qb);
-    const uint16_t* rsb = reinterpret_cast<const uint16_t*>(mega_p<const uint8_t>(m.scales) + row_b * sb);
+    const uint8_t* rqa_b = mega_p<const uint8_t>(m.qs) + row_a * qb;
+    const uint8_t* rsa_b = mega_p<const uint8_t>(m.scales) + row_a * sb;
+    const uint8_t* rqb_b = mega_p<const uint8_t>(m.qs) + row_b * qb;
+    const uint8_t* rsb_b = mega_p<const uint8_t>(m.scales) + row_b * sb;
+    const bool aligned32 = ((reinterpret_cast<uintptr_t>(rqa_b) | reinterpret_cast<uintptr_t>(rqb_b)) & 31u) == 0u
+        && (n_units & 1u) == 0u;
     float acc_a = 0.0f;
     float acc_b = 0.0f;
     if (m.fmt == INK2_FMT_NVFP4) {
-        for (uint32_t u = sl; u < n_units; u += lpr) {
-            const uint4 qa = mega_ldw(rqa + u);
-            const uint32_t sa = mega_ldw(rsa + u);
-            const uint4 qb_v = mega_ldw(rqb + u);
-            const uint32_t sb_v = mega_ldw(rsb + u);
-            const float4* xp = xs + u * 8u;
-            acc_a = mega_nvfp4_unit(qa, sa, xp, acc_a);
-            acc_b = mega_nvfp4_unit(qb_v, sb_v, xp, acc_b);
+        const uint32_t n_pairs = n_units >> 1;
+        if (aligned32 && ((reinterpret_cast<uintptr_t>(rsa_b) | reinterpret_cast<uintptr_t>(rsb_b)) & 3u) == 0u) {
+            const uint32_t* rsa32 = reinterpret_cast<const uint32_t*>(rsa_b);
+            const uint32_t* rsb32 = reinterpret_cast<const uint32_t*>(rsb_b);
+            uint32_t p = sl;
+            for (; p + lpr < n_pairs; p += 2u * lpr) {
+                uint4 q0aa, q0ab, q0ba, q0bb, q1aa, q1ab, q1ba, q1bb;
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p) * 32u, q0aa, q0ab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p) * 32u, q0ba, q0bb);
+                const uint32_t s0a = mega_ldw(rsa32 + p);
+                const uint32_t s0b = mega_ldw(rsb32 + p);
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p + lpr) * 32u, q1aa, q1ab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p + lpr) * 32u, q1ba, q1bb);
+                const uint32_t s1a = mega_ldw(rsa32 + p + lpr);
+                const uint32_t s1b = mega_ldw(rsb32 + p + lpr);
+                const float4* xp0 = xs + p * 16u;
+                acc_a = mega_nvfp4_unit(q0aa, s0a & 0xFFFFu, xp0, acc_a);
+                acc_b = mega_nvfp4_unit(q0ba, s0b & 0xFFFFu, xp0, acc_b);
+                acc_a = mega_nvfp4_unit(q0ab, s0a >> 16, xp0 + 8u, acc_a);
+                acc_b = mega_nvfp4_unit(q0bb, s0b >> 16, xp0 + 8u, acc_b);
+                const float4* xp1 = xs + (p + lpr) * 16u;
+                acc_a = mega_nvfp4_unit(q1aa, s1a & 0xFFFFu, xp1, acc_a);
+                acc_b = mega_nvfp4_unit(q1ba, s1b & 0xFFFFu, xp1, acc_b);
+                acc_a = mega_nvfp4_unit(q1ab, s1a >> 16, xp1 + 8u, acc_a);
+                acc_b = mega_nvfp4_unit(q1bb, s1b >> 16, xp1 + 8u, acc_b);
+            }
+            if (p < n_pairs) {
+                uint4 qaa, qab, qba, qbb;
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p) * 32u, qaa, qab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p) * 32u, qba, qbb);
+                const uint32_t sa = mega_ldw(rsa32 + p);
+                const uint32_t sb_v = mega_ldw(rsb32 + p);
+                const float4* xp = xs + p * 16u;
+                acc_a = mega_nvfp4_unit(qaa, sa & 0xFFFFu, xp, acc_a);
+                acc_b = mega_nvfp4_unit(qba, sb_v & 0xFFFFu, xp, acc_b);
+                acc_a = mega_nvfp4_unit(qab, sa >> 16, xp + 8u, acc_a);
+                acc_b = mega_nvfp4_unit(qbb, sb_v >> 16, xp + 8u, acc_b);
+            }
+        } else {
+            const uint4* rqa = reinterpret_cast<const uint4*>(rqa_b);
+            const uint16_t* rsa = reinterpret_cast<const uint16_t*>(rsa_b);
+            const uint4* rqb = reinterpret_cast<const uint4*>(rqb_b);
+            const uint16_t* rsb = reinterpret_cast<const uint16_t*>(rsb_b);
+            for (uint32_t u = sl; u < n_units; u += lpr) {
+                const uint4 qa = mega_ldw(rqa + u);
+                const uint32_t sa = mega_ldw(rsa + u);
+                const uint4 qb_v = mega_ldw(rqb + u);
+                const uint32_t sb_v = mega_ldw(rsb + u);
+                const float4* xp = xs + u * 8u;
+                acc_a = mega_nvfp4_unit(qa, sa, xp, acc_a);
+                acc_b = mega_nvfp4_unit(qb_v, sb_v, xp, acc_b);
+            }
         }
     } else {
-        for (uint32_t u = sl; u < n_units; u += lpr) {
-            const uint4 qa = mega_ldw(rqa + u);
-            const uint32_t sa = mega_ldw(rsa + (u >> 1));
-            const uint4 qb_v = mega_ldw(rqb + u);
-            const uint32_t sb_v = mega_ldw(rsb + (u >> 1));
-            const float4* xp = xs + u * 4u;
-            acc_a = mega_q8_unit(qa, sa, xp, acc_a);
-            acc_b = mega_q8_unit(qb_v, sb_v, xp, acc_b);
+        const uint16_t* rsa = reinterpret_cast<const uint16_t*>(rsa_b);
+        const uint16_t* rsb = reinterpret_cast<const uint16_t*>(rsb_b);
+        const uint32_t n_pairs = n_units >> 1;
+        if (aligned32) {
+            uint32_t p = sl;
+            for (; p + lpr < n_pairs; p += 2u * lpr) {
+                uint4 q0aa, q0ab, q0ba, q0bb, q1aa, q1ab, q1ba, q1bb;
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p) * 32u, q0aa, q0ab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p) * 32u, q0ba, q0bb);
+                const uint32_t s0a = mega_ldw(rsa + p);
+                const uint32_t s0b = mega_ldw(rsb + p);
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p + lpr) * 32u, q1aa, q1ab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p + lpr) * 32u, q1ba, q1bb);
+                const uint32_t s1a = mega_ldw(rsa + p + lpr);
+                const uint32_t s1b = mega_ldw(rsb + p + lpr);
+                const float4* xp0 = xs + p * 8u;
+                acc_a = mega_q8_unit(q0aa, s0a, xp0, acc_a);
+                acc_b = mega_q8_unit(q0ba, s0b, xp0, acc_b);
+                acc_a = mega_q8_unit(q0ab, s0a, xp0 + 4u, acc_a);
+                acc_b = mega_q8_unit(q0bb, s0b, xp0 + 4u, acc_b);
+                const float4* xp1 = xs + (p + lpr) * 8u;
+                acc_a = mega_q8_unit(q1aa, s1a, xp1, acc_a);
+                acc_b = mega_q8_unit(q1ba, s1b, xp1, acc_b);
+                acc_a = mega_q8_unit(q1ab, s1a, xp1 + 4u, acc_a);
+                acc_b = mega_q8_unit(q1bb, s1b, xp1 + 4u, acc_b);
+            }
+            if (p < n_pairs) {
+                uint4 qaa, qab, qba, qbb;
+                mega_ldg256_u4x2(rqa_b + static_cast<size_t>(p) * 32u, qaa, qab);
+                mega_ldg256_u4x2(rqb_b + static_cast<size_t>(p) * 32u, qba, qbb);
+                const uint32_t sa = mega_ldw(rsa + p);
+                const uint32_t sb_v = mega_ldw(rsb + p);
+                const float4* xp = xs + p * 8u;
+                acc_a = mega_q8_unit(qaa, sa, xp, acc_a);
+                acc_b = mega_q8_unit(qba, sb_v, xp, acc_b);
+                acc_a = mega_q8_unit(qab, sa, xp + 4u, acc_a);
+                acc_b = mega_q8_unit(qbb, sb_v, xp + 4u, acc_b);
+            }
+        } else {
+            const uint4* rqa = reinterpret_cast<const uint4*>(rqa_b);
+            const uint4* rqb = reinterpret_cast<const uint4*>(rqb_b);
+            for (uint32_t u = sl; u < n_units; u += lpr) {
+                const uint4 qa = mega_ldw(rqa + u);
+                const uint32_t sa = mega_ldw(rsa + (u >> 1));
+                const uint4 qb_v = mega_ldw(rqb + u);
+                const uint32_t sb_v = mega_ldw(rsb + (u >> 1));
+                const float4* xp = xs + u * 4u;
+                acc_a = mega_q8_unit(qa, sa, xp, acc_a);
+                acc_b = mega_q8_unit(qb_v, sb_v, xp, acc_b);
+            }
         }
     }
     const float sum_a = mega_group_sum(acc_a, lpr);
@@ -468,19 +659,27 @@ static __device__ __forceinline__ float mega_stage_norm(
     return inv;
 }
 
-static __device__ __forceinline__ float mega_mix_load_val(
-    const uint64_t* s_states, uint32_t n_states, const float* cur, float inv, uint32_t i, const float* s_p
+static __device__ __forceinline__ float4 mega_mix_load_val4(
+    const uint64_t* s_states, uint32_t n_states, const float4* cur4, float inv, uint32_t i, const float* s_p
 ) {
-    const float xc = __fmul_rn(mega_ld_act(cur + i), inv);
-    float o = 0.0f;
+    const float4 cv = mega_ld_act(cur4 + i);
+    const float wc = s_p[n_states];
+    float ox = __fmul_rn(wc, __fmul_rn(cv.x, inv));
+    float oy = __fmul_rn(wc, __fmul_rn(cv.y, inv));
+    float oz = __fmul_rn(wc, __fmul_rn(cv.z, inv));
+    float ow = __fmul_rn(wc, __fmul_rn(cv.w, inv));
 #pragma unroll
     for (uint32_t s = 0u; s < INK2_MAX_STATES; ++s) {
         if (s < n_states) {
-            const float sv = mega_ld_act(mega_p<const float>(s_states[s]) + i);
-            o = fmaf(s_p[s], sv, o);
+            const float ws = s_p[s];
+            const float4 sv = mega_ld_act(mega_p<const float4>(s_states[s]) + i);
+            ox = fmaf(ws, sv.x, ox);
+            oy = fmaf(ws, sv.y, oy);
+            oz = fmaf(ws, sv.z, oz);
+            ow = fmaf(ws, sv.w, ow);
         }
     }
-    return fmaf(s_p[n_states], xc, o);
+    return make_float4(ox, oy, oz, ow);
 }
 
 static __device__ __forceinline__ void mega_stage_ctrl_in(
@@ -523,43 +722,61 @@ static __device__ __noinline__ void mega_run_mix(
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const float* cur = mega_p<const float>(cur_ptr);
+    const uint32_t n4 = d / 4u;
+    const float4* cur4 = mega_p<const float4>(cur_ptr);
     float ss = 0.0f;
-    for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-        const float v = mega_ld_act(cur + i);
-        ss = fmaf(v, v, ss);
+    for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+        const float4 v = mega_ld_act(cur4 + i);
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
     }
     const float ss_cur = mega_cta_sum(ss, s_w);
     const float inv = mega_rms_inv(ss_cur, d, 1e-6f);
     if (push_ptr != 0u) {
-        float* push = mega_p<float>(push_ptr);
-        for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-            push[i] = __fmul_rn(mega_ld_act(cur + i), inv);
+        float4* push4 = mega_p<float4>(push_ptr);
+        for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+            const float4 v = mega_ld_act(cur4 + i);
+            push4[i] = make_float4(__fmul_rn(v.x, inv), __fmul_rn(v.y, inv), __fmul_rn(v.z, inv), __fmul_rn(v.w, inv));
         }
     }
-    float* out = mega_p<float>(out_ptr);
-    const float* gamma = mega_p<const float>(gamma_ptr);
+    float4* out4 = mega_p<float4>(out_ptr);
+    const float4* gamma4 = mega_p<const float4>(gamma_ptr);
     if (query_ptr == 0u) {
         const float inv_post = mega_rms_inv(ss_cur, d, eps_post);
-        for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-            const float v = mega_ld_act(cur + i);
-            out[i] = gamma != nullptr ? __fmul_rn(__fmul_rn(v, inv_post), mega_ldw(gamma + i)) : v;
+        for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+            const float4 v = mega_ld_act(cur4 + i);
+            if (gamma4 != nullptr) {
+                const float4 g = mega_ldw(gamma4 + i);
+                out4[i] = make_float4(
+                    __fmul_rn(__fmul_rn(v.x, inv_post), g.x),
+                    __fmul_rn(__fmul_rn(v.y, inv_post), g.y),
+                    __fmul_rn(__fmul_rn(v.z, inv_post), g.z),
+                    __fmul_rn(__fmul_rn(v.w, inv_post), g.w)
+                );
+            } else {
+                out4[i] = v;
+            }
         }
         return;
     }
 
-    const float* query = mega_p<const float>(query_ptr);
+    const float4* query4 = mega_p<const float4>(query_ptr);
     float dp[INK2_MAX_STATES + 1u];
 #pragma unroll
     for (uint32_t s = 0u; s <= INK2_MAX_STATES; ++s) dp[s] = 0.0f;
-    for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-        const float xc = __fmul_rn(mega_ld_act(cur + i), inv);
-        const float q = mega_ldw(query + i);
+    for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+        const float4 cv = mega_ld_act(cur4 + i);
+        const float4 q = mega_ldw(query4 + i);
+        const float xc_x = __fmul_rn(cv.x, inv);
+        const float xc_y = __fmul_rn(cv.y, inv);
+        const float xc_z = __fmul_rn(cv.z, inv);
+        const float xc_w = __fmul_rn(cv.w, inv);
 #pragma unroll
         for (uint32_t s = 0u; s <= INK2_MAX_STATES; ++s) {
-            if (s <= n_states) {
-                const float sv = s < n_states ? mega_ld_act(mega_p<const float>(s_states[s]) + i) : xc;
-                dp[s] = fmaf(sv, q, dp[s]);
+            if (s < n_states) {
+                const float4 sv = mega_ld_act(mega_p<const float4>(s_states[s]) + i);
+                dp[s] = fmaf(sv.x, q.x, fmaf(sv.y, q.y, fmaf(sv.z, q.z, fmaf(sv.w, q.w, dp[s]))));
+            } else if (s == n_states) {
+                dp[s] = fmaf(xc_x, q.x, fmaf(xc_y, q.y, fmaf(xc_z, q.z, fmaf(xc_w, q.w, dp[s]))));
             }
         }
     }
@@ -591,20 +808,27 @@ static __device__ __noinline__ void mega_run_mix(
         for (uint32_t s = 0u; s <= n_states; ++s) s_p[s] = __fmul_rn(s_p[s], inv_sum);
     }
     __syncthreads();
-    if (gamma == nullptr) {
-        for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-            out[i] = mega_mix_load_val(s_states, n_states, cur, inv, i, s_p);
+    if (gamma4 == nullptr) {
+        for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+            out4[i] = mega_mix_load_val4(s_states, n_states, cur4, inv, i, s_p);
         }
     } else {
         float part2 = 0.0f;
-        for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-            const float v = mega_mix_load_val(s_states, n_states, cur, inv, i, s_p);
-            out[i] = v;
-            part2 = fmaf(v, v, part2);
+        for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+            const float4 v = mega_mix_load_val4(s_states, n_states, cur4, inv, i, s_p);
+            out4[i] = v;
+            part2 = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, part2))));
         }
         const float inv2 = mega_rms_inv(mega_cta_sum(part2, s_w), d, eps_post);
-        for (uint32_t i = tid; i < d; i += INK2M_THREADS) {
-            out[i] = __fmul_rn(__fmul_rn(out[i], inv2), mega_ldw(gamma + i));
+        for (uint32_t i = tid; i < n4; i += INK2M_THREADS) {
+            const float4 v = out4[i];
+            const float4 g = mega_ldw(gamma4 + i);
+            out4[i] = make_float4(
+                __fmul_rn(__fmul_rn(v.x, inv2), g.x),
+                __fmul_rn(__fmul_rn(v.y, inv2), g.y),
+                __fmul_rn(__fmul_rn(v.z, inv2), g.z),
+                __fmul_rn(__fmul_rn(v.w, inv2), g.w)
+            );
         }
     }
 }
@@ -646,11 +870,21 @@ struct MegaAttnState {
     float acc[8];
 };
 
+static __device__ __forceinline__ float mega_exp2f(float x) {
+#if defined(__CUDA_ARCH__)
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
 static __device__ __forceinline__ void mega_attn_merge(MegaAttnState& lo, const MegaAttnState& hi) {
     const float m = fmaxf(lo.m, hi.m);
     if (m == INK2M_NEG_INF) return;
-    const float fl = lo.m == INK2M_NEG_INF ? 0.0f : expf(__fsub_rn(lo.m, m));
-    const float fh = hi.m == INK2M_NEG_INF ? 0.0f : expf(__fsub_rn(hi.m, m));
+    const float fl = lo.m == INK2M_NEG_INF ? 0.0f : mega_exp2f(__fsub_rn(lo.m, m));
+    const float fh = hi.m == INK2M_NEG_INF ? 0.0f : mega_exp2f(__fsub_rn(hi.m, m));
     lo.l = __fadd_rn(__fmul_rn(lo.l, fl), __fmul_rn(hi.l, fh));
 #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -660,7 +894,7 @@ static __device__ __forceinline__ void mega_attn_merge(MegaAttnState& lo, const 
 }
 
 static __device__ __forceinline__ uint32_t mega_block_size(uint32_t n_keys, uint32_t n_splits) {
-    if (n_splits <= 1u) return n_keys > INK2A_MIN_BLOCK ? n_keys : INK2A_MIN_BLOCK;
+    if (n_splits <= 1u || n_keys < 256u) return n_keys > INK2A_MIN_BLOCK ? n_keys : INK2A_MIN_BLOCK;
     const uint32_t per = (n_keys + n_splits - 2u) / (n_splits - 1u);
     const uint32_t b = ((per + INK2A_MIN_BLOCK - 1u) / INK2A_MIN_BLOCK) * INK2A_MIN_BLOCK;
     return b > INK2A_MIN_BLOCK ? b : INK2A_MIN_BLOCK;
@@ -668,9 +902,9 @@ static __device__ __forceinline__ uint32_t mega_block_size(uint32_t n_keys, uint
 
 static size_t mega_smem_bytes(const Ink2MegaArgs& a) {
     const uint32_t g = a.n_kv_heads > 0u ? (a.n_heads / a.n_kv_heads) : 1u;
-    const size_t s_ctrl = static_cast<size_t>(2u) * a.d * sizeof(float) > static_cast<size_t>(a.rank) * sizeof(float)
-        ? static_cast<size_t>(2u) * a.d * sizeof(float)
-        : static_cast<size_t>(a.rank) * sizeof(float);
+    const size_t ctrl_apply = (static_cast<size_t>((a.rank + 31u) & ~31u) + static_cast<size_t>(INK2M_WARPS * 32u * 2u)) * sizeof(float);
+    size_t s_ctrl = static_cast<size_t>(2u) * a.d * sizeof(float);
+    if (ctrl_apply > s_ctrl) s_ctrl = ctrl_apply;
     const size_t s_down = static_cast<size_t>(a.topk) * a.ff * sizeof(float) + static_cast<size_t>(a.topk) * INK2M_DOWN_ROWS * sizeof(float);
     const size_t s_attn = (static_cast<size_t>(2u * a.head_dim) + static_cast<size_t>(g * a.head_dim)
         + static_cast<size_t>(g * 16u) + static_cast<size_t>(a.head_dim)
@@ -810,12 +1044,17 @@ static __device__ __noinline__ void mega_attn_phase_c(
         const float rv = lane < rel_dim ? __fmul_rn(mega_ld_act(rr + lane), mega_ldw(rc + lane)) : 0.0f;
         const float ssr = mega_warp_sum(__fmul_rn(rv, rv));
         const float rden = fmaxf(sqrtf(ssr), rel_clip_t);
+        constexpr float M_LOG2E_F = 1.4426950408889634f;
         if (lane < 16u) {
-            rf[g * 16u + lane] = lane < rel_dim ? __fmul_rn(__fmul_rn(__fdiv_rn(rv, rden), rel_clip_t), tau_s) : 0.0f;
+            rf[g * 16u + lane] = lane < rel_dim
+                ? __fmul_rn(__fmul_rn(__fmul_rn(__fdiv_rn(rv, rden), rel_clip_t), tau_s), M_LOG2E_F)
+                : 0.0f;
         }
     }
     __syncthreads();
 
+    constexpr float M_LOG2E_F = 1.4426950408889634f;
+    const float kq_scale_l2 = __fmul_rn(kq_scale, M_LOG2E_F);
     const uint32_t lpk = hd / 8u;
     const uint32_t sub = lane % lpk;
     const uint32_t sub_mask = (lpk >= 32u) ? 0xffffffffu : (((1u << lpk) - 1u) << (lane - sub));
@@ -823,10 +1062,10 @@ static __device__ __noinline__ void mega_attn_phase_c(
     const uint32_t slot = warp * n_slot_w + lane / lpk;
     const uint32_t n_slots = INK2M_WARPS * n_slot_w;
     MegaAttnState stt[GQ];
-    float sink_g[GQ];
+    float sink_g_l2[GQ];
 #pragma unroll
     for (uint32_t g = 0u; g < GQ; ++g) {
-        sink_g[g] = mega_ld_act(mega_p<const float>(sink_ptr) + hk * GQ + g);
+        sink_g_l2[g] = __fmul_rn(mega_ld_act(mega_p<const float>(sink_ptr) + hk * GQ + g), M_LOG2E_F);
 #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             stt[g].acc[i] = 0.0f;
@@ -846,8 +1085,8 @@ static __device__ __noinline__ void mega_attn_phase_c(
             vr = reinterpret_cast<const uint4*>(vwin)[sub];
         } else {
             const size_t row = static_cast<size_t>(kp % kv_cap) * kv_dim + hk * hd;
-            kr = mega_ld_act(reinterpret_cast<const uint4*>(kv_kc + row) + sub);
-            vr = mega_ld_act(reinterpret_cast<const uint4*>(kv_vc + row) + sub);
+            kr = mega_ldw(reinterpret_cast<const uint4*>(kv_kc + row) + sub);
+            vr = mega_ldw(reinterpret_cast<const uint4*>(kv_vc + row) + sub);
         }
         float kw[8], vw[8];
         mega_h8(kr, kw);
@@ -877,10 +1116,10 @@ static __device__ __noinline__ void mega_attn_phase_c(
                 dot = __fadd_rn(dot, __shfl_xor_sync(sub_mask, dot, o));
                 bias = __fadd_rn(bias, __shfl_xor_sync(sub_mask, bias, o));
             }
-            const float sc_val = __fadd_rn(__fmul_rn(dot, kq_scale), __fsub_rn(bias, sink_g[g]));
+            const float sc_val = __fadd_rn(__fmul_rn(dot, kq_scale_l2), __fsub_rn(bias, sink_g_l2[g]));
             const float mn = fmaxf(stt[g].m, sc_val);
-            const float fl = stt[g].m == INK2M_NEG_INF ? 0.0f : expf(__fsub_rn(stt[g].m, mn));
-            const float p = expf(__fsub_rn(sc_val, mn));
+            const float fl = stt[g].m == INK2M_NEG_INF ? 0.0f : mega_exp2f(__fsub_rn(stt[g].m, mn));
+            const float p = mega_exp2f(__fsub_rn(sc_val, mn));
             stt[g].l = fmaf(stt[g].l, fl, p);
 #pragma unroll
             for (uint32_t i = 0u; i < 8u; ++i) stt[g].acc[i] = fmaf(p, vw[i], __fmul_rn(stt[g].acc[i], fl));
@@ -936,8 +1175,8 @@ static __device__ __noinline__ void mega_attn_phase_c(
             const uint32_t h = hk * GQ + g;
             if (n_act == 1u) {
                 const float mx = fmaxf(st_tot.m, 0.0f);
-                const float sc = st_tot.m == INK2M_NEG_INF ? 0.0f : expf(__fsub_rn(st_tot.m, mx));
-                const float denom = __fadd_rn(__fmul_rn(st_tot.l, sc), expf(-mx));
+                const float sc = st_tot.m == INK2M_NEG_INF ? 0.0f : mega_exp2f(__fsub_rn(st_tot.m, mx));
+                const float denom = __fadd_rn(__fmul_rn(st_tot.l, sc), mega_exp2f(-mx));
                 const float scale = __fdiv_rn(sc, denom);
                 const float* gr = mega_p<const float>(gate_raw_ptr) + h * hd + 8u * lane;
                 float* out = mega_p<float>(attn_out_ptr) + h * hd + 8u * lane;
@@ -1073,13 +1312,13 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
                 __syncthreads();
             }
             mega_barrier(bar, epoch);
-            const uint32_t c_groups = (d + INK2M_THREADS - 1u) / INK2M_THREADS;
+            const uint32_t n_tiles = (d + 31u) / 32u;
             float* s_gp = reinterpret_cast<float*>(mega_dyn_smem);
+            float* s_red = s_gp + ((a.rank + 31u) & ~31u);
             uint32_t cached_ci = 0xFFFFFFFFu;
-            for (uint32_t t = cta; t < 3u * c_groups; t += n_cta) {
-                const uint32_t ci = t / c_groups;
+            for (uint32_t t = cta; t < 3u * n_tiles; t += n_cta) {
+                const uint32_t ci = t / n_tiles;
                 if (ci != cached_ci) {
-                    if (cached_ci != 0xFFFFFFFFu) __syncthreads();
                     const float* gp = mega_p<const float>(mega_a_ctrl_g(a, ci));
                     for (uint32_t r = tid; r < a.rank; r += INK2M_THREADS) {
                         s_gp[r] = mega_ld_act(gp + r);
@@ -1087,23 +1326,38 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
                     __syncthreads();
                     cached_ci = ci;
                 }
-                const uint32_t c = (t % c_groups) * INK2M_THREADS + tid;
+                const uint32_t c = (t % n_tiles) * 32u + lane;
+                float ag = 0.0f;
+                float af = 0.0f;
                 if (c < d) {
                     const Ink2Mat cg = mega_load_mat(&vp->ctrl_gain[ci]);
                     const Ink2Mat cf = mega_load_mat(&vp->ctrl_forget[ci]);
-                    float ag = 0.0f;
-                    float af = 0.0f;
-                    for (uint32_t r = 0u; r < a.rank; ++r) {
+                    for (uint32_t r = warp; r < a.rank; r += INK2M_WARPS) {
                         const float gv = s_gp[r];
                         ag = fmaf(mega_ctrl_w(cg, r, c), gv, ag);
                         af = fmaf(mega_ctrl_w(cf, r, c), gv, af);
                     }
+                }
+                const uint32_t sidx = (warp * 32u + lane) * 2u;
+                s_red[sidx] = ag;
+                s_red[sidx + 1u] = af;
+                __syncthreads();
+                if (warp == 0u && c < d) {
+                    float ag_tot = s_red[lane * 2u];
+                    float af_tot = s_red[lane * 2u + 1u];
+#pragma unroll
+                    for (uint32_t w = 1u; w < INK2M_WARPS; ++w) {
+                        const uint32_t idx = (w * 32u + lane) * 2u;
+                        ag_tot = __fadd_rn(ag_tot, s_red[idx]);
+                        af_tot = __fadd_rn(af_tot, s_red[idx + 1u]);
+                    }
                     const float cur_v = mega_ld_act(mega_p<const float>(ci == 0u ? inp0 : (ci == 1u ? inp1 : inp2)) + c);
                     const float msg_v = mega_ld_act(mega_p<const float>(mega_a_msg(a, ci)) + c);
-                    const float fg = __fmul_rn(tanhf(af), cur_v);
-                    const float gn = __fmul_rn(tanhf(ag), msg_v);
+                    const float fg = __fmul_rn(tanhf(af_tot), cur_v);
+                    const float gn = __fmul_rn(tanhf(ag_tot), msg_v);
                     mega_p<float>(mega_a_u_in(a, ci))[c] = __fadd_rn(__fsub_rn(cur_v, fg), gn);
                 }
+                if (t + n_cta < 3u * n_tiles) __syncthreads();
             }
             mega_barrier(bar, epoch);
             inp0 = a.u_in[0];
@@ -1258,10 +1512,10 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
                             for (uint32_t i = 0u; i < 8u; ++i) hi.acc[i] = mega_ld_act(ps + 2u + 8u * lane + i);
                             mega_attn_merge(acc_st, hi);
                         }
-                        // Extra zero sink logit.
+                        // Extra zero sink logit (also 0 in log2 space).
                         const float mx = fmaxf(acc_st.m, 0.0f);
-                        const float sc = acc_st.m == INK2M_NEG_INF ? 0.0f : expf(__fsub_rn(acc_st.m, mx));
-                        const float denom = __fadd_rn(__fmul_rn(acc_st.l, sc), expf(-mx));
+                        const float sc = acc_st.m == INK2M_NEG_INF ? 0.0f : mega_exp2f(__fsub_rn(acc_st.m, mx));
+                        const float denom = __fadd_rn(__fmul_rn(acc_st.l, sc), mega_exp2f(-mx));
                         const float scale = __fdiv_rn(sc, denom);
                         const float* gr = mega_p<const float>(a.gate_raw) + h * hd + 8u * lane;
                         float* out = mega_p<float>(a.attn_out) + h * hd + 8u * lane;
@@ -1342,29 +1596,45 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
                 __syncthreads();
             }
             mega_barrier(bar, epoch);
-            const uint32_t c_groups = (d + INK2M_THREADS - 1u) / INK2M_THREADS;
-            if (cta < c_groups) {
+            const uint32_t n_tiles = (d + 31u) / 32u;
+            if (cta < n_tiles) {
                 const Ink2Mat cg = mega_load_mat(&vp->ctrl_gain[ci]);
                 const Ink2Mat cf = mega_load_mat(&vp->ctrl_forget[ci]);
                 float* s_gp = reinterpret_cast<float*>(mega_dyn_smem);
+                float* s_red = s_gp + ((a.rank + 31u) & ~31u);
                 const float* gp = mega_p<const float>(mega_a_ctrl_g(a, ci));
                 for (uint32_t r = tid; r < a.rank; r += INK2M_THREADS) {
                     s_gp[r] = mega_ld_act(gp + r);
                 }
                 __syncthreads();
-                for (uint32_t cg_i = cta; cg_i < c_groups; cg_i += n_cta) {
-                    const uint32_t c = cg_i * INK2M_THREADS + tid;
+                for (uint32_t t = cta; t < n_tiles; t += n_cta) {
+                    const uint32_t c = t * 32u + lane;
+                    float ag = 0.0f, af = 0.0f;
                     if (c < d) {
-                        float ag = 0.0f, af = 0.0f;
-                        for (uint32_t r = 0u; r < a.rank; ++r) {
+                        for (uint32_t r = warp; r < a.rank; r += INK2M_WARPS) {
                             const float gv = s_gp[r];
                             ag = fmaf(mega_ctrl_w(cg, r, c), gv, ag);
                             af = fmaf(mega_ctrl_w(cf, r, c), gv, af);
                         }
+                    }
+                    const uint32_t sidx = (warp * 32u + lane) * 2u;
+                    s_red[sidx] = ag;
+                    s_red[sidx + 1u] = af;
+                    __syncthreads();
+                    if (warp == 0u && c < d) {
+                        float ag_tot = s_red[lane * 2u];
+                        float af_tot = s_red[lane * 2u + 1u];
+#pragma unroll
+                        for (uint32_t w = 1u; w < INK2M_WARPS; ++w) {
+                            const uint32_t idx = (w * 32u + lane) * 2u;
+                            ag_tot = __fadd_rn(ag_tot, s_red[idx]);
+                            af_tot = __fadd_rn(af_tot, s_red[idx + 1u]);
+                        }
                         const float cur_v = mega_ld_act(mega_p<const float>(a.ffn_mixed) + c);
                         const float msg_v = mega_ld_act(mega_p<const float>(mega_a_msg(a, ci)) + c);
-                        mega_p<float>(a.u_ffn)[c] = __fadd_rn(__fsub_rn(cur_v, __fmul_rn(tanhf(af), cur_v)), __fmul_rn(tanhf(ag), msg_v));
+                        mega_p<float>(a.u_ffn)[c] = __fadd_rn(__fsub_rn(cur_v, __fmul_rn(tanhf(af_tot), cur_v)), __fmul_rn(tanhf(ag_tot), msg_v));
                     }
+                    if (t + n_cta < n_tiles) __syncthreads();
                 }
             }
             mega_barrier(bar, epoch);
@@ -1392,8 +1662,9 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
             }
             mega_barrier(bar, epoch);
 
-            // 9. Top-K expert selection on CTA 0.
-            if (cta == 0u) {
+            // 9. Top-K expert selection computed locally in every CTA (eliminates one grid barrier per visit).
+            // xs[0..d/4) remains untouched so Step 10 reuses the staged normed ffn_in directly.
+            {
                 float* tk_scr = reinterpret_cast<float*>(xs + d / 4u);
                 float* s_sel = tk_scr;
                 float* s_prob = s_sel + INK2_MAX_EXPERTS;
@@ -1429,18 +1700,15 @@ __global__ void __launch_bounds__(INK2M_THREADS, 2) ink2_mega_decode_kernel(cons
                     for (uint32_t k = 0u; k < a.topk; ++k) sum = __fadd_rn(sum, s_wr[k]);
                     float w = __fdiv_rn(s_wr[tid], __fadd_rn(sum, 1e-20f));
                     if (a.exp_w_scale != 0.0f && a.exp_w_scale != 1.0f) w = __fmul_rn(w, a.exp_w_scale);
-                    mega_p<uint32_t>(a.topk_ids)[tid] = s_ids[tid];
-                    mega_p<float>(a.topk_w)[tid] = w;
+                    s_tk_ids[tid] = s_ids[tid];
+                    s_tk_w[tid] = w;
+                    if (cta == 0u) {
+                        mega_p<uint32_t>(a.topk_ids)[tid] = s_ids[tid];
+                        mega_p<float>(a.topk_w)[tid] = w;
+                    }
                 }
+                __syncthreads();
             }
-            mega_barrier(bar, epoch);
-
-            // Cache topk_ids & topk_w in CTA SMEM. xs[0..d/4) still holds normed ffn_in!
-            if (tid < a.topk) {
-                s_tk_ids[tid] = mega_ld_act(mega_p<const uint32_t>(a.topk_ids) + tid);
-                s_tk_w[tid] = mega_ld_act(mega_p<const float>(a.topk_w) + tid);
-            }
-            __syncthreads();
 
             // 10. MoE gate_up + SiTU -> moe_act[topk][ff].
             {

@@ -363,6 +363,8 @@ pub struct PfDims {
     pub n_pool: usize,
     /// Attention inputs that need bf16 copies (F32 or BF16 dense attention weights), 0 to 3.
     pub bf16_attn_inputs: usize,
+    /// True when MoE expert weights (`ffn_gate_up_exps` / `ffn_down_exps`) use BF16.
+    pub bf16_experts: bool,
 }
 
 /// Spare bytes per allocation, the same margin the decode engine keeps.
@@ -427,6 +429,9 @@ pub fn scratch_buffers(m: &PfDims, cap: usize, tier: Fp4Tier) -> Vec<(&'static s
     }
     v.push(("ink2pf.act_ao", int16_act_bytes(cap, m.q_dim)));
     v.push(("ink2pf.act_mid", int16_act_bytes(pairs, m.ff)));
+    if m.bf16_experts {
+        v.push(("ink2pf.bf_mid", bf16_pair_bytes(pairs, m.ff)));
+    }
     // bf16 copies: the FFN input (router), the controller down input [cur; msg], the
     // controller bottleneck, and the attention inputs of F32 or BF16 dense weights.
     v.push(("ink2pf.bf_ffn", bf16_pair_bytes(cap, m.d)));
@@ -818,6 +823,7 @@ mod tests {
             n_heads: 24,
             n_pool: 12,
             bf16_attn_inputs: 0,
+            bf16_experts: false,
         }
     }
 

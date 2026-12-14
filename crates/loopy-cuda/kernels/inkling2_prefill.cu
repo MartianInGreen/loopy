@@ -39,7 +39,7 @@
 // The Rust mirror in src/inkling2_prefill.rs asserts the same sizes.
 static_assert(sizeof(Ink2PfMat) == 40 && sizeof(Ink2PfEmbedArgs) == 72, "ABI drift");
 static_assert(sizeof(Ink2PfMixCol) == 104 && sizeof(Ink2PfMixArgs) == 848, "ABI drift");
-static_assert(sizeof(Ink2PfAct) == 48 && sizeof(Ink2PfPrepArgs) == 168, "ABI drift");
+static_assert(sizeof(Ink2PfAct) == 48 && sizeof(Ink2PfPrepArgs) == 168 && sizeof(Ink2PfPrepMultiArgs) == 512, "ABI drift");
 static_assert(sizeof(Ink2PfSeg) == 56 && sizeof(Ink2PfMmArgs) == 608, "ABI drift");
 static_assert(sizeof(Ink2PfPlan) == 64 && sizeof(Ink2PfBgemmArgs) == 176, "ABI drift");
 static_assert(sizeof(Ink2PfRouteArgs) == 80 && sizeof(Ink2PfCombineArgs) == 48, "ABI drift");
@@ -128,9 +128,22 @@ static inline bool pf_pdl_enabled() {
     static int enabled = -1;
     if (enabled < 0) {
         const char* v = getenv("LOOPY_INKLING2_PREFILL_PDL");
-        enabled = (v == nullptr || v[0] == '\0' || v[0] != '0') ? 1 : 0;
+        enabled = (v != nullptr && v[0] == '1') ? 1 : 0;
     }
     return enabled != 0;
+}
+
+static inline bool pf_batch_pdl_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("LOOPY_INKLING2_BATCH_PDL");
+        enabled = (v != nullptr && v[0] == '1') ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static inline bool pf_pdl_for(uint32_t n_tok) {
+    return n_tok <= 32u ? pf_batch_pdl_enabled() : pf_pdl_enabled();
 }
 
 static inline bool pf_k128_enabled() {
@@ -142,9 +155,18 @@ static inline bool pf_k128_enabled() {
     return enabled != 0;
 }
 
+static inline uint32_t pf_batch_splitk_mult() {
+    static uint32_t mult = 0u;
+    if (mult == 0u) {
+        const char* v = getenv("LOOPY_INKLING2_PF_SPLITK_MULT");
+        mult = (v != nullptr && v[0] >= '1' && v[0] <= '4') ? static_cast<uint32_t>(v[0] - '0') : 2u;
+    }
+    return mult;
+}
+
 template <typename... KArgs, typename... Args>
-static inline int32_t pf_launch(
-    void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, uint64_t stream, Args&&... args
+static inline int32_t pf_launch_pdl(
+    bool use_pdl, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, uint64_t stream, Args&&... args
 ) {
     cudaLaunchAttribute attr[1] = {};
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -154,7 +176,7 @@ static inline int32_t pf_launch(
     cfg.blockDim = block;
     cfg.dynamicSmemBytes = smem;
     cfg.stream = pf_stream(stream);
-    if (pf_pdl_enabled()) {
+    if (use_pdl) {
         cfg.attrs = attr;
         cfg.numAttrs = 1;
     }
@@ -172,6 +194,10 @@ __device__ __forceinline__ float pf_embed_val(const Ink2PfEmbedArgs& a, uint32_t
         const signed char* q = pf_p<const signed char>(a.embd.qs);
         const float d = __half2float(pf_ldw(&sc[static_cast<size_t>(tok) * (n / 32u) + (i >> 5)]));
         return d * static_cast<float>(pf_ldw(&q[static_cast<size_t>(tok) * n + i]));
+    }
+    if (a.embd.fmt == INK2PF_FMT_BF16) {
+        const unsigned short* q = pf_p<const unsigned short>(a.embd.qs);
+        return __uint_as_float(static_cast<uint32_t>(pf_ldw(&q[static_cast<size_t>(tok) * n + i])) << 16);
     }
     return pf_ldw(&pf_p<const float>(a.embd.qs)[static_cast<size_t>(tok) * n + i]);
 }
@@ -437,10 +463,7 @@ __device__ __forceinline__ float pf_warp_max(float v) {
 // to shared memory, then out to every requested encoding.
 // ---------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
-    LOOPY_PDL_ENTRY();
-    extern __shared__ float pf_prep_smem[];
-    const uint32_t t = blockIdx.x;
+__device__ __forceinline__ void pf_prep_body(const Ink2PfPrepArgs& a, uint32_t t, float* pf_prep_smem) {
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -460,17 +483,20 @@ __global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
             float part = 0.0f;
             if (vec4) {
                 const float4* x4 = reinterpret_cast<const float4*>(x);
+                float4* r4 = reinterpret_cast<float4*>(row + s * d);
                 for (uint32_t i = tid; i < (d >> 2); i += blockDim.x) {
                     const float4 v = loopy_ld_act(&x4[i]);
                     part = fmaf(v.x, v.x, part);
                     part = fmaf(v.y, v.y, part);
                     part = fmaf(v.z, v.z, part);
                     part = fmaf(v.w, v.w, part);
+                    r4[i] = v;
                 }
             } else {
                 for (uint32_t i = tid; i < d; i += blockDim.x) {
                     const float xv = loopy_ld_act(&x[i]);
                     part = fmaf(xv, xv, part);
+                    row[s * d + i] = xv;
                 }
             }
             inv = pf_rms_inv(pf_cta_sum(part, red), d, a.eps);
@@ -480,7 +506,7 @@ __global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
             const float4* g4 = reinterpret_cast<const float4*>(gamma);
             float4* r4 = reinterpret_cast<float4*>(row + s * d);
             for (uint32_t i = tid; i < (d >> 2); i += blockDim.x) {
-                float4 v = loopy_ld_act(&x4[i]);
+                float4 v = (a.norm != 0u) ? r4[i] : loopy_ld_act(&x4[i]);
                 if (a.norm != 0u) {
                     v.x *= inv;
                     v.y *= inv;
@@ -498,7 +524,7 @@ __global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
             }
         } else {
             for (uint32_t i = tid; i < d; i += blockDim.x) {
-                float v = loopy_ld_act(&x[i]);
+                float v = (a.norm != 0u) ? row[s * d + i] : loopy_ld_act(&x[i]);
                 if (a.norm != 0u) v = v * inv;
                 if (gamma != nullptr) v = v * pf_ldw(&gamma[i]);
                 row[s * d + i] = v;
@@ -608,6 +634,22 @@ __global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
     }
 }
 
+__global__ void __launch_bounds__(256) pf_prep_kernel(Ink2PfPrepArgs a) {
+    LOOPY_PDL_ENTRY();
+    extern __shared__ float pf_prep_smem[];
+    pf_prep_body(a, blockIdx.x, pf_prep_smem);
+}
+
+__global__ void __launch_bounds__(256) pf_prep_multi_kernel(Ink2PfPrepMultiArgs m) {
+    LOOPY_PDL_ENTRY();
+    extern __shared__ float pf_prep_smem[];
+    const uint32_t idx = blockIdx.y;
+    if (idx >= m.n_items) return;
+    const Ink2PfPrepArgs& a = m.item[idx];
+    if (blockIdx.x >= a.n_tok) return;
+    pf_prep_body(a, blockIdx.x, pf_prep_smem);
+}
+
 __global__ void __launch_bounds__(256) pf_prep_batch_kernel(Ink2PfCtrlBatchArgs b) {
     LOOPY_PDL_ENTRY();
     extern __shared__ float pf_prepb_smem[];
@@ -616,7 +658,9 @@ __global__ void __launch_bounds__(256) pf_prep_batch_kernel(Ink2PfCtrlBatchArgs 
     const uint32_t tid = threadIdx.x;
     const uint32_t d = b.d;
     const uint32_t w = 2u * d;
-    float* red = pf_prepb_smem;
+    const bool cache_x = (d & 3u) == 0u && (static_cast<size_t>(d) + 8u) * sizeof(float) <= 48u * 1024u;
+    float* sx = cache_x ? pf_prepb_smem : nullptr;
+    float* red = cache_x ? (pf_prepb_smem + d) : pf_prepb_smem;
     const size_t base = (static_cast<size_t>(c) * b.n_tok + t) * w;
     __nv_bfloat16* hi = pf_p<__nv_bfloat16>(b.bf_ctrl_hi) + base;
     __nv_bfloat16* lo = b.bf_ctrl_lo != 0u ? (pf_p<__nv_bfloat16>(b.bf_ctrl_lo) + base) : nullptr;
@@ -625,12 +669,14 @@ __global__ void __launch_bounds__(256) pf_prep_batch_kernel(Ink2PfCtrlBatchArgs 
         float part = 0.0f;
         if ((d & 3u) == 0u) {
             const float4* x4 = reinterpret_cast<const float4*>(x);
+            float4* sx4 = cache_x ? reinterpret_cast<float4*>(sx) : nullptr;
             for (uint32_t i = tid; i < (d >> 2); i += blockDim.x) {
                 const float4 v = loopy_ld_act(&x4[i]);
                 part = fmaf(v.x, v.x, part);
                 part = fmaf(v.y, v.y, part);
                 part = fmaf(v.z, v.z, part);
                 part = fmaf(v.w, v.w, part);
+                if (sx4 != nullptr) sx4[i] = v;
             }
         } else {
             for (uint32_t i = tid; i < d; i += blockDim.x) {
@@ -643,10 +689,11 @@ __global__ void __launch_bounds__(256) pf_prep_batch_kernel(Ink2PfCtrlBatchArgs 
         __nv_bfloat16* ls = lo != nullptr ? (lo + s * d) : nullptr;
         if ((d & 1u) == 0u) {
             const float2* x2 = reinterpret_cast<const float2*>(x);
+            const float2* sx2 = cache_x ? reinterpret_cast<const float2*>(sx) : nullptr;
             __nv_bfloat162* hs2 = reinterpret_cast<__nv_bfloat162*>(hs);
             __nv_bfloat162* ls2 = ls != nullptr ? reinterpret_cast<__nv_bfloat162*>(ls) : nullptr;
             for (uint32_t i = tid; i < (d >> 1); i += blockDim.x) {
-                float2 v = loopy_ld_act(&x2[i]);
+                float2 v = sx2 != nullptr ? sx2[i] : loopy_ld_act(&x2[i]);
                 v.x *= inv;
                 v.y *= inv;
                 if (ls2 != nullptr) {
@@ -666,6 +713,7 @@ __global__ void __launch_bounds__(256) pf_prep_batch_kernel(Ink2PfCtrlBatchArgs 
                 else hs[i] = __float2bfloat16_rn(v);
             }
         }
+        if (cache_x && s == 0u) __syncthreads();
     }
 }
 
@@ -1447,8 +1495,8 @@ static inline int32_t pf_set_smem_attr(const void* fn, size_t smem, bool& attr_d
 extern "C" int32_t loopy_cuda_ink2pf_embed(uint64_t stream, const Ink2PfEmbedArgs* args) {
     const Ink2PfEmbedArgs a = *args;
     if (a.n_tok == 0u) return PF_BAD;
-    if (a.embd.fmt != INK2PF_FMT_Q8_0 && a.embd.fmt != INK2PF_FMT_F32) return PF_BAD;
-    return pf_launch(pf_embed_kernel, dim3(a.n_tok), dim3(256), 8u * sizeof(float), stream, a);
+    if (a.embd.fmt != INK2PF_FMT_Q8_0 && a.embd.fmt != INK2PF_FMT_BF16 && a.embd.fmt != INK2PF_FMT_F32) return PF_BAD;
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_embed_kernel, dim3(a.n_tok), dim3(256), 8u * sizeof(float), stream, a);
 }
 
 struct Ink2PfMixGroup {
@@ -1692,42 +1740,68 @@ extern "C" int32_t loopy_cuda_ink2pf_mix(uint64_t stream, const Ink2PfMixArgs* a
         const uint32_t cap_gc = max_gc == 1u ? 1u : 4u;
         const size_t smem = (static_cast<size_t>(a.d) + cap_gc * (INK2PF_MAX_STATES + 1u) * 9u) * sizeof(float);
         if (smem <= 48u * 1024u) {
+            const bool use_pdl = pf_pdl_for(a.n_tok);
             if (cap_gc == 1u) {
-                return pf_launch(pf_mix_grouped_kernel<1u>, dim3(ga.n_grp, a.n_tok), dim3(256), smem, stream, ga);
+                return pf_launch_pdl(use_pdl, pf_mix_grouped_kernel<1u>, dim3(ga.n_grp, a.n_tok), dim3(256), smem, stream, ga);
             }
-            return pf_launch(pf_mix_grouped_kernel<4u>, dim3(ga.n_grp, a.n_tok), dim3(256), smem, stream, ga);
+            return pf_launch_pdl(use_pdl, pf_mix_grouped_kernel<4u>, dim3(ga.n_grp, a.n_tok), dim3(256), smem, stream, ga);
         }
     }
     const size_t smem = ((a.d & 3u) == 0u && static_cast<size_t>(a.d) * sizeof(float) <= 40u * 1024u)
         ? (static_cast<size_t>(a.d) + 8u * (INK2PF_MAX_STATES + 1u)) * sizeof(float)
         : 8u * sizeof(float);
-    return pf_launch(pf_mix_kernel, dim3(a.n_col, a.n_tok), dim3(256), smem, stream, a);
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_mix_kernel, dim3(a.n_col, a.n_tok), dim3(256), smem, stream, a);
+}
+
+static inline bool pf_prep_smem_for(const Ink2PfPrepArgs& a, size_t& smem) {
+    if (a.n_tok == 0u || a.d == 0u || (a.d % 32u) != 0u || a.flags == 0u) return false;
+    if (a.x2 != 0u && (a.gamma != 0u || a.norm == 0u)) return false;
+    if ((a.flags & INK2PF_PREP_FP4) != 0u && a.a_fp4.kind != INK2PF_ACT_FP4 && a.a_fp4.kind != INK2PF_ACT_FP4X2) return false;
+    if ((a.flags & INK2PF_PREP_INT16) != 0u && a.a_int.kind != INK2PF_ACT_INT16) return false;
+    if ((a.flags & INK2PF_PREP_INT8) != 0u && a.a_int.kind != INK2PF_ACT_INT8) return false;
+    const size_t w = static_cast<size_t>(a.d) * (a.x2 != 0u ? 2u : 1u);
+    smem = (w + 8u) * sizeof(float);
+    return smem <= 48u * 1024u;
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_prep(uint64_t stream, const Ink2PfPrepArgs* args) {
     const Ink2PfPrepArgs a = *args;
-    if (a.n_tok == 0u || a.d == 0u || (a.d % 32u) != 0u || a.flags == 0u) return PF_BAD;
-    if (a.x2 != 0u && (a.gamma != 0u || a.norm == 0u)) return PF_BAD;
-    if ((a.flags & INK2PF_PREP_FP4) != 0u && a.a_fp4.kind != INK2PF_ACT_FP4 && a.a_fp4.kind != INK2PF_ACT_FP4X2) return PF_BAD;
-    if ((a.flags & INK2PF_PREP_INT16) != 0u && a.a_int.kind != INK2PF_ACT_INT16) return PF_BAD;
-    if ((a.flags & INK2PF_PREP_INT8) != 0u && a.a_int.kind != INK2PF_ACT_INT8) return PF_BAD;
-    const size_t w = static_cast<size_t>(a.d) * (a.x2 != 0u ? 2u : 1u);
-    const size_t smem = (w + 8u) * sizeof(float);
-    if (smem > 48u * 1024u) return PF_BAD;
-    return pf_launch(pf_prep_kernel, dim3(a.n_tok), dim3(256), smem, stream, a);
+    size_t smem = 0u;
+    if (!pf_prep_smem_for(a, smem)) return PF_BAD;
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_prep_kernel, dim3(a.n_tok), dim3(256), smem, stream, a);
+}
+
+extern "C" int32_t loopy_cuda_ink2pf_prep_multi(uint64_t stream, const Ink2PfPrepMultiArgs* args) {
+    if (args == nullptr) return PF_BAD;
+    const Ink2PfPrepMultiArgs m = *args;
+    if (m.n_items == 0u || m.n_items > 3u) return PF_BAD;
+    uint32_t max_ntok = 0u;
+    size_t max_smem = 0u;
+    for (uint32_t i = 0u; i < m.n_items; ++i) {
+        size_t sm = 0u;
+        if (!pf_prep_smem_for(m.item[i], sm)) return PF_BAD;
+        if (m.item[i].n_tok > max_ntok) max_ntok = m.item[i].n_tok;
+        if (sm > max_smem) max_smem = sm;
+    }
+    return pf_launch_pdl(
+        pf_pdl_for(max_ntok), pf_prep_multi_kernel, dim3(max_ntok, m.n_items), dim3(256), max_smem, stream, m
+    );
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_quantize(uint64_t stream, uint64_t x, uint32_t n, uint32_t k, const Ink2PfAct* act) {
     if (n == 0u || k == 0u || (k % 32u) != 0u) return PF_BAD;
     if (act->kind != INK2PF_ACT_INT16 && act->kind != INK2PF_ACT_INT8) return PF_BAD;
     const size_t n_vec4 = static_cast<size_t>(n) * k / 4u;
+    const bool use_pdl = pf_pdl_for(n);
     if (act->kind == INK2PF_ACT_INT8) {
-        return pf_launch(
+        return pf_launch_pdl(
+            use_pdl,
             pf_quantize_kernel<true>, dim3(pf_blocks(n_vec4, 256u)), dim3(256), 0u, stream,
             pf_p<const float>(x), n_vec4, pf_p<uint32_t>(act->q), nullptr, pf_p<float>(act->scale)
         );
     }
-    return pf_launch(
+    return pf_launch_pdl(
+        use_pdl,
         pf_quantize_kernel<false>, dim3(pf_blocks(n_vec4, 256u)), dim3(256), 0u, stream,
         pf_p<const float>(x), n_vec4, pf_p<uint32_t>(act->q), pf_p<uint32_t>(act->q2), pf_p<float>(act->scale)
     );
@@ -1771,7 +1845,8 @@ extern "C" int32_t loopy_cuda_ink2pf_mem_info(uint64_t* free_bytes, uint64_t* to
 extern "C" int32_t loopy_cuda_ink2pf_gemm_supported(uint32_t fmt, uint32_t n_cols, uint32_t is_moe) {
     if (n_cols == 0u) return 0;
     if (fmt == INK2PF_FMT_Q8_0 || fmt == INK2PF_FMT_NVFP4) return (n_cols % 64u) == 0u ? 1 : 0;
-    if (fmt == INK2PF_FMT_F32 || fmt == INK2PF_FMT_BF16) return (is_moe == 0u && (n_cols % 32u) == 0u) ? 1 : 0;
+    if (fmt == INK2PF_FMT_BF16) return (n_cols % 32u) == 0u ? 1 : 0;
+    if (fmt == INK2PF_FMT_F32) return (is_moe == 0u && (n_cols % 32u) == 0u) ? 1 : 0;
     return 0;
 }
 
@@ -1834,11 +1909,11 @@ static int32_t pf_mm_ensure_attr(int* max_blocks_out = nullptr) {
 
 // Opt-in shared memory is set once per instance, before its first launch.
 template <uint32_t BN, int MODE, int EPI, bool PERSIST = false>
-static int32_t pf_mm_go(dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_go(bool use_pdl, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     constexpr size_t smem = pfx::smem_bytes<BN, MODE, EPI>();
     const int32_t ae = pf_mm_ensure_attr<BN, MODE, EPI, PERSIST>();
     if (ae != 0) return ae;
-    return pf_launch(pfx::mm_kernel<BN, MODE, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
+    return pf_launch_pdl(use_pdl, pfx::mm_kernel<BN, MODE, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
 }
 
 template <uint32_t BN, int EPI, bool PERSIST>
@@ -1860,15 +1935,84 @@ static int32_t pf_mm_k128_ensure_attr(int* max_blocks_out = nullptr) {
 }
 
 template <uint32_t BN, int EPI, bool PERSIST = false>
-static int32_t pf_mm_k128_go(dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_k128_go(bool use_pdl, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     constexpr size_t smem = pfx::smem_bytes_f4_k128<BN, EPI>();
     const int32_t ae = pf_mm_k128_ensure_attr<BN, EPI, PERSIST>();
     if (ae != 0) return ae;
-    return pf_launch(pfx::mm_kernel_f4f_k128<BN, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
+    return pf_launch_pdl(use_pdl, pfx::mm_kernel_f4f_k128<BN, EPI, PERSIST>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
+}
+
+template <uint32_t BN, int EPI, bool PERSIST, bool SPLIT_X>
+static int32_t pf_mm_bf16_ensure_attr(int* max_blocks_out = nullptr) {
+    constexpr size_t smem = pfx::smem_bytes_bf16<BN, EPI, SPLIT_X>();
+    static bool attr_done = false;
+    static int max_blocks = 0;
+    const int32_t ae = pf_set_smem_attr(reinterpret_cast<const void*>(pfx::mm_kernel_bf16<BN, EPI, PERSIST, SPLIT_X>), smem, attr_done);
+    if (ae != 0) return ae;
+    if (max_blocks_out != nullptr) {
+        if (max_blocks == 0) {
+            int mb = 1;
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mb, pfx::mm_kernel_bf16<BN, EPI, PERSIST, SPLIT_X>, static_cast<int>(pfx::threads_for<BN>()), smem);
+            max_blocks = mb > 0 ? mb : 1;
+        }
+        *max_blocks_out = max_blocks;
+    }
+    return 0;
+}
+
+template <uint32_t BN, int EPI, bool PERSIST = false, bool SPLIT_X = true>
+static int32_t pf_mm_bf16_go(bool use_pdl, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+    constexpr size_t smem = pfx::smem_bytes_bf16<BN, EPI, SPLIT_X>();
+    const int32_t ae = pf_mm_bf16_ensure_attr<BN, EPI, PERSIST, SPLIT_X>();
+    if (ae != 0) return ae;
+    return pf_launch_pdl(use_pdl, pfx::mm_kernel_bf16<BN, EPI, PERSIST, SPLIT_X>, grid, dim3(pfx::threads_for<BN>()), smem, stream, a);
+}
+
+template <uint32_t BN, int EPI, bool SPLIT_X>
+static int32_t pf_mm_bf16_persist_go(bool use_pdl, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
+    int mb = 1;
+    const int32_t ae = pf_mm_bf16_ensure_attr<BN, EPI, true, SPLIT_X>(&mb);
+    if (ae != 0) return ae;
+    const uint32_t sms = sm_count > 0u ? sm_count : 170u;
+    const uint32_t cap = sms * static_cast<uint32_t>(mb);
+    const uint32_t ncta = max_tasks < cap ? max_tasks : cap;
+    const dim3 grid(ncta > 0u ? ncta : 1u, 1u, 1u);
+    return pf_mm_bf16_go<BN, EPI, true, SPLIT_X>(use_pdl, grid, stream, a);
+}
+
+template <int EPI, bool SPLIT_X>
+static int32_t pf_mm_bf16_bn_go(bool use_pdl, uint32_t bn, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+    switch (bn) {
+    case 16u: return pf_mm_bf16_go<16u, EPI, false, SPLIT_X>(use_pdl, grid, stream, a);
+    case 32u: return pf_mm_bf16_go<32u, EPI, false, SPLIT_X>(use_pdl, grid, stream, a);
+    case 64u: return pf_mm_bf16_go<64u, EPI, false, SPLIT_X>(use_pdl, grid, stream, a);
+    case 128u: return pf_mm_bf16_go<128u, EPI, false, SPLIT_X>(use_pdl, grid, stream, a);
+    default: return PF_BAD;
+    }
+}
+
+template <int EPI>
+static int32_t pf_mm_bf16_dispatch_persist(bool use_pdl, bool split_x, uint32_t bn, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
+    if (split_x) {
+        if (bn == 128u) return pf_mm_bf16_persist_go<128u, EPI, true>(use_pdl, max_tasks, sm_count, stream, a);
+        if (bn == 64u) return pf_mm_bf16_persist_go<64u, EPI, true>(use_pdl, max_tasks, sm_count, stream, a);
+        if (bn == 16u) return pf_mm_bf16_persist_go<16u, EPI, true>(use_pdl, max_tasks, sm_count, stream, a);
+        return pf_mm_bf16_persist_go<32u, EPI, true>(use_pdl, max_tasks, sm_count, stream, a);
+    }
+    if (bn == 128u) return pf_mm_bf16_persist_go<128u, EPI, false>(use_pdl, max_tasks, sm_count, stream, a);
+    if (bn == 64u) return pf_mm_bf16_persist_go<64u, EPI, false>(use_pdl, max_tasks, sm_count, stream, a);
+    if (bn == 16u) return pf_mm_bf16_persist_go<16u, EPI, false>(use_pdl, max_tasks, sm_count, stream, a);
+    return pf_mm_bf16_persist_go<32u, EPI, false>(use_pdl, max_tasks, sm_count, stream, a);
+}
+
+template <int EPI>
+static int32_t pf_mm_bf16_dispatch_bn(bool use_pdl, bool split_x, uint32_t bn, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+    return split_x ? pf_mm_bf16_bn_go<EPI, true>(use_pdl, bn, grid, stream, a)
+                   : pf_mm_bf16_bn_go<EPI, false>(use_pdl, bn, grid, stream, a);
 }
 
 template <uint32_t BN, int EPI>
-static int32_t pf_mm_k128_persist_go(uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_k128_persist_go(bool use_pdl, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
     int mb = 1;
     const int32_t ae = pf_mm_k128_ensure_attr<BN, EPI, true>(&mb);
     if (ae != 0) return ae;
@@ -1876,22 +2020,22 @@ static int32_t pf_mm_k128_persist_go(uint32_t max_tasks, uint32_t sm_count, uint
     const uint32_t cap = sms * static_cast<uint32_t>(mb);
     const uint32_t ncta = max_tasks < cap ? max_tasks : cap;
     const dim3 grid(ncta > 0u ? ncta : 1u, 1u, 1u);
-    return pf_mm_k128_go<BN, EPI, true>(grid, stream, a);
+    return pf_mm_k128_go<BN, EPI, true>(use_pdl, grid, stream, a);
 }
 
 template <int EPI>
-static int32_t pf_mm_k128_bn_go(uint32_t bn, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_k128_bn_go(bool use_pdl, uint32_t bn, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     switch (bn) {
-    case 16u: return pf_mm_k128_go<16u, EPI>(grid, stream, a);
-    case 32u: return pf_mm_k128_go<32u, EPI>(grid, stream, a);
-    case 64u: return pf_mm_k128_go<64u, EPI>(grid, stream, a);
-    case 128u: return pf_mm_k128_go<128u, EPI>(grid, stream, a);
+    case 16u: return pf_mm_k128_go<16u, EPI>(use_pdl, grid, stream, a);
+    case 32u: return pf_mm_k128_go<32u, EPI>(use_pdl, grid, stream, a);
+    case 64u: return pf_mm_k128_go<64u, EPI>(use_pdl, grid, stream, a);
+    case 128u: return pf_mm_k128_go<128u, EPI>(use_pdl, grid, stream, a);
     default: return PF_BAD;
     }
 }
 
 template <uint32_t BN, int EPI>
-static int32_t pf_mm_persist_mode_go(int mode, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_persist_mode_go(bool use_pdl, int mode, uint32_t max_tasks, uint32_t sm_count, uint64_t stream, const Ink2PfMmArgs& a) {
     int mb = 1;
     int32_t ae = 0;
     switch (mode) {
@@ -1908,34 +2052,34 @@ static int32_t pf_mm_persist_mode_go(int mode, uint32_t max_tasks, uint32_t sm_c
     const uint32_t ncta = max_tasks < cap ? max_tasks : cap;
     const dim3 grid(ncta > 0u ? ncta : 1u, 1u, 1u);
     switch (mode) {
-    case pfx::M_Q8: return pf_mm_go<BN, pfx::M_Q8, EPI, true>(grid, stream, a);
-    case pfx::M_Q8I8: return pf_mm_go<BN, pfx::M_Q8I8, EPI, true>(grid, stream, a);
-    case pfx::M_F4I: return pf_mm_go<BN, pfx::M_F4I, EPI, true>(grid, stream, a);
-    case pfx::M_F4F: return pf_mm_go<BN, pfx::M_F4F, EPI, true>(grid, stream, a);
-    case pfx::M_F4F2: return pf_mm_go<BN, pfx::M_F4F2, EPI, true>(grid, stream, a);
+    case pfx::M_Q8: return pf_mm_go<BN, pfx::M_Q8, EPI, true>(use_pdl, grid, stream, a);
+    case pfx::M_Q8I8: return pf_mm_go<BN, pfx::M_Q8I8, EPI, true>(use_pdl, grid, stream, a);
+    case pfx::M_F4I: return pf_mm_go<BN, pfx::M_F4I, EPI, true>(use_pdl, grid, stream, a);
+    case pfx::M_F4F: return pf_mm_go<BN, pfx::M_F4F, EPI, true>(use_pdl, grid, stream, a);
+    case pfx::M_F4F2: return pf_mm_go<BN, pfx::M_F4F2, EPI, true>(use_pdl, grid, stream, a);
     default: return PF_BAD;
     }
 }
 
 template <uint32_t BN, int EPI>
-static int32_t pf_mm_mode_go(int mode, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_mode_go(bool use_pdl, int mode, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     switch (mode) {
-    case pfx::M_Q8: return pf_mm_go<BN, pfx::M_Q8, EPI>(grid, stream, a);
-    case pfx::M_Q8I8: return pf_mm_go<BN, pfx::M_Q8I8, EPI>(grid, stream, a);
-    case pfx::M_F4I: return pf_mm_go<BN, pfx::M_F4I, EPI>(grid, stream, a);
-    case pfx::M_F4F: return pf_mm_go<BN, pfx::M_F4F, EPI>(grid, stream, a);
-    case pfx::M_F4F2: return pf_mm_go<BN, pfx::M_F4F2, EPI>(grid, stream, a);
+    case pfx::M_Q8: return pf_mm_go<BN, pfx::M_Q8, EPI>(use_pdl, grid, stream, a);
+    case pfx::M_Q8I8: return pf_mm_go<BN, pfx::M_Q8I8, EPI>(use_pdl, grid, stream, a);
+    case pfx::M_F4I: return pf_mm_go<BN, pfx::M_F4I, EPI>(use_pdl, grid, stream, a);
+    case pfx::M_F4F: return pf_mm_go<BN, pfx::M_F4F, EPI>(use_pdl, grid, stream, a);
+    case pfx::M_F4F2: return pf_mm_go<BN, pfx::M_F4F2, EPI>(use_pdl, grid, stream, a);
     default: return PF_BAD;
     }
 }
 
 template <int EPI>
-static int32_t pf_mm_bn_go(uint32_t bn, int mode, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
+static int32_t pf_mm_bn_go(bool use_pdl, uint32_t bn, int mode, dim3 grid, uint64_t stream, const Ink2PfMmArgs& a) {
     switch (bn) {
-    case 16u: return pf_mm_mode_go<16u, EPI>(mode, grid, stream, a);
-    case 32u: return pf_mm_mode_go<32u, EPI>(mode, grid, stream, a);
-    case 64u: return pf_mm_mode_go<64u, EPI>(mode, grid, stream, a);
-    case 128u: return pf_mm_mode_go<128u, EPI>(mode, grid, stream, a);
+    case 16u: return pf_mm_mode_go<16u, EPI>(use_pdl, mode, grid, stream, a);
+    case 32u: return pf_mm_mode_go<32u, EPI>(use_pdl, mode, grid, stream, a);
+    case 64u: return pf_mm_mode_go<64u, EPI>(use_pdl, mode, grid, stream, a);
+    case 128u: return pf_mm_mode_go<128u, EPI>(use_pdl, mode, grid, stream, a);
     default: return PF_BAD;
     }
 }
@@ -1953,14 +2097,23 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
         return PF_BAD;
     }
     const Ink2PfMat w0 = a.seg[0].w;
-    const int mode = pf_mm_mode(w0.fmt, a.act.kind);
-    if (mode < 0 || w0.n_cols == 0u || (w0.n_cols % pfx::BK) != 0u) return PF_BAD;
-    if ((mode == pfx::M_F4F || mode == pfx::M_F4F2) && loopy_cuda_ink2pf_fp4_available() != 1) {
-        return static_cast<int32_t>(cudaErrorNotSupported);
+    const bool is_bf16 = w0.fmt == INK2PF_FMT_BF16;
+    const bool bf_split_x = is_bf16 && a.act.kind == INK2PF_ACT_BF16_SPLIT;
+    int mode = -1;
+    if (is_bf16) {
+        if (a.act.q == 0u) return PF_BAD;
+        if (a.act.kind != INK2PF_ACT_BF16 && !(a.act.kind == INK2PF_ACT_BF16_SPLIT && a.act.q2 != 0u)) return PF_BAD;
+        if (w0.n_cols == 0u || (w0.n_cols % pfx::BK_BF16) != 0u) return PF_BAD;
+    } else {
+        mode = pf_mm_mode(w0.fmt, a.act.kind);
+        if (mode < 0 || w0.n_cols == 0u || (w0.n_cols % pfx::BK) != 0u) return PF_BAD;
+        if ((mode == pfx::M_F4F || mode == pfx::M_F4F2) && loopy_cuda_ink2pf_fp4_available() != 1) {
+            return static_cast<int32_t>(cudaErrorNotSupported);
+        }
     }
     uint32_t r_tot = 0u;
     uint32_t blocks = 0u;
-    bool k128_ok = pf_k128_enabled() && mode == pfx::M_F4F && (w0.n_cols % pfx::BK128) == 0u && ((a.act.scale & 7u) == 0u);
+    bool k128_ok = !is_bf16 && pf_k128_enabled() && mode == pfx::M_F4F && (w0.n_cols % pfx::BK128) == 0u && ((a.act.scale & 7u) == 0u);
     for (uint32_t s = 0u; s < a.n_seg; ++s) {
         const Ink2PfMat& w = a.seg[s].w;
         if (w.fmt != w0.fmt || w.n_cols != w0.n_cols || w.n_rows == 0u) return PF_BAD;
@@ -1971,9 +2124,12 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
     }
     if (situ) {
         const Ink2PfAct& o = a.act_out;
-        if (o.kind > INK2PF_ACT_INT8 || a.situ_beta == 0.0f) return PF_BAD;
+        if (o.kind > INK2PF_ACT_BF16_SPLIT || a.situ_beta == 0.0f) return PF_BAD;
+        if (o.q == 0u) return PF_BAD;
+        if (o.kind == INK2PF_ACT_BF16_SPLIT && o.q2 == 0u) return PF_BAD;
         if ((o.kind == INK2PF_ACT_FP4 || o.kind == INK2PF_ACT_FP4X2) && !(o.gconst > 0.0f)) return PF_BAD;
     }
+    const bool use_pdl = moe ? (a.n_tok <= 256u ? pf_batch_pdl_enabled() : pf_pdl_enabled()) : pf_pdl_for(a.n_tok);
     if (moe) {
         if (a.rows_per_expert == 0u || (w0.n_rows % a.rows_per_expert) != 0u) return PF_BAD;
         if (situ && (a.rows_per_expert % (2u * INK2PF_SITU_ROWS)) != 0u) return PF_BAD;
@@ -1981,50 +2137,70 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
         const uint32_t rblocks = situ ? (a.rows_per_expert / 2u) / INK2PF_SITU_ROWS
                                       : (a.rows_per_expert + pfx::BM - 1u) / pfx::BM;
         if ((a.fp4_flags & INK2PF_MM_PERSIST) != 0u) {
-            const uint32_t bn = (a.fp4_flags & INK2PF_MM_BN64) != 0u
-                ? 64u
-                : ((a.fp4_flags & INK2PF_MM_BN16) != 0u ? 16u : 32u);
+            const uint32_t bn = (a.fp4_flags & INK2PF_MM_BN128) != 0u
+                ? 128u
+                : ((a.fp4_flags & INK2PF_MM_BN64) != 0u
+                    ? 64u
+                    : ((a.fp4_flags & INK2PF_MM_BN16) != 0u ? 16u : 32u));
             const uint32_t max_tiles = pf_plan_uniform_cap(a.n_tok, n_exp, bn);
             const uint32_t max_tasks = max_tiles * rblocks;
+            if (is_bf16) {
+                return situ
+                    ? pf_mm_bf16_dispatch_persist<static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, bf_split_x, bn, max_tasks, a.sm_count, stream, a)
+                    : pf_mm_bf16_dispatch_persist<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, bf_split_x, bn, max_tasks, a.sm_count, stream, a);
+            }
             if (k128_ok) {
+                if (bn == 128u) {
+                    return situ
+                        ? pf_mm_k128_persist_go<128u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, max_tasks, a.sm_count, stream, a)
+                        : pf_mm_k128_persist_go<128u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, max_tasks, a.sm_count, stream, a);
+                }
                 if (bn == 64u) {
                     return situ
-                        ? pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
-                        : pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+                        ? pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, max_tasks, a.sm_count, stream, a)
+                        : pf_mm_k128_persist_go<64u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, max_tasks, a.sm_count, stream, a);
                 }
                 if (bn == 16u) {
                     return situ
-                        ? pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
-                        : pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+                        ? pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, max_tasks, a.sm_count, stream, a)
+                        : pf_mm_k128_persist_go<16u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, max_tasks, a.sm_count, stream, a);
                 }
                 return situ
-                    ? pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_SITU)>(max_tasks, a.sm_count, stream, a)
-                    : pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_STORE)>(max_tasks, a.sm_count, stream, a);
+                    ? pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, max_tasks, a.sm_count, stream, a)
+                    : pf_mm_k128_persist_go<32u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, max_tasks, a.sm_count, stream, a);
+            }
+            if (bn == 128u) {
+                return situ
+                    ? pf_mm_persist_mode_go<128u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, mode, max_tasks, a.sm_count, stream, a)
+                    : pf_mm_persist_mode_go<128u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, mode, max_tasks, a.sm_count, stream, a);
             }
             if (bn == 64u) {
                 return situ
-                    ? pf_mm_persist_mode_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(mode, max_tasks, a.sm_count, stream, a)
-                    : pf_mm_persist_mode_go<64u, static_cast<int>(INK2PF_EPI_STORE)>(mode, max_tasks, a.sm_count, stream, a);
+                    ? pf_mm_persist_mode_go<64u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, mode, max_tasks, a.sm_count, stream, a)
+                    : pf_mm_persist_mode_go<64u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, mode, max_tasks, a.sm_count, stream, a);
             }
             if (bn == 16u) {
                 return situ
-                    ? pf_mm_persist_mode_go<16u, static_cast<int>(INK2PF_EPI_SITU)>(mode, max_tasks, a.sm_count, stream, a)
-                    : pf_mm_persist_mode_go<16u, static_cast<int>(INK2PF_EPI_STORE)>(mode, max_tasks, a.sm_count, stream, a);
+                    ? pf_mm_persist_mode_go<16u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, mode, max_tasks, a.sm_count, stream, a)
+                    : pf_mm_persist_mode_go<16u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, mode, max_tasks, a.sm_count, stream, a);
             }
             return situ
-                ? pf_mm_persist_mode_go<32u, static_cast<int>(INK2PF_EPI_SITU)>(mode, max_tasks, a.sm_count, stream, a)
-                : pf_mm_persist_mode_go<32u, static_cast<int>(INK2PF_EPI_STORE)>(mode, max_tasks, a.sm_count, stream, a);
+                ? pf_mm_persist_mode_go<32u, static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, mode, max_tasks, a.sm_count, stream, a)
+                : pf_mm_persist_mode_go<32u, static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, mode, max_tasks, a.sm_count, stream, a);
         }
         uint32_t cap[INK2PF_N_CLASSES];
         pf_plan_caps(a.n_tok, n_exp, cap);
         for (uint32_t c = 0u; c < INK2PF_N_CLASSES; ++c) {
             if (cap[c] == 0u) continue;
             const dim3 grid(rblocks, cap[c]);
-            const int32_t e = k128_ok
-                ? (situ ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(16u << c, grid, stream, a)
-                        : pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(16u << c, grid, stream, a))
-                : (situ ? pf_mm_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(16u << c, mode, grid, stream, a)
-                        : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(16u << c, mode, grid, stream, a));
+            const int32_t e = is_bf16
+                ? (situ ? pf_mm_bf16_dispatch_bn<static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, bf_split_x, 16u << c, grid, stream, a)
+                        : pf_mm_bf16_dispatch_bn<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, bf_split_x, 16u << c, grid, stream, a))
+                : (k128_ok
+                    ? (situ ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, 16u << c, grid, stream, a)
+                            : pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, 16u << c, grid, stream, a))
+                    : (situ ? pf_mm_bn_go<static_cast<int>(INK2PF_EPI_SITU)>(use_pdl, 16u << c, mode, grid, stream, a)
+                            : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, 16u << c, mode, grid, stream, a)));
             if (e != 0) return e;
         }
         return 0;
@@ -2032,50 +2208,70 @@ extern "C" int32_t loopy_cuda_ink2pf_mm(uint64_t stream, const Ink2PfMmArgs* arg
     const uint32_t bn = a.n_tok <= 16u ? 16u : a.n_tok <= 32u ? 32u : a.n_tok <= 64u ? 64u : 128u;
     const uint32_t cols = (a.n_tok + bn - 1u) / bn;
     if (argmax) {
+        if (is_bf16) {
+            return pf_mm_bf16_dispatch_bn<static_cast<int>(INK2PF_EPI_ARGMAX)>(use_pdl, bf_split_x, bn, dim3(blocks, cols, 1u), stream, a);
+        }
         return k128_ok
-            ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(bn, dim3(blocks, cols, 1u), stream, a)
-            : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(bn, mode, dim3(blocks, cols, 1u), stream, a);
+            ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(use_pdl, bn, dim3(blocks, cols, 1u), stream, a)
+            : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_ARGMAX)>(use_pdl, bn, mode, dim3(blocks, cols, 1u), stream, a);
     }
     uint32_t splits = 1u;
     if (a.part != 0u && a.part_cap > 0u && a.sm_count > 0u) {
         const uint32_t ctas = blocks * cols;
-        if (ctas < a.sm_count) {
-            uint32_t s = (a.sm_count + ctas - 1u) / ctas;
-            s = s < 8u ? s : 8u;
-            const uint32_t kmax = (w0.n_cols / (k128_ok ? pfx::BK128 : pfx::BK)) / 4u;
+        const uint32_t mult = a.n_tok <= 32u ? pf_batch_splitk_mult() : 1u;
+        const uint32_t target = a.sm_count * mult;
+        if (ctas < target) {
+            uint32_t s = (target + ctas - 1u) / ctas;
+            const uint32_t max_splits = a.n_tok <= 32u ? 16u : 8u;
+            s = s < max_splits ? s : max_splits;
+            const uint32_t k_step = is_bf16 ? pfx::BK_BF16 : (k128_ok ? pfx::BK128 : pfx::BK);
+            const uint32_t min_tiles = a.n_tok <= 32u ? 2u : 4u;
+            const uint32_t kmax = (w0.n_cols / k_step) / min_tiles;
             s = s < kmax ? s : kmax;
             while (s > 1u && static_cast<uint64_t>(s) * a.n_tok * r_tot > a.part_cap) --s;
             splits = s > 1u ? s : 1u;
         }
     }
-    const int32_t e = k128_ok
-        ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(bn, dim3(blocks, cols, splits), stream, a)
-        : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(bn, mode, dim3(blocks, cols, splits), stream, a);
+    const int32_t e = is_bf16
+        ? pf_mm_bf16_dispatch_bn<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, bf_split_x, bn, dim3(blocks, cols, splits), stream, a)
+        : (k128_ok
+            ? pf_mm_k128_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, bn, dim3(blocks, cols, splits), stream, a)
+            : pf_mm_bn_go<static_cast<int>(INK2PF_EPI_STORE)>(use_pdl, bn, mode, dim3(blocks, cols, splits), stream, a));
     if (e != 0 || splits == 1u) return e;
     const size_t total = static_cast<size_t>(a.n_tok) * r_tot;
-    return pf_launch(pfx::splitk_reduce_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, splits, r_tot);
+    return pf_launch_pdl(use_pdl, pfx::splitk_reduce_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, splits, r_tot);
 }
 
-template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X>
-static int32_t pf_bg_go(dim3 grid, uint64_t stream, const Ink2PfBgemmArgs& a) {
-    constexpr size_t smem = sizeof(pfb::Smem<EPI == INK2PF_BEPI_CTRL, F32W, SPLIT_X>);
+template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X, uint32_t BN_T>
+static int32_t pf_bg_go(bool use_pdl, dim3 grid, uint64_t stream, const Ink2PfBgemmArgs& a) {
+    constexpr size_t smem = sizeof(pfb::Smem<EPI == INK2PF_BEPI_CTRL, F32W, SPLIT_X, BN_T>);
     static bool attr_done = false;
-    const int32_t ae = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X>), smem, attr_done);
+    const int32_t ae = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X, BN_T>), smem, attr_done);
     if (ae != 0) return ae;
-    return pf_launch(pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X>, grid, dim3(pfb::THREADS), smem, stream, a);
+    return pf_launch_pdl(use_pdl, pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X, BN_T>, grid, dim3(pfb::THREADS), smem, stream, a);
 }
 
-template <bool TRANS, bool F32W, bool SPLIT_X>
-static int32_t pf_bg_epi_go(uint32_t epi, dim3 grid, uint64_t stream, const Ink2PfBgemmArgs& a) {
+template <bool TRANS, bool F32W, bool SPLIT_X, uint32_t BN_T>
+static int32_t pf_bg_epi_go(bool use_pdl, uint32_t epi, dim3 grid, uint64_t stream, const Ink2PfBgemmArgs& a) {
     switch (epi) {
-    case INK2PF_BEPI_STORE: return pf_bg_go<TRANS, F32W, INK2PF_BEPI_STORE, SPLIT_X>(grid, stream, a);
+    case INK2PF_BEPI_STORE: return pf_bg_go<TRANS, F32W, INK2PF_BEPI_STORE, SPLIT_X, BN_T>(use_pdl, grid, stream, a);
     case INK2PF_BEPI_SPLIT:
         if constexpr (TRANS) {
             return PF_BAD;
         } else {
-            return pf_bg_go<TRANS, F32W, INK2PF_BEPI_SPLIT, SPLIT_X>(grid, stream, a);
+            return pf_bg_go<TRANS, F32W, INK2PF_BEPI_SPLIT, SPLIT_X, BN_T>(use_pdl, grid, stream, a);
         }
-    case INK2PF_BEPI_CTRL: return pf_bg_go<TRANS, F32W, INK2PF_BEPI_CTRL, SPLIT_X>(grid, stream, a);
+    case INK2PF_BEPI_CTRL: return pf_bg_go<TRANS, F32W, INK2PF_BEPI_CTRL, SPLIT_X, BN_T>(use_pdl, grid, stream, a);
+    default: return PF_BAD;
+    }
+}
+
+template <bool TRANS, bool F32W, bool SPLIT_X>
+static int32_t pf_bg_bn_go(bool use_pdl, uint32_t bn, uint32_t epi, dim3 grid, uint64_t stream, const Ink2PfBgemmArgs& a) {
+    switch (bn) {
+    case 16u: return pf_bg_epi_go<TRANS, F32W, SPLIT_X, 16u>(use_pdl, epi, grid, stream, a);
+    case 32u: return pf_bg_epi_go<TRANS, F32W, SPLIT_X, 32u>(use_pdl, epi, grid, stream, a);
+    case 64u: return pf_bg_epi_go<TRANS, F32W, SPLIT_X, 64u>(use_pdl, epi, grid, stream, a);
     default: return PF_BAD;
     }
 }
@@ -2096,8 +2292,9 @@ extern "C" int32_t loopy_cuda_ink2pf_bgemm(uint64_t stream, const Ink2PfBgemmArg
         if (a.w2.fmt != fmt || a.w2.n_rows != rows || a.w2.n_cols != cols || a.cur == 0u || a.msg == 0u) return PF_BAD;
     }
     if ((a.epi == INK2PF_BEPI_STORE || a.epi == INK2PF_BEPI_SPLIT) && a.ldo < a.m) return PF_BAD;
+    const uint32_t bn = a.n_tok <= 16u ? 16u : (a.n_tok <= 32u ? 32u : 64u);
     const uint32_t gx = (a.m + pfb::BM - 1u) / pfb::BM;
-    const uint32_t gy = (a.n_tok + pfb::BN - 1u) / pfb::BN;
+    const uint32_t gy = (a.n_tok + bn - 1u) / bn;
     uint32_t splits = 1u;
     if (a.epi != INK2PF_BEPI_CTRL && a.part != 0u && a.part_cap > 0u && a.sm_count > 0u && gx * gy < a.sm_count) {
         uint32_t s = (a.sm_count + gx * gy - 1u) / (gx * gy);
@@ -2110,37 +2307,39 @@ extern "C" int32_t loopy_cuda_ink2pf_bgemm(uint64_t stream, const Ink2PfBgemmArg
     const dim3 grid(gx, gy, splits);
     const bool f32w = fmt == INK2PF_FMT_F32;
     const bool split_x = a.x_lo != 0u;
+    const bool use_pdl = pf_pdl_for(a.n_tok);
     int32_t e;
     if (trans) {
         if (split_x) {
-            e = f32w ? pf_bg_epi_go<true, true, true>(a.epi, grid, stream, a) : pf_bg_epi_go<true, false, true>(a.epi, grid, stream, a);
+            e = f32w ? pf_bg_bn_go<true, true, true>(use_pdl, bn, a.epi, grid, stream, a) : pf_bg_bn_go<true, false, true>(use_pdl, bn, a.epi, grid, stream, a);
         } else {
-            e = f32w ? pf_bg_epi_go<true, true, false>(a.epi, grid, stream, a) : pf_bg_epi_go<true, false, false>(a.epi, grid, stream, a);
+            e = f32w ? pf_bg_bn_go<true, true, false>(use_pdl, bn, a.epi, grid, stream, a) : pf_bg_bn_go<true, false, false>(use_pdl, bn, a.epi, grid, stream, a);
         }
     } else {
         if (split_x) {
-            e = f32w ? pf_bg_epi_go<false, true, true>(a.epi, grid, stream, a) : pf_bg_epi_go<false, false, true>(a.epi, grid, stream, a);
+            e = f32w ? pf_bg_bn_go<false, true, true>(use_pdl, bn, a.epi, grid, stream, a) : pf_bg_bn_go<false, false, true>(use_pdl, bn, a.epi, grid, stream, a);
         } else {
-            e = f32w ? pf_bg_epi_go<false, true, false>(a.epi, grid, stream, a) : pf_bg_epi_go<false, false, false>(a.epi, grid, stream, a);
+            e = f32w ? pf_bg_bn_go<false, true, false>(use_pdl, bn, a.epi, grid, stream, a) : pf_bg_bn_go<false, false, false>(use_pdl, bn, a.epi, grid, stream, a);
         }
     }
     if (e != 0 || splits == 1u) return e;
     const size_t total = static_cast<size_t>(a.n_tok) * a.m;
-    return pf_launch(pfb::bgemm_reduce_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, splits);
+    return pf_launch_pdl(use_pdl, pfb::bgemm_reduce_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, splits);
 }
 
-template <bool F32W, bool SPLIT_X>
-static int32_t pf_ctrl_batch_run(uint64_t stream, const Ink2PfCtrlBatchArgs& b, uint32_t gx_d, uint32_t gy, uint32_t splits) {
-    constexpr size_t smem_down = sizeof(pfb::Smem<false, F32W, SPLIT_X>);
-    constexpr size_t smem_apply = sizeof(pfb::Smem<true, F32W, SPLIT_X>);
+template <bool F32W, bool SPLIT_X, uint32_t BN_T>
+static int32_t pf_ctrl_batch_run(bool use_pdl, uint64_t stream, const Ink2PfCtrlBatchArgs& b, uint32_t gx_d, uint32_t gy, uint32_t splits) {
+    constexpr size_t smem_down = sizeof(pfb::Smem<false, F32W, SPLIT_X, BN_T>);
+    constexpr size_t smem_apply = sizeof(pfb::Smem<true, F32W, SPLIT_X, BN_T>);
     static bool attr_down = false;
     static bool attr_apply = false;
-    int32_t e = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_down_kernel<F32W, SPLIT_X>), smem_down, attr_down);
+    int32_t e = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_down_kernel<F32W, SPLIT_X, BN_T>), smem_down, attr_down);
     if (e != 0) return e;
-    e = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_apply_kernel<F32W, SPLIT_X>), smem_apply, attr_apply);
+    e = pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_apply_kernel<F32W, SPLIT_X, BN_T>), smem_apply, attr_apply);
     if (e != 0) return e;
-    e = pf_launch(
-        pfb::bgemm_batch_down_kernel<F32W, SPLIT_X>,
+    e = pf_launch_pdl(
+        use_pdl,
+        pfb::bgemm_batch_down_kernel<F32W, SPLIT_X, BN_T>,
         dim3(gx_d, gy, splits * b.n_ctrl),
         dim3(pfb::THREADS),
         smem_down,
@@ -2151,7 +2350,8 @@ static int32_t pf_ctrl_batch_run(uint64_t stream, const Ink2PfCtrlBatchArgs& b, 
     if (e != 0) return e;
     if (splits > 1u) {
         const size_t total = static_cast<size_t>(b.n_tok) * b.m_rank;
-        e = pf_launch(
+        e = pf_launch_pdl(
+            use_pdl,
             pfb::bgemm_batch_down_reduce_kernel,
             dim3(pf_blocks(total, 256u), b.n_ctrl),
             dim3(256),
@@ -2163,14 +2363,25 @@ static int32_t pf_ctrl_batch_run(uint64_t stream, const Ink2PfCtrlBatchArgs& b, 
         if (e != 0) return e;
     }
     const uint32_t gx_a = (b.d + pfb::BM - 1u) / pfb::BM;
-    return pf_launch(
-        pfb::bgemm_batch_apply_kernel<F32W, SPLIT_X>,
+    return pf_launch_pdl(
+        use_pdl,
+        pfb::bgemm_batch_apply_kernel<F32W, SPLIT_X, BN_T>,
         dim3(gx_a, gy, b.n_ctrl),
         dim3(pfb::THREADS),
         smem_apply,
         stream,
         b
     );
+}
+
+template <bool F32W, bool SPLIT_X>
+static int32_t pf_ctrl_batch_bn_go(bool use_pdl, uint32_t bn, uint64_t stream, const Ink2PfCtrlBatchArgs& b, uint32_t gx_d, uint32_t gy, uint32_t splits) {
+    switch (bn) {
+    case 16u: return pf_ctrl_batch_run<F32W, SPLIT_X, 16u>(use_pdl, stream, b, gx_d, gy, splits);
+    case 32u: return pf_ctrl_batch_run<F32W, SPLIT_X, 32u>(use_pdl, stream, b, gx_d, gy, splits);
+    case 64u: return pf_ctrl_batch_run<F32W, SPLIT_X, 64u>(use_pdl, stream, b, gx_d, gy, splits);
+    default: return PF_BAD;
+    }
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_ctrl_batch(uint64_t stream, const Ink2PfCtrlBatchArgs* args) {
@@ -2184,10 +2395,15 @@ extern "C" int32_t loopy_cuda_ink2pf_ctrl_batch(uint64_t stream, const Ink2PfCtr
         if (b.gain_t[c].fmt != fmt || b.gain_t[c].n_rows != b.m_rank || b.gain_t[c].n_cols != b.d) return PF_BAD;
         if (b.forget_t[c].fmt != fmt || b.forget_t[c].n_rows != b.m_rank || b.forget_t[c].n_cols != b.d) return PF_BAD;
     }
-    const int32_t pe = pf_launch(pf_prep_batch_kernel, dim3(b.n_tok, b.n_ctrl), dim3(256), 8u * sizeof(float), stream, b);
+    const bool use_pdl = pf_pdl_for(b.n_tok);
+    const size_t prep_smem = ((b.d & 3u) == 0u && (static_cast<size_t>(b.d) + 8u) * sizeof(float) <= 48u * 1024u)
+        ? (static_cast<size_t>(b.d) + 8u) * sizeof(float)
+        : 8u * sizeof(float);
+    const int32_t pe = pf_launch_pdl(use_pdl, pf_prep_batch_kernel, dim3(b.n_tok, b.n_ctrl), dim3(256), prep_smem, stream, b);
     if (pe != 0) return pe;
+    const uint32_t bn = b.n_tok <= 16u ? 16u : (b.n_tok <= 32u ? 32u : 64u);
     const uint32_t gx_d = (b.m_rank + pfb::BM - 1u) / pfb::BM;
-    const uint32_t gy = (b.n_tok + pfb::BN - 1u) / pfb::BN;
+    const uint32_t gy = (b.n_tok + bn - 1u) / bn;
     uint32_t splits = 1u;
     const uint32_t ctas = gx_d * gy * b.n_ctrl;
     if (b.part != 0u && b.part_cap > 0u && b.sm_count > 0u && ctas < b.sm_count) {
@@ -2201,31 +2417,32 @@ extern "C" int32_t loopy_cuda_ink2pf_ctrl_batch(uint64_t stream, const Ink2PfCtr
     const bool f32w = fmt == INK2PF_FMT_F32;
     const bool split_x = b.bf_ctrl_lo != 0u;
     if (f32w) {
-        return split_x ? pf_ctrl_batch_run<true, true>(stream, b, gx_d, gy, splits)
-                       : pf_ctrl_batch_run<true, false>(stream, b, gx_d, gy, splits);
+        return split_x ? pf_ctrl_batch_bn_go<true, true>(use_pdl, bn, stream, b, gx_d, gy, splits)
+                       : pf_ctrl_batch_bn_go<true, false>(use_pdl, bn, stream, b, gx_d, gy, splits);
     }
-    return split_x ? pf_ctrl_batch_run<false, true>(stream, b, gx_d, gy, splits)
-                   : pf_ctrl_batch_run<false, false>(stream, b, gx_d, gy, splits);
+    return split_x ? pf_ctrl_batch_bn_go<false, true>(use_pdl, bn, stream, b, gx_d, gy, splits)
+                   : pf_ctrl_batch_bn_go<false, false>(use_pdl, bn, stream, b, gx_d, gy, splits);
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_route(uint64_t stream, const Ink2PfRouteArgs* args) {
     const Ink2PfRouteArgs a = *args;
     if (a.n_tok == 0u || a.n_exp == 0u || a.n_exp > INK2PF_MAX_EXPERTS) return PF_BAD;
     if (a.topk == 0u || a.topk > INK2PF_MAX_TOPK || a.topk > a.n_exp) return PF_BAD;
-    if (a.bn_uniform != 0u && a.bn_uniform != 16u && a.bn_uniform != 32u && a.bn_uniform != 64u) return PF_BAD;
+    if (a.bn_uniform != 0u && a.bn_uniform != 16u && a.bn_uniform != 32u && a.bn_uniform != 64u && a.bn_uniform != 128u) return PF_BAD;
     if (a.max_tiles < loopy_cuda_ink2pf_plan_slots_ex(a.n_tok * a.topk, a.n_exp, a.bn_uniform, nullptr)) return PF_BAD;
+    const bool use_pdl = pf_pdl_for(a.n_tok);
     const size_t topk_smem = (2u * INK2PF_MAX_EXPERTS + 2u * INK2PF_MAX_TOPK) * sizeof(float);
-    const int32_t e = pf_launch(pf_topk_kernel, dim3(a.n_tok), dim3(256), topk_smem, stream, a);
+    const int32_t e = pf_launch_pdl(use_pdl, pf_topk_kernel, dim3(a.n_tok), dim3(256), topk_smem, stream, a);
     if (e != 0) return e;
     const size_t plan_smem = (4u * INK2PF_MAX_EXPERTS + 8u) * sizeof(uint32_t);
-    return pf_launch(pf_plan_kernel, dim3(1), dim3(1024), plan_smem, stream, a);
+    return pf_launch_pdl(use_pdl, pf_plan_kernel, dim3(1), dim3(1024), plan_smem, stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_moe_combine(uint64_t stream, const Ink2PfCombineArgs* args) {
     const Ink2PfCombineArgs a = *args;
     if (a.n_tok == 0u || a.d == 0u || a.topk == 0u) return PF_BAD;
     const size_t total = static_cast<size_t>(a.n_tok) * a.d;
-    return pf_launch(pf_moe_combine_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a);
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_moe_combine_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_moe_combine_conv(uint64_t stream, const Ink2PfCombineConvArgs* args) {
@@ -2233,6 +2450,7 @@ extern "C" int32_t loopy_cuda_ink2pf_moe_combine_conv(uint64_t stream, const Ink
     if (a.n_tok == 0u || a.d == 0u || a.topk == 0u || a.conv_k == 0u || a.conv_k > INK2PF_MAX_CONV || a.hist_rows == 0u) {
         return PF_BAD;
     }
+    const bool use_pdl = pf_pdl_for(a.n_tok);
     const bool vec4_ok = (a.d & 3u) == 0u
         && (a.hist_stride & 3u) == 0u
         && (a.hist_off & 3u) == 0u
@@ -2241,10 +2459,10 @@ extern "C" int32_t loopy_cuda_ink2pf_moe_combine_conv(uint64_t stream, const Ink
         const uint32_t d4 = a.d >> 2;
         const uint32_t tslice = a.n_tok <= 128u ? 8u : (a.n_tok <= 512u ? 16u : 32u);
         const dim3 grid(pf_blocks(d4, 64u), pf_blocks(a.n_tok, tslice));
-        return pf_launch(pf_moe_combine_conv_vec4_kernel, grid, dim3(64), 0u, stream, a, tslice);
+        return pf_launch_pdl(use_pdl, pf_moe_combine_conv_vec4_kernel, grid, dim3(64), 0u, stream, a, tslice);
     }
     const dim3 grid(pf_blocks(a.d, 128u), pf_blocks(a.n_tok, PF_COMBINE_TSLICE));
-    return pf_launch(pf_moe_combine_conv_kernel, grid, dim3(128), 0u, stream, a);
+    return pf_launch_pdl(use_pdl, pf_moe_combine_conv_kernel, grid, dim3(128), 0u, stream, a);
 }
 
 template <uint32_t BN, int EPI>
@@ -2257,7 +2475,7 @@ static void pf_prepare_mm_bn(int max_optin, bool has_fp4) {
             if (m == pfx::M_F4I && pfx::smem_bytes<BN, pfx::M_F4I, EPI>() <= static_cast<size_t>(max_optin)) pf_mm_ensure_attr<BN, pfx::M_F4I, EPI, false>();
             if (m == pfx::M_F4F && pfx::smem_bytes<BN, pfx::M_F4F, EPI>() <= static_cast<size_t>(max_optin)) pf_mm_ensure_attr<BN, pfx::M_F4F, EPI, false>();
             if (m == pfx::M_F4F2 && pfx::smem_bytes<BN, pfx::M_F4F2, EPI>() <= static_cast<size_t>(max_optin)) pf_mm_ensure_attr<BN, pfx::M_F4F2, EPI, false>();
-        } else if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u)) {
+        } else if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u || BN == 128u)) {
             int dummy = 0;
             if (m == pfx::M_Q8 && pfx::smem_bytes<BN, pfx::M_Q8, EPI>() <= static_cast<size_t>(max_optin)) pf_mm_ensure_attr<BN, pfx::M_Q8, EPI, true>(&dummy);
             if (m == pfx::M_Q8I8 && pfx::smem_bytes<BN, pfx::M_Q8I8, EPI>() <= static_cast<size_t>(max_optin)) pf_mm_ensure_attr<BN, pfx::M_Q8I8, EPI, true>(&dummy);
@@ -2272,20 +2490,66 @@ static void pf_prepare_mm_bn(int max_optin, bool has_fp4) {
     }
     if (has_fp4 && pfx::smem_bytes_f4_k128<BN, EPI>() <= static_cast<size_t>(max_optin)) {
         pf_mm_k128_ensure_attr<BN, EPI, false>();
-        if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u)) {
+        if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u || BN == 128u)) {
             int dummy = 0;
             pf_mm_k128_ensure_attr<BN, EPI, true>(&dummy);
         }
     }
+    auto reg_bf16 = [&](auto sx_tag) {
+        constexpr bool SX = decltype(sx_tag)::value;
+        if (pfx::smem_bytes_bf16<BN, EPI, SX>() <= static_cast<size_t>(max_optin)) {
+            pf_mm_bf16_ensure_attr<BN, EPI, false, SX>();
+            if constexpr (EPI != static_cast<int>(INK2PF_EPI_ARGMAX) && (BN == 16u || BN == 32u || BN == 64u || BN == 128u)) {
+                int dummy = 0;
+                pf_mm_bf16_ensure_attr<BN, EPI, true, SX>(&dummy);
+            }
+        }
+    };
+    reg_bf16(std::false_type{});
+    reg_bf16(std::true_type{});
 }
 
-template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X>
+template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X, uint32_t BN_T>
 static void pf_prepare_bg_one(int max_optin) {
-    constexpr size_t sm = sizeof(pfb::Smem<EPI == INK2PF_BEPI_CTRL, F32W, SPLIT_X>);
+    constexpr size_t sm = sizeof(pfb::Smem<EPI == INK2PF_BEPI_CTRL, F32W, SPLIT_X, BN_T>);
     if (sm <= static_cast<size_t>(max_optin)) {
         static bool attr_done = false;
-        pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X>), sm, attr_done);
+        pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_kernel<TRANS, F32W, EPI, SPLIT_X, BN_T>), sm, attr_done);
     }
+}
+
+template <uint32_t BN_T>
+static void pf_prepare_bg_bn(int max_optin) {
+    pf_prepare_bg_one<false, false, INK2PF_BEPI_STORE, true, BN_T>(max_optin);
+    pf_prepare_bg_one<false, false, INK2PF_BEPI_STORE, false, BN_T>(max_optin);
+    pf_prepare_bg_one<false, true, INK2PF_BEPI_STORE, true, BN_T>(max_optin);
+    pf_prepare_bg_one<false, true, INK2PF_BEPI_STORE, false, BN_T>(max_optin);
+    pf_prepare_bg_one<false, false, INK2PF_BEPI_SPLIT, true, BN_T>(max_optin);
+    pf_prepare_bg_one<false, false, INK2PF_BEPI_SPLIT, false, BN_T>(max_optin);
+    pf_prepare_bg_one<false, true, INK2PF_BEPI_SPLIT, true, BN_T>(max_optin);
+    pf_prepare_bg_one<false, true, INK2PF_BEPI_SPLIT, false, BN_T>(max_optin);
+    pf_prepare_bg_one<true, false, INK2PF_BEPI_CTRL, true, BN_T>(max_optin);
+    pf_prepare_bg_one<true, false, INK2PF_BEPI_CTRL, false, BN_T>(max_optin);
+    pf_prepare_bg_one<true, true, INK2PF_BEPI_CTRL, true, BN_T>(max_optin);
+    pf_prepare_bg_one<true, true, INK2PF_BEPI_CTRL, false, BN_T>(max_optin);
+    auto prep_batch = [&](auto f32_tag, auto sx_tag) {
+        constexpr bool FW = decltype(f32_tag)::value;
+        constexpr bool SX = decltype(sx_tag)::value;
+        constexpr size_t sd = sizeof(pfb::Smem<false, FW, SX, BN_T>);
+        constexpr size_t sa = sizeof(pfb::Smem<true, FW, SX, BN_T>);
+        if (sd <= static_cast<size_t>(max_optin)) {
+            static bool d = false;
+            pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_down_kernel<FW, SX, BN_T>), sd, d);
+        }
+        if (sa <= static_cast<size_t>(max_optin)) {
+            static bool a = false;
+            pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_apply_kernel<FW, SX, BN_T>), sa, a);
+        }
+    };
+    prep_batch(std::false_type{}, std::false_type{});
+    prep_batch(std::false_type{}, std::true_type{});
+    prep_batch(std::true_type{}, std::false_type{});
+    prep_batch(std::true_type{}, std::true_type{});
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_prepare_attrs(void) {
@@ -2308,36 +2572,9 @@ extern "C" int32_t loopy_cuda_ink2pf_prepare_attrs(void) {
     pf_prepare_mm_bn<32u, INK2PF_EPI_ARGMAX>(max_optin, has_fp4);
     pf_prepare_mm_bn<64u, INK2PF_EPI_ARGMAX>(max_optin, has_fp4);
     pf_prepare_mm_bn<128u, INK2PF_EPI_ARGMAX>(max_optin, has_fp4);
-    pf_prepare_bg_one<false, false, INK2PF_BEPI_STORE, true>(max_optin);
-    pf_prepare_bg_one<false, false, INK2PF_BEPI_STORE, false>(max_optin);
-    pf_prepare_bg_one<false, true, INK2PF_BEPI_STORE, true>(max_optin);
-    pf_prepare_bg_one<false, true, INK2PF_BEPI_STORE, false>(max_optin);
-    pf_prepare_bg_one<false, false, INK2PF_BEPI_SPLIT, true>(max_optin);
-    pf_prepare_bg_one<false, false, INK2PF_BEPI_SPLIT, false>(max_optin);
-    pf_prepare_bg_one<false, true, INK2PF_BEPI_SPLIT, true>(max_optin);
-    pf_prepare_bg_one<false, true, INK2PF_BEPI_SPLIT, false>(max_optin);
-    pf_prepare_bg_one<true, false, INK2PF_BEPI_CTRL, true>(max_optin);
-    pf_prepare_bg_one<true, false, INK2PF_BEPI_CTRL, false>(max_optin);
-    pf_prepare_bg_one<true, true, INK2PF_BEPI_CTRL, true>(max_optin);
-    pf_prepare_bg_one<true, true, INK2PF_BEPI_CTRL, false>(max_optin);
-    auto prep_batch = [&](auto f32_tag, auto sx_tag) {
-        constexpr bool FW = decltype(f32_tag)::value;
-        constexpr bool SX = decltype(sx_tag)::value;
-        constexpr size_t sd = sizeof(pfb::Smem<false, FW, SX>);
-        constexpr size_t sa = sizeof(pfb::Smem<true, FW, SX>);
-        if (sd <= static_cast<size_t>(max_optin)) {
-            static bool d = false;
-            pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_down_kernel<FW, SX>), sd, d);
-        }
-        if (sa <= static_cast<size_t>(max_optin)) {
-            static bool a = false;
-            pf_set_smem_attr(reinterpret_cast<const void*>(pfb::bgemm_batch_apply_kernel<FW, SX>), sa, a);
-        }
-    };
-    prep_batch(std::false_type{}, std::false_type{});
-    prep_batch(std::false_type{}, std::true_type{});
-    prep_batch(std::true_type{}, std::false_type{});
-    prep_batch(std::true_type{}, std::true_type{});
+    pf_prepare_bg_bn<16u>(max_optin);
+    pf_prepare_bg_bn<32u>(max_optin);
+    pf_prepare_bg_bn<64u>(max_optin);
     prepared = true;
     return 0;
 }
@@ -2345,16 +2582,17 @@ extern "C" int32_t loopy_cuda_ink2pf_prepare_attrs(void) {
 extern "C" int32_t loopy_cuda_ink2pf_conv_resid(uint64_t stream, const Ink2PfConvArgs* args) {
     const Ink2PfConvArgs a = *args;
     if (a.n_tok == 0u || a.n == 0u || a.conv_k == 0u || a.conv_k > INK2PF_MAX_CONV || a.hist_rows == 0u) return PF_BAD;
+    const bool use_pdl = pf_pdl_for(a.n_tok);
     const bool vec4_ok = (a.n & 3u) == 0u
         && (a.hist_stride & 3u) == 0u
         && (a.hist_off & 3u) == 0u
         && ((a.y | a.hist | a.out | a.resid) & 15u) == 0u;
     if (vec4_ok) {
         const size_t total4 = static_cast<size_t>(a.n_tok) * (a.n >> 2);
-        return pf_launch(pf_conv_resid_vec4_kernel, dim3(pf_blocks(total4, 256u)), dim3(256), 0u, stream, a);
+        return pf_launch_pdl(use_pdl, pf_conv_resid_vec4_kernel, dim3(pf_blocks(total4, 256u)), dim3(256), 0u, stream, a);
     }
     const size_t total = static_cast<size_t>(a.n_tok) * a.n;
-    return pf_launch(pf_conv_resid_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a);
+    return pf_launch_pdl(use_pdl, pf_conv_resid_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_hist_commit(uint64_t stream, const Ink2PfHistArgs* args) {
@@ -2367,7 +2605,7 @@ extern "C" int32_t loopy_cuda_ink2pf_hist_commit(uint64_t stream, const Ink2PfHi
     if (total_n == 0u) return PF_BAD;
     const uint32_t rows = a.n_tok < a.hist_rows ? a.n_tok : a.hist_rows;
     const size_t total = static_cast<size_t>(rows) * total_n;
-    return pf_launch(pf_hist_commit_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, rows, total_n);
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_hist_commit_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, rows, total_n);
 }
 
 static inline bool pf_attn_args_ok(const Ink2PfAttnArgs& a) {
@@ -2384,7 +2622,7 @@ extern "C" int32_t loopy_cuda_ink2pf_kv_prep(uint64_t stream, const Ink2PfAttnAr
     const Ink2PfAttnArgs a = *args;
     if (!pf_attn_args_ok(a)) return PF_BAD;
     const uint32_t threads = a.head_dim <= 64u ? 64u : (a.head_dim <= 128u ? 128u : 256u);
-    return pf_launch(pf_kv_prep_kernel, dim3(a.n_kv_heads, a.n_tok), dim3(threads), 8u * sizeof(float), stream, a);
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_kv_prep_kernel, dim3(a.n_kv_heads, a.n_tok), dim3(threads), 8u * sizeof(float), stream, a);
 }
 
 extern "C" int32_t loopy_cuda_ink2pf_attn(uint64_t stream, const Ink2PfAttnArgs* args) {
@@ -2406,5 +2644,5 @@ extern "C" int32_t loopy_cuda_ink2pf_kv_commit(uint64_t stream, const Ink2PfAttn
     if (!pf_attn_args_ok(a)) return PF_BAD;
     const uint32_t rows = a.n_tok < a.kv_cap ? a.n_tok : a.kv_cap;
     const size_t total = static_cast<size_t>(rows) * (a.n_kv_heads * a.head_dim / 8u);
-    return pf_launch(pf_kv_commit_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, rows);
+    return pf_launch_pdl(pf_pdl_for(a.n_tok), pf_kv_commit_kernel, dim3(pf_blocks(total, 256u)), dim3(256), 0u, stream, a, rows);
 }

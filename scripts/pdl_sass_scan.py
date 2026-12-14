@@ -40,8 +40,8 @@ WEIGHT_RE = re.compile(
     r"|body\(b\)|qwen4_moe_dot_row_warp|qwen4_dot2_q8_row_warp|halfwarp|apply_qwen4_partial_imrope"
     r"|sc_dm|scdm|qwen4_ldg256|kQwen4ImropeInvFreq1e7|qwen4_moe_down_routed_px_acc|qwen4_moe_down_routed_t2_px_acc|qwen4_moe_gate_up_q4_k_nb8_ldg256|qwen4_moe_down_q4_k_direct_ldg256|qwen4_moe_gate_up_q4_k_nb8_direct_ldg256"
     r"|q4_qs\[|q5_qs\[|q5_qh\[|q8_wq\[|sh_sc\[|sh_w2\["
-    # Inkling 2 kernels route every weight and constant-table load through ink2_ldw / pf_ldw.
-    r"|ink2_ldw|pf_ldw|ink2_unit_load|ink2_row_acc|ink2_embed_val|pf_embed_val|bgemm_body|ink2_topk_cta"
+    # Inkling 2 kernels route every weight and constant-table load through ink2_ldw / ink2b_ldw / pf_ldw.
+    r"|ink2_ldw|ink2b_ldw|ink2b_embed_val|pf_ldw|ink2_unit_load|ink2_row_acc|ink2_embed_val|pf_embed_val|bgemm_body|ink2_topk_cta"
     # Decode units: ink2_unit_raw and ink2_rows_acc load weight units, ink2_row_f and ink2_ctrl_w
     # F32 or BF16 matrix rows, and the mix helpers only take the column query and gamma by NC.
     r"|ink2_unit_raw|ink2_rows_acc|ink2_row_f\(|ink2_ctrl_w\(|ink2_mix_prep\(|ink2_mix_col_body\b"

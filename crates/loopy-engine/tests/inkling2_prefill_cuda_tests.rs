@@ -25,9 +25,10 @@ use loopy_cuda::inkling2_attn::{
 use loopy_cuda::inkling2_prefill::{
     self as pf, Ink2PfAct, Ink2PfAttnArgs, Ink2PfBgemmArgs, Ink2PfCombineArgs, Ink2PfCombineConvArgs,
     Ink2PfConvArgs, Ink2PfCtrlBatchArgs, Ink2PfMmArgs, Ink2PfPlan, Ink2PfPrepArgs, Ink2PfRouteArgs,
-    Ink2PfSeg, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16, INK2PF_ACT_INT8,
-    INK2PF_BEPI_CTRL, INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE, INK2PF_EPI_SITU, INK2PF_EPI_STORE,
-    INK2PF_FMT_BF16, INK2PF_FMT_F32, INK2PF_FMT_NVFP4, INK2PF_FMT_Q8_0, INK2PF_MM_BN64,
+    Ink2PfSeg, INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2,
+    INK2PF_ACT_INT16, INK2PF_ACT_INT8, INK2PF_BEPI_CTRL, INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE,
+    INK2PF_BM, INK2PF_EPI_ARGMAX, INK2PF_EPI_SITU, INK2PF_EPI_STORE, INK2PF_FMT_BF16,
+    INK2PF_FMT_F32, INK2PF_FMT_NVFP4, INK2PF_FMT_Q8_0, INK2PF_MM_BN128, INK2PF_MM_BN64,
     INK2PF_MM_CURSOR1, INK2PF_MM_PERSIST, INK2PF_PREP_BF16, INK2PF_PREP_FP4, INK2PF_PREP_INT16,
     INK2PF_PREP_INT8,
 };
@@ -330,9 +331,20 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
                 .map(|v| v as f64)
                 .collect()
         }
-        _ => {
+        INK2PF_ACT_BF16 => {
+            bf = (gpu.zeros(n * k * 2), 0);
+            act.q = bf.0;
+            prep.bf_hi = bf.0;
+            prep.flags = INK2PF_PREP_BF16;
+            x.iter()
+                .map(|&v| host::bf16_val(host::bf16_rn(v)) as f64)
+                .collect()
+        }
+        INK2PF_ACT_BF16_SPLIT | _ => {
             // bf16 pair for the BF16 tensor-core GEMM.
             bf = (gpu.zeros(n * k * 2), gpu.zeros(n * k * 2));
+            act.q = bf.0;
+            act.q2 = bf.1;
             prep.bf_hi = bf.0;
             prep.bf_lo = bf.1;
             prep.flags = INK2PF_PREP_BF16;
@@ -347,6 +359,24 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
     pf::prep(&gpu.stream, &prep).expect("prep");
     // The device encoding must equal the host mirror bit for bit.
     match kind {
+        INK2PF_ACT_BF16 => {
+            let want_hi: Vec<u8> = x
+                .iter()
+                .flat_map(|&v| host::bf16_rn(v).to_le_bytes())
+                .collect();
+            assert_eq!(gpu.get_bytes(bf.0, n * k * 2), want_hi, "BF16 plane differs from the host mirror");
+        }
+        INK2PF_ACT_BF16_SPLIT => {
+            let mut want_hi = Vec::with_capacity(n * k * 2);
+            let mut want_lo = Vec::with_capacity(n * k * 2);
+            for &v in x {
+                let (h, l) = host::split_bf16(v);
+                want_hi.extend_from_slice(&h.to_le_bytes());
+                want_lo.extend_from_slice(&l.to_le_bytes());
+            }
+            assert_eq!(gpu.get_bytes(bf.0, n * k * 2), want_hi, "BF16 high plane differs");
+            assert_eq!(gpu.get_bytes(bf.1, n * k * 2), want_lo, "BF16 low plane differs");
+        }
         INK2PF_ACT_INT8 => {
             let mut want_q = Vec::new();
             let mut want_sc = Vec::new();
@@ -478,8 +508,128 @@ fn test_kernel_dense_gemm_against_host() {
     }
 }
 
-/// Router and controller GEMMs on the BF16 tensor cores, F32 and BF16 weights, ranks that are
-/// and are not multiples of 32.
+/// Router and dense BF16 `pf::mm` (including `INK2PF_EPI_ARGMAX`) plus controller GEMMs on the
+/// BF16 tensor cores, F32 and BF16 weights, ranks that are and are not multiples of 32.
+#[test]
+fn test_kernel_bf16_mm_dense_and_argmax() {
+    let mut gpu = Gpu::new();
+    let mut rng = Lcg(29);
+    let k = 256usize;
+    let rows = [300usize, 64, 17];
+    let part = gpu.zeros(host::SPLITK_PART_BYTES);
+    let part_cap = (host::SPLITK_PART_BYTES / 4) as u64;
+    let mats: Vec<HostMat> = rows.iter().map(|&r| make_mat(&mut gpu, &mut rng, INK2PF_FMT_BF16, r, k, true)).collect();
+    for &kind in &[INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT] {
+        for &n in &[1usize, 17, 32, 33, 64, 65, 200, 300] {
+            let x = rand_x(&mut rng, n, k, 0.2);
+            let a = make_act(&mut gpu, &x, n, k, kind);
+            for split in [false, true] {
+                let mut args = Ink2PfMmArgs {
+                    act: a.act,
+                    n_tok: n as u32,
+                    epi: INK2PF_EPI_STORE,
+                    part: if split { part } else { 0 },
+                    part_cap: if split { part_cap } else { 0 },
+                    sm_count: gpu.sm_count(),
+                    ..Ink2PfMmArgs::default()
+                };
+                let mut outs = Vec::new();
+                for (i, m) in mats.iter().enumerate() {
+                    let ldo = m.mat.n_rows as usize + 3;
+                    let out = gpu.zeros(n * ldo * 4);
+                    args.seg[i] = Ink2PfSeg { w: m.mat, out, ldo: ldo as u32, pad: 0 };
+                    outs.push((out, ldo));
+                }
+                args.n_seg = mats.len() as u32;
+                pf::mm(&gpu.stream, &args).expect("bf16 dense mm");
+                let mut worst = 0.0f64;
+                for (m, &(out, ldo)) in mats.iter().zip(&outs) {
+                    let r = m.mat.n_rows as usize;
+                    let got = gpu.get_f32(out, n * ldo);
+                    let mut want = Vec::new();
+                    let mut have = Vec::new();
+                    for t in 0..n {
+                        for j in 0..r {
+                            want.push((0..k).map(|c| m.w[j * k + c] * a.xq[t * k + c]).sum::<f64>());
+                            have.push(got[t * ldo + j]);
+                        }
+                    }
+                    worst = worst.max(rel_err(&want, &have));
+                }
+                eprintln!("dense BF16 act {kind} n {n:3} split {split}: rel err {worst:.2e}");
+                assert!(worst < 1e-4, "dense BF16 act {kind} n {n} split {split}: rel err {worst}");
+            }
+        }
+    }
+
+    let arg_rows = 300usize;
+    let n_part = arg_rows.div_ceil(INK2PF_BM);
+    let arg_w = make_mat(&mut gpu, &mut rng, INK2PF_FMT_BF16, arg_rows, k, true);
+    for &kind in &[INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT] {
+        for &n in &[1usize, 17, 65, 200] {
+            let x = rand_x(&mut rng, n, k, 0.3);
+            let a = make_act(&mut gpu, &x, n, k, kind);
+            for &softcap in &[0.0f32, 30.0f32] {
+                let out_val = gpu.zeros(n * n_part * 4);
+                let out_idx = gpu.zeros(n * n_part * 4);
+                let mut args = Ink2PfMmArgs {
+                    act: a.act,
+                    act_out: Ink2PfAct { q: out_idx, ..Ink2PfAct::default() },
+                    part,
+                    part_cap,
+                    n_seg: 1,
+                    n_tok: n as u32,
+                    epi: INK2PF_EPI_ARGMAX,
+                    sm_count: gpu.sm_count(),
+                    situ_beta: softcap,
+                    ..Ink2PfMmArgs::default()
+                };
+                args.seg[0] = Ink2PfSeg { w: arg_w.mat, out: out_val, ldo: n_part as u32, pad: 0 };
+                pf::mm(&gpu.stream, &args).expect("bf16 argmax mm");
+                let vals = gpu.get_f32(out_val, n * n_part);
+                let idxs = gpu.get_u32(out_idx, n * n_part);
+                for t in 0..n {
+                    let mut row_scores = Vec::with_capacity(arg_rows);
+                    for j in 0..arg_rows {
+                        let mut v = (0..k).map(|c| arg_w.w[j * k + c] * a.xq[t * k + c]).sum::<f64>();
+                        if softcap > 0.0 {
+                            let sc = softcap as f64;
+                            v = sc * (v / sc).tanh();
+                        }
+                        row_scores.push(v);
+                    }
+                    let want_idx = row_scores
+                        .iter()
+                        .enumerate()
+                        .max_by(|(i0, v0), (i1, v1)| v0.total_cmp(v1).then_with(|| i1.cmp(i0)))
+                        .unwrap()
+                        .0;
+                    let want_val = row_scores[want_idx];
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut best_i = u32::MAX;
+                    for b in 0..n_part {
+                        let v = vals[t * n_part + b];
+                        let idx = idxs[t * n_part + b];
+                        if v > best_v || (v == best_v && idx < best_i) {
+                            best_v = v;
+                            best_i = idx;
+                        }
+                    }
+                    let diff = (want_val - best_v as f64).abs() / want_val.abs().max(1.0);
+                    assert!(diff < 1e-4, "bf16 argmax act {kind} n {n} cap {softcap} tok {t}: max rel diff {diff}");
+                    if best_i as usize != want_idx {
+                        let got_at_best = row_scores[best_i as usize];
+                        assert!(
+                            (want_val - got_at_best).abs() < 1e-4 * want_val.abs().max(1.0),
+                            "bf16 argmax mismatch act {kind} n {n} cap {softcap} tok {t}: got {best_i} ({got_at_best}) vs want {want_idx} ({want_val})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_kernel_bf16_gemms_against_host() {
     let mut gpu = Gpu::new();
@@ -617,6 +767,10 @@ struct Routed {
 }
 
 fn route_counts(gpu: &mut Gpu, counts: &[usize]) -> Routed {
+    route_counts_bn(gpu, counts, 0)
+}
+
+fn route_counts_bn(gpu: &mut Gpu, counts: &[usize], bn_uniform: u32) -> Routed {
     let n_exp = counts.len();
     let topk = 2usize;
     let n_pairs: usize = counts.iter().sum();
@@ -631,7 +785,7 @@ fn route_counts(gpu: &mut Gpu, counts: &[usize]) -> Routed {
         logits[t * n_exp + list[t]] = 5.0;
         logits[t * n_exp + list[t + n_tok]] = 4.0;
     }
-    let (slots, _) = pf::plan_slots(n_pairs as u32, n_exp as u32);
+    let (slots, _) = pf::plan_slots_ex(n_pairs as u32, n_exp as u32, bn_uniform);
     let r = Ink2PfRouteArgs {
         logits: gpu.up(&logits),
         sel: gpu.zeros(n_pairs * 4),
@@ -644,14 +798,19 @@ fn route_counts(gpu: &mut Gpu, counts: &[usize]) -> Routed {
         topk: topk as u32,
         max_tiles: slots,
         w_scale: 1.0,
+        bn_uniform,
         ..Ink2PfRouteArgs::default()
     };
     pf::route(&gpu.stream, &r).expect("route");
     let hdr = gpu.get_u32(r.plan, 16);
-    let tiles = host::moe_plan_tiles(counts);
-    for (c, &got_tiles) in hdr.iter().enumerate().take(4) {
-        let want = tiles.iter().filter(|t| t.class == c).count() as u32;
-        assert_eq!(got_tiles, want, "plan class {c}: {got_tiles} tiles, host mirror {want}");
+    if bn_uniform == 0 {
+        let tiles = host::moe_plan_tiles(counts);
+        for (c, &got_tiles) in hdr.iter().enumerate().take(4) {
+            let want = tiles.iter().filter(|t| t.class == c).count() as u32;
+            assert_eq!(got_tiles, want, "plan class {c}: {got_tiles} tiles, host mirror {want}");
+        }
+    } else {
+        assert!(hdr[0] > 0 && hdr[0] <= slots, "uniform plan tiles {} out of 1..={slots}", hdr[0]);
     }
     Routed {
         plan: r.plan,
@@ -841,6 +1000,177 @@ fn test_kernel_moe_gemms_against_host() {
             let err = rel_err(&want, &gpu.get_f32(y, n_pairs * d));
             eprintln!("moe fmt {fmt} tier {}: down rel err {err:.2e}", tier.name());
             assert!(err < 1e-4, "moe fmt {fmt} tier {}: down rel err {err}", tier.name());
+        }
+    }
+}
+
+/// Native BF16 MoE GEMMs (`INK2PF_FMT_BF16`) with `INK2PF_ACT_BF16` and `INK2PF_ACT_BF16_SPLIT`:
+/// covers non-persistent tiled classes (`bn_uniform=0`) and persistent uniform tiles (`BN=32, 64, 128`),
+/// exercising `INK2PF_EPI_STORE`, 2-pass 64-col `INK2PF_EPI_SITU`, and `down`.
+#[test]
+fn test_kernel_bf16_moe_against_host() {
+    let mut gpu = Gpu::new();
+    let mut rng = Lcg(37);
+    let (d, ff) = (256usize, 128usize);
+    let (beta, lb) = (4.0f32, 25.0f32);
+    let counts = [3usize, 20, 40, 64, 100, 128, 129, 250, 0, 300, 2];
+    let n_exp = counts.len();
+    let gate_up = make_mat(&mut gpu, &mut rng, INK2PF_FMT_BF16, n_exp * 2 * ff, d, true);
+    let down = make_mat(&mut gpu, &mut rng, INK2PF_FMT_BF16, n_exp * d, ff, true);
+
+    for &bn_uniform in &[0u32, 32, 64, 128] {
+        let map_pairs = |r: &Routed| -> (Vec<usize>, Vec<usize>) {
+            let n_pairs = 2 * r.n_tok;
+            let mut pe = vec![0usize; n_pairs];
+            let mut pt = vec![0usize; n_pairs];
+            for t in 0..r.n_tok {
+                for k in 0..2 {
+                    let p = r.slot_pos[t * 2 + k] as usize;
+                    pe[p] = r.sel[t * 2 + k] as usize;
+                    pt[p] = t;
+                }
+            }
+            (pe, pt)
+        };
+        let routed_base = route_counts_bn(&mut gpu, &counts, bn_uniform);
+        let n_tok = routed_base.n_tok;
+        let n_pairs = 2 * n_tok;
+        let persist_flags = match bn_uniform {
+            0 => 0,
+            32 => INK2PF_MM_PERSIST,
+            64 => INK2PF_MM_PERSIST | INK2PF_MM_BN64,
+            128 => INK2PF_MM_PERSIST | INK2PF_MM_BN128,
+            _ => unreachable!(),
+        };
+        let x = rand_x(&mut rng, n_tok, d, 0.3);
+        for &act_kind_bf in &[INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT] {
+            let split_x = act_kind_bf == INK2PF_ACT_BF16_SPLIT;
+            let a = make_act(&mut gpu, &x, n_tok, d, act_kind_bf);
+
+            // Persistent plans consume cursor[0] on each launch, and pf_plan_kernel assigns
+            // within-expert slot_pos via atomics, so build gu_all from the exact Routed used.
+            let routed_store = if bn_uniform != 0 {
+                Some(route_counts_bn(&mut gpu, &counts, bn_uniform))
+            } else {
+                None
+            };
+            let rs = routed_store.as_ref().unwrap_or(&routed_base);
+            let (s_exp, s_tok) = map_pairs(rs);
+            let gu_store_want: Vec<f64> = (0..n_pairs)
+                .flat_map(|p| (0..2 * ff).map(move |j| (p, j)))
+                .map(|(p, j)| {
+                    let row = s_exp[p] * 2 * ff + j;
+                    (0..d).map(|c| gate_up.w[row * d + c] * a.xq[s_tok[p] * d + c]).sum()
+                })
+                .collect();
+
+            let y_gu = gpu.zeros(n_pairs * 2 * ff * 4);
+            let mut args = Ink2PfMmArgs {
+                act: a.act,
+                plan: rs.plan,
+                gather: rs.pair_tok,
+                n_seg: 1,
+                n_tok: n_pairs as u32,
+                rows_per_expert: (2 * ff) as u32,
+                epi: INK2PF_EPI_STORE,
+                sm_count: gpu.sm_count(),
+                fp4_flags: persist_flags,
+                ..Ink2PfMmArgs::default()
+            };
+            args.seg[0] = Ink2PfSeg { w: gate_up.mat, out: y_gu, ldo: (2 * ff) as u32, pad: 0 };
+            pf::mm(&gpu.stream, &args).expect("bf16 moe gate/up store");
+            let err = rel_err(&gu_store_want, &gpu.get_f32(y_gu, n_pairs * 2 * ff));
+            eprintln!("moe BF16 bn {bn_uniform:3} split_x {split_x}: gate/up store rel err {err:.2e}");
+            assert!(err < 1e-4, "moe BF16 bn {bn_uniform} split_x {split_x}: gate/up store rel err {err}");
+
+            let routed_situ = if bn_uniform != 0 && split_x {
+                Some(route_counts_bn(&mut gpu, &counts, bn_uniform))
+            } else {
+                None
+            };
+            let rm = routed_situ.as_ref().unwrap_or(&routed_base);
+            let (pair_exp, pair_tok) = map_pairs(rm);
+            let gu_all: Vec<f64> = (0..n_pairs)
+                .flat_map(|p| (0..2 * ff).map(move |j| (p, j)))
+                .map(|(p, j)| {
+                    let row = pair_exp[p] * 2 * ff + j;
+                    (0..d).map(|c| gate_up.w[row * d + c] * a.xq[pair_tok[p] * d + c]).sum()
+                })
+                .collect();
+            let gu_ref = |p: usize, j: usize| gu_all[p * 2 * ff + j];
+
+            let mid = Ink2PfAct {
+                kind: act_kind_bf,
+                q: gpu.zeros(n_pairs * ff * 2),
+                q2: if split_x { gpu.zeros(n_pairs * ff * 2) } else { 0 },
+                ..Ink2PfAct::default()
+            };
+            let mut args = Ink2PfMmArgs {
+                act: a.act,
+                act_out: mid,
+                plan: rm.plan,
+                gather: rm.pair_tok,
+                n_seg: 1,
+                n_tok: n_pairs as u32,
+                rows_per_expert: (2 * ff) as u32,
+                epi: INK2PF_EPI_SITU,
+                sm_count: gpu.sm_count(),
+                fp4_flags: persist_flags,
+                situ_beta: beta,
+                situ_lb: lb,
+                ..Ink2PfMmArgs::default()
+            };
+            args.seg[0] = Ink2PfSeg { w: gate_up.mat, ..Ink2PfSeg::default() };
+            pf::mm(&gpu.stream, &args).expect("bf16 moe gate/up situ");
+
+            let hi_bytes = gpu.get_bytes(mid.q, n_pairs * ff * 2);
+            let lo_bytes = if split_x { gpu.get_bytes(mid.q2, n_pairs * ff * 2) } else { Vec::new() };
+            let act_dev: Vec<f64> = (0..n_pairs * ff)
+                .map(|i| {
+                    let h = u16::from_le_bytes([hi_bytes[2 * i], hi_bytes[2 * i + 1]]);
+                    let v = host::bf16_val(h) as f64;
+                    if split_x {
+                        let l = u16::from_le_bytes([lo_bytes[2 * i], lo_bytes[2 * i + 1]]);
+                        v + host::bf16_val(l) as f64
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let situ_want: Vec<f64> = (0..n_pairs)
+                .flat_map(|p| (0..ff).map(move |j| (p, j)))
+                .map(|(p, j)| situ_f64(gu_ref(p, j), gu_ref(p, ff + j), beta as f64, lb as f64))
+                .collect();
+            let situ_got: Vec<f32> = act_dev.iter().map(|&v| v as f32).collect();
+            let situ_err = rel_err(&situ_want, &situ_got);
+            let situ_tol = if split_x { 1e-3 } else { 1e-2 };
+            eprintln!("moe BF16 bn {bn_uniform:3} split_x {split_x}: situ rel err {situ_err:.2e}");
+            assert!(situ_err < situ_tol, "moe BF16 bn {bn_uniform} split_x {split_x}: situ rel err {situ_err}");
+
+            let y = gpu.zeros(n_pairs * d * 4);
+            let mut args = Ink2PfMmArgs {
+                act: mid,
+                plan: rm.plan,
+                n_seg: 1,
+                n_tok: n_pairs as u32,
+                rows_per_expert: d as u32,
+                epi: INK2PF_EPI_STORE,
+                sm_count: gpu.sm_count(),
+                fp4_flags: persist_flags | if bn_uniform != 0 { INK2PF_MM_CURSOR1 } else { 0 },
+                ..Ink2PfMmArgs::default()
+            };
+            args.seg[0] = Ink2PfSeg { w: down.mat, out: y, ldo: d as u32, pad: 0 };
+            pf::mm(&gpu.stream, &args).expect("bf16 moe down");
+            let want: Vec<f64> = (0..n_pairs)
+                .flat_map(|p| (0..d).map(move |j| (p, j)))
+                .map(|(p, j)| {
+                    let row = pair_exp[p] * d + j;
+                    (0..ff).map(|c| down.w[row * ff + c] * act_dev[p * ff + c]).sum()
+                })
+                .collect();
+            let err = rel_err(&want, &gpu.get_f32(y, n_pairs * d));
+            eprintln!("moe BF16 bn {bn_uniform:3} split_x {split_x}: down rel err {err:.2e}");
+            assert!(err < 1e-4, "moe BF16 bn {bn_uniform} split_x {split_x}: down rel err {err}");
         }
     }
 }

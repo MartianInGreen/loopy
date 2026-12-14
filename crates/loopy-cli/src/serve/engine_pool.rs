@@ -1395,7 +1395,8 @@ fn run_inkling2_single_job(
         spec_mode: eff_spec,
         auto_mtp_draft_len: eff_draft,
         draft_conf: runtime_opts.draft_conf,
-        draft_shortlist: runtime_opts.draft_shortlist_or(0),
+        draft_shortlist: runtime_opts
+            .draft_shortlist_or(crate::common::DEFAULT_INKLING2_DSPARK_SHORTLIST),
         chunk_size: engine.config().default_chunk_size,
         stop_token_ids: eog_ids.to_vec(),
         eos_token_id: Some(tokenizer.eos_token_id()),

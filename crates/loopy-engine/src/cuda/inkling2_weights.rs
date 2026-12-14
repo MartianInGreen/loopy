@@ -27,6 +27,7 @@ use loopy_cuda::inkling2::{
 };
 use loopy_cuda::inkling2_layout::{ctrl_to_device_order, f32_is_exact_bf16, f32_to_bf16_bits};
 use loopy_cuda::{CudaBuffer, CudaDevice};
+use loopy_gguf::quant::{dequantize_row, quantize_row_nvfp4, quantize_row_q8_0};
 use loopy_gguf::{GgmlType, GgufFile, TensorInfo};
 
 use crate::error::{EngineError, Result};
@@ -404,6 +405,17 @@ impl<'a> Uploader<'a> {
                 mat.qs = qs.dev_ptr();
                 mat.scales = scales.dev_ptr();
             }
+            GgmlType::BF16 if allow_bf16 && self.bf16 => {
+                if cols % 8 != 0 {
+                    return Err(tensor_err(&name, format!("float row length {cols} is not a multiple of 8")));
+                }
+                let expected = cols.saturating_mul(rows).saturating_mul(2);
+                if raw.len() != expected {
+                    return Err(tensor_err(&name, format!("BF16 data is {} bytes, expected {expected}", raw.len())));
+                }
+                mat.fmt = INK2_FMT_BF16;
+                mat.qs = self.upload_bytes(raw, &name)?;
+            }
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8_E4M3 => {
                 if cols % 8 != 0 {
                     return Err(tensor_err(&name, format!("float row length {cols} is not a multiple of 8")));
@@ -413,12 +425,61 @@ impl<'a> Uploader<'a> {
                 mat.fmt = m.fmt;
                 mat.qs = m.qs;
             }
+            GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::Q4_0
+            | GgmlType::IQ4_NL
+            | GgmlType::IQ4_XS
+            | GgmlType::Q3_K
+            | GgmlType::Q2_K => {
+                if cols % 32 != 0 {
+                    if cols % 8 != 0 {
+                        return Err(tensor_err(&name, format!("row length {cols} is not a multiple of 8")));
+                    }
+                    let data = self.gguf.dequantize_tensor(&name)?;
+                    let m = self.float_mat(&data, rows, cols, allow_bf16, &name)?;
+                    mat.fmt = m.fmt;
+                    mat.qs = m.qs;
+                } else {
+                    let (packed, packed_nvfp4) = requantize_rows_for_cuda(
+                        &name,
+                        info.ggml_type,
+                        raw,
+                        cols,
+                        rows,
+                        n_stack,
+                        repack_q8_to_nvfp4,
+                    )?;
+                    let tmp = self.stage_raw(&packed)?;
+                    if packed_nvfp4 {
+                        let n_blocks = cols * rows / 64;
+                        let qs = self.alloc(n_blocks * 32, &name)?;
+                        let scales = self.alloc(n_blocks * 4, &name)?;
+                        let bad = self.bad_slot(&name)?;
+                        k::repack_nvfp4(stream, tmp, qs.dev_ptr(), scales.dev_ptr(), n_blocks as u64, bad)?;
+                        mat.fmt = INK2_FMT_NVFP4;
+                        mat.qs = qs.dev_ptr();
+                        mat.scales = scales.dev_ptr();
+                        q8_repacked = true;
+                    } else {
+                        let n_blocks = cols * rows / 32;
+                        let qs = self.alloc(n_blocks * 32, &name)?;
+                        let scales = self.alloc(n_blocks * 2, &name)?;
+                        k::repack_q8_0(stream, tmp, qs.dev_ptr(), scales.dev_ptr(), n_blocks as u64)?;
+                        mat.fmt = INK2_FMT_Q8_0;
+                        mat.qs = qs.dev_ptr();
+                        mat.scales = scales.dev_ptr();
+                    }
+                }
+            }
             other => {
                 return Err(tensor_err(
                     &name,
                     format!(
                         "weight type {other:?} is not supported by the Inkling 2 CUDA engine \
-                         (Q8_0, NVFP4, F32, F16, BF16 and F8_E4M3 are)"
+                         (Q8_0, NVFP4, Q4_K, Q5_K, Q6_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K, \
+                         F32, F16, BF16 and F8_E4M3 are)"
                     ),
                 ));
             }
@@ -432,11 +493,11 @@ impl<'a> Uploader<'a> {
 
     /// 2D matmul weight `[cols, rows]` with an optional scalar or per-row `.scale`.
     fn mat(&mut self, base: &str, cols: usize, rows: usize) -> Result<Ink2Mat> {
-        Ok(self.mat_opt_repack(base, cols, rows, false, false)?.0)
+        Ok(self.mat_opt_repack(base, cols, rows, true, false)?.0)
     }
 
     fn mat_repack(&mut self, base: &str, cols: usize, rows: usize, repack_q8_to_nvfp4: bool) -> Result<(Ink2Mat, bool)> {
-        self.mat_opt_repack(base, cols, rows, false, repack_q8_to_nvfp4)
+        self.mat_opt_repack(base, cols, rows, true, repack_q8_to_nvfp4)
     }
 
     /// Same as `mat`, with BF16 storage when the float weights are exact in BF16.
@@ -474,7 +535,7 @@ impl<'a> Uploader<'a> {
         n_exp: usize,
         repack_q8_to_nvfp4: bool,
     ) -> Result<(Ink2Mat, bool)> {
-        let (mut m, repacked) = self.mat_raw_with_repack(base, cols, rows, n_exp, false, repack_q8_to_nvfp4)?;
+        let (mut m, repacked) = self.mat_raw_with_repack(base, cols, rows, n_exp, true, repack_q8_to_nvfp4)?;
         m.row_scale = self.row_scale(base, |info, v| {
             if v.len() == 1 {
                 Ok(vec![v[0]; rows * n_exp])
@@ -550,7 +611,7 @@ impl Inkling2Weights {
 
         let mut up = Uploader::new(device.clone(), &gguf)?;
 
-        let token_embd = up.mat_raw("token_embd", d, config.vocab_size, 1, false)?;
+        let token_embd = up.mat_raw("token_embd", d, config.vocab_size, 1, true)?;
         if token_embd.fmt == INK2_FMT_NVFP4 {
             return Err(tensor_err(
                 "token_embd.weight",
@@ -713,5 +774,94 @@ impl Inkling2Weights {
 
     pub fn buffer_count(&self) -> usize {
         self.owned.len()
+    }
+}
+
+/// Dequantizes standard GGUF quantized rows on the host and re-encodes them into raw GGML
+/// `NVFP4` (4-bit/lower MoE experts or explicit repack) or `Q8_0` (dense / `Q5_K` / `Q6_K`)
+/// blocks ready for the CUDA repack kernels. Returns `(bytes, is_nvfp4)`.
+fn requantize_rows_for_cuda(
+    name: &str,
+    ty: GgmlType,
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+    n_stack: usize,
+    repack_to_nvfp4: bool,
+) -> Result<(Vec<u8>, bool)> {
+    let row_bytes = ty.row_byte_size(cols as u64).map_err(|e| tensor_err(name, e.to_string()))?;
+    let expected = row_bytes.saturating_mul(rows);
+    if raw.len() != expected {
+        return Err(tensor_err(
+            name,
+            format!("{ty:?} data is {} bytes, expected {expected}", raw.len()),
+        ));
+    }
+    let expert_low_bit = n_stack > 1
+        && matches!(
+            ty,
+            GgmlType::Q4_K
+                | GgmlType::Q4_0
+                | GgmlType::IQ4_NL
+                | GgmlType::IQ4_XS
+                | GgmlType::Q3_K
+                | GgmlType::Q2_K
+        );
+    let to_nvfp4 = cols % 64 == 0 && (expert_low_bit || repack_to_nvfp4);
+    let dst_row_bytes = if to_nvfp4 { (cols / 64) * 36 } else { (cols / 32) * 34 };
+    let mut out = Vec::with_capacity(dst_row_bytes.saturating_mul(rows));
+    let mut row_f32 = vec![0.0f32; cols];
+    for r in 0..rows {
+        let src = &raw[r * row_bytes..(r + 1) * row_bytes];
+        dequantize_row(ty, src, &mut row_f32).map_err(|e| tensor_err(name, e.to_string()))?;
+        let enc = if to_nvfp4 {
+            quantize_row_nvfp4(&row_f32)
+        } else {
+            quantize_row_q8_0(&row_f32)
+        }
+        .map_err(|e| tensor_err(name, e.to_string()))?;
+        out.extend_from_slice(&enc);
+    }
+    Ok((out, to_nvfp4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopy_gguf::quant::quantize_row;
+
+    #[test]
+    fn requantize_rows_routes_experts_to_nvfp4_and_dense_to_q8() {
+        let cols = 256usize;
+        let rows = 2usize;
+        let mut src_f32 = vec![0.0f32; cols * rows];
+        for (i, v) in src_f32.iter_mut().enumerate() {
+            *v = ((i % 29) as f32 - 14.0) * 0.05;
+        }
+        let mut q4k_raw = Vec::new();
+        for r in 0..rows {
+            q4k_raw.extend_from_slice(&quantize_row(GgmlType::Q4_K, &src_f32[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let (exp_nvfp4, is_f4) =
+            requantize_rows_for_cuda("blk.0.ffn_down_exps.weight", GgmlType::Q4_K, &q4k_raw, cols, rows, 2, false)
+                .unwrap();
+        assert!(is_f4);
+        assert_eq!(exp_nvfp4.len(), rows * (cols / 64) * 36);
+
+        let (dense_q8, is_f4_dense) =
+            requantize_rows_for_cuda("blk.0.attn_q.weight", GgmlType::Q4_K, &q4k_raw, cols, rows, 1, false)
+                .unwrap();
+        assert!(!is_f4_dense);
+        assert_eq!(dense_q8.len(), rows * (cols / 32) * 34);
+
+        let mut q6k_raw = Vec::new();
+        for r in 0..rows {
+            q6k_raw.extend_from_slice(&quantize_row(GgmlType::Q6_K, &src_f32[r * cols..(r + 1) * cols]).unwrap());
+        }
+        let (q6_q8, is_f4_q6) =
+            requantize_rows_for_cuda("blk.0.ffn_down_exps.weight", GgmlType::Q6_K, &q6k_raw, cols, rows, 2, false)
+                .unwrap();
+        assert!(!is_f4_q6);
+        assert_eq!(q6_q8.len(), rows * (cols / 32) * 34);
     }
 }

@@ -48,7 +48,7 @@ pub struct RuntimeOpts {
     #[arg(long, default_value_t = DEFAULT_MTP_DRAFT_CONF)]
     pub draft_conf: f32,
 
-    /// Dynamic shortlist vocabulary size for fast MTP drafting (defaults to 16384 on Qwen4/Gemma4/Metal, 0 on CUDA DSpark; 0 disables).
+    /// Dynamic shortlist vocabulary size for fast MTP drafting (defaults to 16384 on Qwen4/Gemma4/Metal, 0 (full vocabulary) on CUDA DSpark; 0 disables).
     #[arg(long)]
     pub draft_shortlist: Option<usize>,
 
@@ -459,7 +459,10 @@ impl LoadedInkling2Runtime {
         let dspark = match drafter_path {
             Some(path) => {
                 let gguf = Arc::new(GgufFile::open(path)?);
-                let dopts = DSparkCudaOptions::for_engine(&engine, opts.draft_shortlist_or(0));
+                let dopts = DSparkCudaOptions::for_engine(
+                    &engine,
+                    opts.draft_shortlist_or(DEFAULT_INKLING2_DSPARK_SHORTLIST),
+                );
                 let mut drafter = CudaDSparkDrafter::load(&engine, gguf, &dopts)?;
                 warmup_dspark(&mut engine, &mut drafter)?;
                 eprintln!(
@@ -498,7 +501,7 @@ impl LoadedInkling2Runtime {
             spec_mode,
             auto_mtp_draft_len,
             draft_conf: self.runtime_opts.draft_conf,
-            draft_shortlist: self.runtime_opts.draft_shortlist_or(0),
+            draft_shortlist: self.runtime_opts.draft_shortlist_or(DEFAULT_INKLING2_DSPARK_SHORTLIST),
             chunk_size: self.engine.config().default_chunk_size,
             stop_token_ids: self.tokenizer.eog_token_ids().to_vec(),
             eos_token_id: Some(self.tokenizer.eos_token_id()),
@@ -571,7 +574,11 @@ pub const INKLING2_METAL_WIP_MSG: &str =
 /// Maximum DSpark draft slots per block: the drafter's block of 8 holds 7 drafts.
 pub const MAX_INKLING2_DSPARK_DRAFT_LEN: usize = 7;
 
-/// Default DSpark draft cap for Inkling 2 on Metal, tuned for MoE verification cost.
+/// Default DSpark shortlist size on CUDA (`0` expands to full vocabulary; no shortlist bias).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const DEFAULT_INKLING2_DSPARK_SHORTLIST: usize = 0;
+
+/// Default DSpark draft ceiling for Inkling 2 with expected-throughput gating.
 pub const DEFAULT_INKLING2_DSPARK_DRAFT_LEN: usize = 3;
 
 pub fn resolve_spec_mode_for_arch(

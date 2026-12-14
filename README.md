@@ -15,7 +15,8 @@ All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llam
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 504.6 MTP | **2.51x** | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
 | Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x**¹ |
-| Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 246.7 DSpark | **1.95x**² | 17,590 pp2048 | **2.60x** | 927.6 B=16 | **2.76x**² |
+| Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 290.5 DSpark | **2.30x**² | 20,026 pp2048 | **3.08x** | 1,182 B=16 | **3.64x**² |
+| Inkling 2 Mini Base `NVFP4` | RTX 5090, CUDA | 177.1 plain | **1.54x** | 17,573 pp2048 | **3.39x** | 1,004 B=16 | **3.29x** |
 | Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
 | Inkling 2 Mini Base `3-bit`⁴ | M4 Pro, MLX | 58.1 plain | **2.83x**⁴ | 363.6 pp512 | **1.28x**⁴ | 136.6 B=8 | n/a⁴ |
 | Gemma 4 26B-A4B `Q4_0` | RTX 5090, CUDA | 368.1 tg128 | **1.17x** | 10,322 pp2048 | 0.66x | 1,217 B=16 | **2.05x** |
@@ -24,7 +25,7 @@ All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llam
 | Gemma 4 31B `UD-IQ3_XXS` | M4 Pro, Metal | 22.9 MTP | **1.22x** | 95.0 pp512 | **1.09x** | n/a | n/a |
 
 1. Qwen4-35B-A3B `IQ2_XS` on the Mac mini M4 Pro also reaches `120.9 tok/s` at B=16, where `llama.cpp` swaps at `3.6 tok/s`.
-2. Inkling 2 Mini `NVFP4` DSpark compares against `llama.cpp` plain decode because `llama.cpp` ran with no drafter; plain `loopy` decode is `206.7 tok/s`, `1.64x`. Separate runs on 2026-12-13 whose raw output is not in the repo reached `257.3 tok/s` with `--repack all`, `2.04x`. Separate batch runs reached `3,223.7 tok/s` at B=64 and `6,405.8 tok/s` at B=128 `synthetic64`, where `llama.cpp` OOMs.
+2. Inkling 2 Mini `NVFP4` DSpark compares against `llama.cpp` plain decode because `llama.cpp` ran with no drafter; plain `loopy` decode is `220.7 tok/s`, `1.75x`. Separate runs on 2026-12-13 whose raw output is not in the repo reached `257.3 tok/s` with `--repack all`, `2.04x`, `3,223.7 tok/s` at B=64, and `6,405.8 tok/s` at B=128 `synthetic64`, where `llama.cpp` OOMs.
 3. Inkling 2 Mini `UD-IQ3_XXS` reaches `87.3 tok/s` at B=16; `llama.cpp` swaps at B=8, `2.4 tok/s`, and was not run at B=16.
 4. The MLX row compares the custom Metal MLX runner at 6-bit attention against stock `mlx_lm` at 8-bit attention, not `llama.cpp`. DSpark reaches `60.2` to `102.8 tok/s`, `2.96x` to `5.00x` against stock plain decode, and B=16 reaches `149.1 tok/s` with no stock batch run. Fast-runner numbers exist only as text in [scripts/inkling2_base_mlx/README.md](scripts/inkling2_base_mlx/README.md).
 5. Gemma 4 26B-A4B `Q4_0` on Apple M1 Max uses `0.55 GB` peak host RSS vs `10.78 GB` for `llama.cpp`. Its B=8 figure is decode-only; end-to-end B=8 is `52.7` against `73.8 tok/s`, `0.71x`. The `Q2_K` file on M1 Max runs `59.8 tok/s` on `tg128`, `0.93x`.
@@ -110,29 +111,48 @@ Single-user speculative modes match `loopy:off` on all `60/60` runs. Scored agai
 
 ![Inkling 2 Mini NVFP4 benchmark on one RTX 5090](bench/results/loopy_inkling2_5090.png)
 
-The CUDA backend runs `Inkling-2-Mini-NVFP4.gguf` and the `dspark-Inkling-2-Mini-Q8_0.gguf` drafter via `--spec mtp --assistant` on one RTX 5090, using `sm_120a` hardware FP4 MMA prefill kernels with `BK=128` by default and FP8 E4M3 batched KV caches at `max_batch >= 32`. `loopy` and CUDA `llama.cpp` numbers are medians of 5 interleaved rounds on 2026-12-13 with `max_tokens=128`. The DSpark row comes from a `loopy`-only run of 5 rounds the same day. The result JSON records the `llama.cpp` commit as `build_commit` `aa16847` and no build flags. Rows marked "separate run" are standalone `loopy bench` runs on 2026-12-13 whose raw output is not in the repo. Section 13 of [docs/inkling2_mini_spec.md](docs/inkling2_mini_spec.md), under "Box results", records how each was run. It also records that `llama-server` ran out of memory at batch 32 while allocating 7,680 MiB of KV cache. No log of that failure is in the repo. Full tables live in [bench/results/comparison_inkling2_5090.md](bench/results/comparison_inkling2_5090.md) and [bench/results/comparison_inkling2_dspark_5090.md](bench/results/comparison_inkling2_dspark_5090.md), with kernel details in the same spec.
+The CUDA backend runs `Inkling-2-Mini-NVFP4.gguf` and the `dspark-Inkling-2-Mini-Q8_0.gguf` drafter via `--spec mtp --assistant` on one RTX 5090, using `sm_120a` hardware FP4 MMA prefill kernels with `BK=128` by default and FP8 E4M3 batched KV caches at `max_batch >= 32`. `loopy` and CUDA `llama.cpp` numbers are medians of 5 interleaved rounds on 2026-12-14 with `max_tokens=128`. The DSpark row comes from a `loopy`-only run of 5 rounds the same day. The result JSON records the `llama.cpp` commit as `build_commit` `aa16847` and no build flags. Rows marked "separate run" are standalone `loopy bench` runs on 2026-12-13 whose raw output is not in the repo. Section 13 of [docs/inkling2_mini_spec.md](docs/inkling2_mini_spec.md), under "Box results", records how those 2026-12-13 runs were run. It also records that `llama-server` ran out of memory at batch 32 while allocating 7,680 MiB of KV cache. No log of that failure is in the repo. Full tables live in [bench/results/comparison_inkling2_5090.md](bench/results/comparison_inkling2_5090.md) and [bench/results/comparison_inkling2_dspark_5090.md](bench/results/comparison_inkling2_dspark_5090.md), with kernel details in the same spec.
 
 | Metric | loopy | llama.cpp | Speedup |
 | --- | ---: | ---: | ---: |
-| Single-user DSpark 4-prompt mean, against llama.cpp plain decode | `246.74 tok/s` | `126.37 tok/s` | `1.95x` |
-| Same with `--repack all`, separate run | `257.33 tok/s` | `126.37 tok/s` | `2.04x` |
-| Plain decode 4-prompt mean | `206.74 tok/s` | `126.37 tok/s` | `1.64x` |
-| `tg128` raw decode | `211.66 tok/s` | `133.09 tok/s` | `1.59x` |
-| `pp128` prefill | `4,813.61 tok/s` | `3,585.19 tok/s` | `1.34x` |
-| `pp512` prefill | `11,548.75 tok/s` | `7,654.42 tok/s` | `1.51x` |
-| `pp2048` prefill | `17,590.24 tok/s` | `6,757.54 tok/s` | `2.60x` |
-| `long_context`, 3,055 tokens, time to first token | `187.4 ms` | `621.4 ms` | `3.32x` TTFT ratio |
-| `batch8` aggregate decode | `488.27 tok/s` | `315.67 tok/s` | `1.55x` |
-| `batch16` aggregate decode | `927.60 tok/s` | `335.94 tok/s` | `2.76x` |
-| `batch32` aggregate decode, FP8 KV, separate run | `1,833.00 tok/s` | OOM | n/a |
-| `batch64` aggregate decode, FP8 KV, separate run | `3,223.72 tok/s` | OOM | n/a |
-| `batch128` aggregate decode, FP8 KV `synthetic64`, separate run | `6,405.77 tok/s` | OOM | n/a |
+| Single-user DSpark 4-prompt mean, against llama.cpp plain decode | `290.49 tok/s` | `126.34 tok/s` | `2.30x` |
+| Same with `--repack all`, separate 2026-12-13 run | `257.33 tok/s` | `126.37 tok/s` | `2.04x` |
+| Plain decode 4-prompt mean | `220.67 tok/s` | `126.34 tok/s` | `1.75x` |
+| `tg128` raw decode | `227.67 tok/s` | `133.15 tok/s` | `1.71x` |
+| `pp128` prefill | `5,001.79 tok/s` | `2,744.46 tok/s` | `1.82x` |
+| `pp512` prefill | `12,392.23 tok/s` | `6,715.48 tok/s` | `1.85x` |
+| `pp2048` prefill | `20,026.03 tok/s` | `6,492.72 tok/s` | `3.08x` |
+| `long_context`, 3,055 tokens, time to first token | `167.0 ms` | `684.3 ms` | `4.10x` TTFT ratio |
+| `batch8` aggregate decode | `508.07 tok/s` | `308.98 tok/s` | `1.64x` |
+| `batch16` aggregate decode | `1,182.30 tok/s` | `324.38 tok/s` | `3.64x` |
+| `batch32` aggregate decode, FP8 KV, separate 2026-12-13 run | `1,833.00 tok/s` | OOM | n/a |
+| `batch64` aggregate decode, FP8 KV, separate 2026-12-13 run | `3,223.72 tok/s` | OOM | n/a |
+| `batch128` aggregate decode, FP8 KV `synthetic64`, separate 2026-12-13 run | `6,405.77 tok/s` | OOM | n/a |
 
-The DSpark rows put `loopy` with its drafter next to `llama.cpp` plain decode. This comparison ran `llama.cpp` with no drafter. Its `ngram-simple` mode averaged `116.88 tok/s`, below its plain decode.
+The DSpark rows put `loopy` with its drafter next to `llama.cpp` plain decode. This comparison ran `llama.cpp` with no drafter. Its `ngram-simple` mode averaged `117.28 tok/s`, below its plain decode.
 
-With DSpark, `loopy` decodes `242.42`, `236.23`, `288.88`, and `219.42 tok/s` on `short_qa`, `code_refactor`, `long_context`, and `story_gen`. It accepts `2.28` to `3.32` tokens per verify step at a `53.6%` to `81.9%` acceptance rate, and its output equals `loopy:off` on all 4 prompts in all 5 rounds. Opt-in `--repack all` converts `Q8_0` matrices to `NVFP4` at load. A separate run on 2026-12-13 measured it at `242.83 tok/s` plain `tg128`, `300.22 tok/s` DSpark on `long_context`, and `6,561.02 tok/s` on `batch128` `synthetic64`. The raw output of that run is not in the repo.
+With DSpark, `loopy` decodes `276.82`, `306.24`, `316.57`, and `262.34 tok/s` on `short_qa`, `code_refactor`, `long_context`, and `story_gen`. It accepts `2.81` to `3.24` tokens per verify step at an `80.6%` to `90.2%` acceptance rate, and its output equals `loopy:off` on all 4 prompts in all 5 rounds. Opt-in `--repack all` converts `Q8_0` matrices to `NVFP4` at load. A separate run on 2026-12-13 measured it at `242.83 tok/s` plain `tg128`, `300.22 tok/s` DSpark on `long_context`, and `6,561.02 tok/s` on `batch128` `synthetic64`. The raw output of that run is not in the repo.
 
-Against `live llama:none`, batched `B=8` and `B=16` match `0/40` and `0/80` slots for `loopy` and `4/40` and `3/80` for `llama.cpp`. Scored against each engine's own single-stream greedy run, `loopy` matches `30/40` and `20/80` slots and `llama.cpp` `4/40` and `3/80`. Against the `f64` CPU reference in [bench/results/inkling2_f32_reference.json](bench/results/inkling2_f32_reference.json), `loopy` matches on 0 of 4 prompts and `llama.cpp` on 0 of 4. All 4 `loopy` divergences are near-ties with margin `0.03` to `0.09`. `llama.cpp` has 3 near-ties with margin `0.01` to `0.03`, and on `story_gen` it leaves the reference at margin `0.31` for `none` and `0.48` for `ngram-simple`, which is past the `0.25` near-tie cutoff.
+Against `live llama:none`, batched `B=8` and `B=16` match `0/40` and `0/80` slots for `loopy` and `4/40` and `4/80` for `llama.cpp`. Scored against each engine's own single-stream greedy run, `loopy` matches `20/40` and `0/80` slots and `llama.cpp` `4/40` and `4/80`. Against the `f64` CPU reference in [bench/results/inkling2_f32_reference.json](bench/results/inkling2_f32_reference.json), `loopy` matches on 0 of 4 prompts and `llama.cpp` on 0 of 4. All 4 `loopy` divergences are near-ties with margin `0.01` to `0.09`. `llama.cpp` has 3 near-ties with margin `0.01` to `0.03`, and on `story_gen` it leaves the reference at margin `0.31` for `none` and `0.48` for `ngram-simple`, which is past the `0.25` near-tie cutoff.
+
+### Inkling 2 Mini Base NVFP4 on one RTX 5090
+
+![Inkling 2 Mini Base NVFP4 benchmark on one RTX 5090](bench/results/loopy_inkling2_base_5090.png)
+
+The Base GGUF runs `Inkling-2-Mini-Base-NVFP4.gguf` at `22.9 GB`, with native NVFP4 experts in layers 0 to 19 and BF16 weights in layers 20 to 23, attention, and the LM head. Both `loopy` and CUDA `llama.cpp`, `build_commit` `aa16847`, ran 5 interleaved rounds on 2026-12-14 with `max_tokens=128`, F16 KV cache, and speculative decoding off. Full tables live in [bench/results/comparison_inkling2_base_5090.md](bench/results/comparison_inkling2_base_5090.md).
+
+| Metric | loopy | llama.cpp | Speedup |
+| --- | ---: | ---: | ---: |
+| Plain decode 4-prompt mean | `177.07 tok/s` | `115.14 tok/s` | `1.54x` |
+| `tg128` raw decode | `181.48 tok/s` | `120.18 tok/s` | `1.51x` |
+| `pp128` prefill | `4,419.42 tok/s` | `2,776.49 tok/s` | `1.59x` |
+| `pp512` prefill | `10,565.09 tok/s` | `5,834.24 tok/s` | `1.81x` |
+| `pp2048` prefill | `17,572.83 tok/s` | `5,181.36 tok/s` | `3.39x` |
+| `long_context`, 2,911 tokens, time to first token | `187.6 ms` | `745.6 ms` | `3.98x` TTFT ratio |
+| `batch8` aggregate decode | `429.86 tok/s` | `276.48 tok/s` | `1.55x` |
+| `batch16` aggregate decode | `1,003.89 tok/s` | `305.10 tok/s` | `3.29x` |
+
+`loopy:off` matches `llama:none` on `code_refactor` for 128 of 128 tokens and differs on `short_qa` at token 24, `long_context` at token 0, and `story_gen` at token 35. Against `live llama:none`, batch slots match `10/40` at B=8 and `20/80` at B=16 for `loopy`, against `10/40` and `19/80` for `llama.cpp`. Scored against each engine's own single-stream greedy run, `loopy` matches `30/40` and `20/80` slots while `llama.cpp` matches `10/40` and `19/80`.
 
 ### Gemma 4
 

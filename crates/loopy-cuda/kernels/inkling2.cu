@@ -56,6 +56,24 @@ __device__ __forceinline__ T ink2_ldw(const T* w_qs) {
     return __ldg(w_qs);
 }
 
+// 256-bit (32-byte) non-coherent cached weight load on Blackwell (sm_100+/sm_120, CUDA 12.9+).
+// The parameter name w_qs keeps scripts/pdl_sass_scan.py classifying the instruction as a weight load.
+__device__ __forceinline__ void ink2_ldg256_u4x2(const void* w_qs, uint4& q0, uint4& q1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    asm volatile(
+        "ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(q0.x), "=r"(q0.y), "=r"(q0.z), "=r"(q0.w),
+          "=r"(q1.x), "=r"(q1.y), "=r"(q1.z), "=r"(q1.w)
+        : "l"(w_qs)
+    );
+#else
+    const uint4* p4 = reinterpret_cast<const uint4*>(w_qs);
+    q0 = __ldg(p4);
+    q1 = __ldg(p4 + 1);
+#endif
+}
+
 // L2 prefetch of a weight line. Allowed before the PDL wait (weights only).
 __device__ __forceinline__ void ink2_pf_l2(const void* w_qs) {
     asm volatile("prefetch.global.L2 [%0];" ::"l"(w_qs));
@@ -299,8 +317,12 @@ __device__ __forceinline__ Ink2Raw ink2_unit_raw(const uint8_t* w_qs, const uint
     Ink2Raw r;
     if constexpr (FMT == INK2_FMT_F32) {
         const uint4* p = reinterpret_cast<const uint4*>(w_qs) + 2u * u;
-        r.a = ink2_ldw(p);
-        r.b = ink2_ldw(p + 1u);
+        if ((reinterpret_cast<uintptr_t>(p) & 31u) == 0u) {
+            ink2_ldg256_u4x2(p, r.a, r.b);
+        } else {
+            r.a = ink2_ldw(p);
+            r.b = ink2_ldw(p + 1u);
+        }
         r.s = 0u;
     } else {
         r.a = ink2_ldw(reinterpret_cast<const uint4*>(w_qs) + u);
@@ -410,6 +432,280 @@ __device__ __forceinline__ void ink2_rows_acc(
             for (uint32_t t = 0u; t < TC; ++t) {
                 if (t < n_live) {
                     acc[t] = ink2_piece_dot<FMT>(w, d, xs + t * tstride + h * F::PPL * cap, cu, cap, acc[t]);
+                }
+            }
+        }
+    }
+}
+
+// 32-byte aligned pair of 16-byte weight units (2*pu and 2*pu + 1) loaded via LDG.E.256.
+// For Q8_0 one pair is one full 32-element block sharing one f16 scale; for NVFP4 one pair is
+// four 16-element sub-blocks sharing one 4-byte scale word; for BF16 one pair is 16 BF16 weights.
+struct Ink2PairRaw {
+    uint4 q0;
+    uint4 q1;
+    uint32_t s;
+};
+
+__host__ __device__ __forceinline__ bool ink2_use_pair256(const Ink2Mat& m, uint32_t cap) {
+    if ((m.qs & 31u) != 0u || (cap & 1u) != 0u) return false;
+    if (m.fmt == INK2_FMT_NVFP4) {
+        return (m.n_cols % 64u == 0u) && ((m.scales & 3u) == 0u);
+    }
+    if (m.fmt == INK2_FMT_Q8_0) {
+        return (m.n_cols % 32u == 0u);
+    }
+    if (m.fmt == INK2_FMT_BF16 || m.fmt == INK2_FMT_F32) {
+        return (m.n_cols % 16u == 0u);
+    }
+    return false;
+}
+
+template <int FMT>
+__device__ __forceinline__ Ink2PairRaw ink2_pair_load(const uint8_t* w_qs, const uint8_t* w_sc, uint32_t pu) {
+    Ink2PairRaw p;
+    ink2_ldg256_u4x2(reinterpret_cast<const uint4*>(w_qs) + 2u * pu, p.q0, p.q1);
+    if constexpr (FMT == INK2_FMT_Q8_0) {
+        p.s = ink2_ldw(reinterpret_cast<const unsigned short*>(w_sc) + pu);
+    } else if constexpr (FMT == INK2_FMT_NVFP4) {
+        p.s = ink2_ldw(reinterpret_cast<const uint32_t*>(w_sc) + pu);
+    } else {
+        p.s = 0u;
+    }
+    return p;
+}
+
+template <int FMT, uint32_t TC>
+__device__ __forceinline__ void ink2_pair_apply(
+    const Ink2PairRaw& pr, const float4* xs, uint32_t cap, uint32_t tstride, uint32_t pu_loc,
+    uint32_t n_live, float (&acc)[TC]
+) {
+    using F = Ink2Fmt<FMT>;
+    const uint32_t cu0 = 2u * pu_loc;
+    const uint32_t cu1 = cu0 + 1u;
+    if constexpr (FMT == INK2_FMT_Q8_0) {
+        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(pr.s)));
+        float w0[16];
+        {
+            const uint32_t u0 = pr.q0.x ^ 0x80808080u;
+            const uint32_t u1 = pr.q0.y ^ 0x80808080u;
+            const uint32_t u2 = pr.q0.z ^ 0x80808080u;
+            const uint32_t u3 = pr.q0.w ^ 0x80808080u;
+            w0[0] = INK2_S8(u0, 0x7540u); w0[1] = INK2_S8(u0, 0x7541u);
+            w0[2] = INK2_S8(u0, 0x7542u); w0[3] = INK2_S8(u0, 0x7543u);
+            w0[4] = INK2_S8(u1, 0x7540u); w0[5] = INK2_S8(u1, 0x7541u);
+            w0[6] = INK2_S8(u1, 0x7542u); w0[7] = INK2_S8(u1, 0x7543u);
+            w0[8] = INK2_S8(u2, 0x7540u); w0[9] = INK2_S8(u2, 0x7541u);
+            w0[10] = INK2_S8(u2, 0x7542u); w0[11] = INK2_S8(u2, 0x7543u);
+            w0[12] = INK2_S8(u3, 0x7540u); w0[13] = INK2_S8(u3, 0x7541u);
+            w0[14] = INK2_S8(u3, 0x7542u); w0[15] = INK2_S8(u3, 0x7543u);
+        }
+#pragma unroll
+        for (uint32_t t = 0u; t < TC; ++t) {
+            if (t < n_live) {
+                acc[t] = ink2_piece_dot<INK2_FMT_Q8_0>(w0, d, xs + t * tstride, cu0, cap, acc[t]);
+            }
+        }
+        {
+            const uint32_t u0 = pr.q1.x ^ 0x80808080u;
+            const uint32_t u1 = pr.q1.y ^ 0x80808080u;
+            const uint32_t u2 = pr.q1.z ^ 0x80808080u;
+            const uint32_t u3 = pr.q1.w ^ 0x80808080u;
+            w0[0] = INK2_S8(u0, 0x7540u); w0[1] = INK2_S8(u0, 0x7541u);
+            w0[2] = INK2_S8(u0, 0x7542u); w0[3] = INK2_S8(u0, 0x7543u);
+            w0[4] = INK2_S8(u1, 0x7540u); w0[5] = INK2_S8(u1, 0x7541u);
+            w0[6] = INK2_S8(u1, 0x7542u); w0[7] = INK2_S8(u1, 0x7543u);
+            w0[8] = INK2_S8(u2, 0x7540u); w0[9] = INK2_S8(u2, 0x7541u);
+            w0[10] = INK2_S8(u2, 0x7542u); w0[11] = INK2_S8(u2, 0x7543u);
+            w0[12] = INK2_S8(u3, 0x7540u); w0[13] = INK2_S8(u3, 0x7541u);
+            w0[14] = INK2_S8(u3, 0x7542u); w0[15] = INK2_S8(u3, 0x7543u);
+        }
+#pragma unroll
+        for (uint32_t t = 0u; t < TC; ++t) {
+            if (t < n_live) {
+                acc[t] = ink2_piece_dot<INK2_FMT_Q8_0>(w0, d, xs + t * tstride, cu1, cap, acc[t]);
+            }
+        }
+    } else if constexpr (FMT == INK2_FMT_NVFP4) {
+        const Ink2Raw r0{pr.q0, make_uint4(0u, 0u, 0u, 0u), pr.s & 0xFFFFu};
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            float w[16];
+            float d;
+            ink2_piece<INK2_FMT_NVFP4>(r0, h, w, d);
+#pragma unroll
+            for (uint32_t t = 0u; t < TC; ++t) {
+                if (t < n_live) {
+                    acc[t] = ink2_piece_dot<INK2_FMT_NVFP4>(w, d, xs + t * tstride + h * F::PPL * cap, cu0, cap, acc[t]);
+                }
+            }
+        }
+        const Ink2Raw r1{pr.q1, make_uint4(0u, 0u, 0u, 0u), pr.s >> 16};
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            float w[16];
+            float d;
+            ink2_piece<INK2_FMT_NVFP4>(r1, h, w, d);
+#pragma unroll
+            for (uint32_t t = 0u; t < TC; ++t) {
+                if (t < n_live) {
+                    acc[t] = ink2_piece_dot<INK2_FMT_NVFP4>(w, d, xs + t * tstride + h * F::PPL * cap, cu1, cap, acc[t]);
+                }
+            }
+        }
+    } else {
+        const Ink2Raw r0{pr.q0, make_uint4(0u, 0u, 0u, 0u), 0u};
+        const Ink2Raw r1{pr.q1, make_uint4(0u, 0u, 0u, 0u), 0u};
+        float w0[16];
+        float d0;
+        ink2_piece<FMT>(r0, 0u, w0, d0);
+#pragma unroll
+        for (uint32_t t = 0u; t < TC; ++t) {
+            if (t < n_live) {
+                acc[t] = ink2_piece_dot<FMT>(w0, d0, xs + t * tstride, cu0, cap, acc[t]);
+            }
+        }
+        float w1[16];
+        float d1;
+        ink2_piece<FMT>(r1, 0u, w1, d1);
+#pragma unroll
+        for (uint32_t t = 0u; t < TC; ++t) {
+            if (t < n_live) {
+                acc[t] = ink2_piece_dot<FMT>(w1, d1, xs + t * tstride, cu1, cap, acc[t]);
+            }
+        }
+    }
+}
+
+template <int FMT, uint32_t TC>
+__device__ __forceinline__ void ink2_rows_acc_pair256(
+    const uint8_t* w_qs, const uint8_t* w_sc, uint32_t c0, uint32_t cn, const float4* xs, uint32_t cap,
+    uint32_t tstride, uint32_t sl, uint32_t lpr, uint32_t n_live, float (&acc)[TC]
+) {
+    const uint32_t p0 = c0 >> 1;
+    const uint32_t pn = cn >> 1;
+    if (sl >= pn) return;
+    if constexpr (FMT == INK2_FMT_F32) {
+        for (uint32_t pu = sl; pu < pn; pu += lpr) {
+            const uint32_t cu0 = 2u * pu;
+            const uint32_t cu1 = cu0 + 1u;
+            const Ink2Raw r0 = ink2_unit_raw<INK2_FMT_F32>(w_qs, w_sc, c0 + cu0);
+            const Ink2Raw r1 = ink2_unit_raw<INK2_FMT_F32>(w_qs, w_sc, c0 + cu1);
+            float w0[16];
+            float w1[16];
+            float d0;
+            float d1;
+            ink2_piece<INK2_FMT_F32>(r0, 0u, w0, d0);
+            ink2_piece<INK2_FMT_F32>(r1, 0u, w1, d1);
+#pragma unroll
+            for (uint32_t t = 0u; t < TC; ++t) {
+                if (t < n_live) {
+                    acc[t] = ink2_piece_dot<INK2_FMT_F32>(w0, d0, xs + t * tstride, cu0, cap, acc[t]);
+                    acc[t] = ink2_piece_dot<INK2_FMT_F32>(w1, d1, xs + t * tstride, cu1, cap, acc[t]);
+                }
+            }
+        }
+        return;
+    }
+    Ink2PairRaw cur = ink2_pair_load<FMT>(w_qs, w_sc, p0 + sl);
+    for (uint32_t pu = sl; pu < pn;) {
+        const uint32_t next_pu = pu + lpr;
+        Ink2PairRaw nxt;
+        if (next_pu < pn) {
+            nxt = ink2_pair_load<FMT>(w_qs, w_sc, p0 + next_pu);
+        }
+        ink2_pair_apply<FMT, TC>(cur, xs, cap, tstride, pu, n_live, acc);
+        cur = nxt;
+        pu = next_pu;
+    }
+}
+
+// Dual-row gate/up pair256 loop with interleaved gate/up 256-bit loads for latency hiding.
+template <int FMT, uint32_t TC>
+__device__ __forceinline__ void ink2_gu_acc_pair256(
+    const uint8_t* rq_g, const uint8_t* rs_g, const uint8_t* rq_u, const uint8_t* rs_u,
+    uint32_t c0, uint32_t cn, const float4* xs, uint32_t cap, uint32_t tstride,
+    uint32_t sl, uint32_t lpr, uint32_t n_live, float (&ag)[TC], float (&au)[TC]
+) {
+    const uint32_t p0 = c0 >> 1;
+    const uint32_t pn = cn >> 1;
+    if (sl >= pn) return;
+    if constexpr (FMT == INK2_FMT_F32) {
+        for (uint32_t pu = sl; pu < pn; pu += lpr) {
+            const uint32_t cu0 = 2u * pu;
+            const uint32_t cu1 = cu0 + 1u;
+            const Ink2Raw rg0 = ink2_unit_raw<INK2_FMT_F32>(rq_g, rs_g, c0 + cu0);
+            const Ink2Raw rg1 = ink2_unit_raw<INK2_FMT_F32>(rq_g, rs_g, c0 + cu1);
+            const Ink2Raw ru0 = ink2_unit_raw<INK2_FMT_F32>(rq_u, rs_u, c0 + cu0);
+            const Ink2Raw ru1 = ink2_unit_raw<INK2_FMT_F32>(rq_u, rs_u, c0 + cu1);
+            float wg0[16];
+            float wg1[16];
+            float wu0[16];
+            float wu1[16];
+            float dg0;
+            float dg1;
+            float du0;
+            float du1;
+            ink2_piece<INK2_FMT_F32>(rg0, 0u, wg0, dg0);
+            ink2_piece<INK2_FMT_F32>(rg1, 0u, wg1, dg1);
+            ink2_piece<INK2_FMT_F32>(ru0, 0u, wu0, du0);
+            ink2_piece<INK2_FMT_F32>(ru1, 0u, wu1, du1);
+#pragma unroll
+            for (uint32_t t = 0u; t < TC; ++t) {
+                if (t < n_live) {
+                    ag[t] = ink2_piece_dot<INK2_FMT_F32>(wg0, dg0, xs + t * tstride, cu0, cap, ag[t]);
+                    ag[t] = ink2_piece_dot<INK2_FMT_F32>(wg1, dg1, xs + t * tstride, cu1, cap, ag[t]);
+                    au[t] = ink2_piece_dot<INK2_FMT_F32>(wu0, du0, xs + t * tstride, cu0, cap, au[t]);
+                    au[t] = ink2_piece_dot<INK2_FMT_F32>(wu1, du1, xs + t * tstride, cu1, cap, au[t]);
+                }
+            }
+        }
+        return;
+    }
+    Ink2PairRaw rg = ink2_pair_load<FMT>(rq_g, rs_g, p0 + sl);
+    for (uint32_t pu = sl; pu < pn;) {
+        const uint32_t next_pu = pu + lpr;
+        const Ink2PairRaw ru = ink2_pair_load<FMT>(rq_u, rs_u, p0 + pu);
+        ink2_pair_apply<FMT, TC>(rg, xs, cap, tstride, pu, n_live, ag);
+        Ink2PairRaw nxt_rg;
+        if (next_pu < pn) {
+            nxt_rg = ink2_pair_load<FMT>(rq_g, rs_g, p0 + next_pu);
+        }
+        ink2_pair_apply<FMT, TC>(ru, xs, cap, tstride, pu, n_live, au);
+        rg = nxt_rg;
+        pu = next_pu;
+    }
+}
+
+template <int FMT, uint32_t TC>
+__device__ __forceinline__ void ink2_gu_acc_unit(
+    const uint8_t* rq_g, const uint8_t* rs_g, const uint8_t* rq_u, const uint8_t* rs_u,
+    uint32_t c0, uint32_t cn, const float4* xs, uint32_t cap, uint32_t tstride,
+    uint32_t sl, uint32_t lpr, uint32_t n_live, float (&ag)[TC], float (&au)[TC]
+) {
+    using F = Ink2Fmt<FMT>;
+    for (uint32_t cu = sl; cu < cn; cu += lpr) {
+        const Ink2Raw rg = ink2_unit_raw<FMT>(rq_g, rs_g, c0 + cu);
+        const Ink2Raw ru = ink2_unit_raw<FMT>(rq_u, rs_u, c0 + cu);
+#pragma unroll
+        for (uint32_t h = 0u; h < F::PIECES; ++h) {
+            float wg[16];
+            float wu[16];
+            float dg;
+            float du;
+            ink2_piece<FMT>(rg, h, wg, dg);
+            ink2_piece<FMT>(ru, h, wu, du);
+#pragma unroll
+            for (uint32_t t = 0u; t < TC; ++t) {
+                if (t < n_live) {
+                    float4 xv[F::PPL];
+                    const float4* xp = xs + t * tstride + h * F::PPL * cap;
+#pragma unroll
+                    for (uint32_t j = 0u; j < F::PPL; ++j) {
+                        xv[j] = xp[j * cap + cu];
+                    }
+                    ag[t] = ink2_piece_dot_x<FMT>(wg, dg, xv, ag[t]);
+                    au[t] = ink2_piece_dot_x<FMT>(wu, du, xv, au[t]);
                 }
             }
         }
@@ -721,6 +1017,10 @@ __device__ __forceinline__ float ink2_embed_val(const Ink2EmbedArgs& a, uint32_t
         const float qf = static_cast<float>(ink2_ldw(q + static_cast<size_t>(tok) * n + i));
         return __fmul_rn(d, qf);
     }
+    if (a.embd.fmt == INK2_FMT_BF16) {
+        const unsigned short* q = ink2_p<const unsigned short>(a.embd.qs);
+        return __uint_as_float(static_cast<uint32_t>(ink2_ldw(q + static_cast<size_t>(tok) * n + i)) << 16);
+    }
     return ink2_ldw(ink2_p<const float>(a.embd.qs) + static_cast<size_t>(tok) * n + i);
 }
 
@@ -1016,6 +1316,210 @@ __device__ __forceinline__ void ink2_mix_col_body(const Ink2MixArgs& a, float* s
     }
 }
 
+template <uint32_t K_MAX, uint32_t S_CAP>
+__global__ void __launch_bounds__(256) ink2_mix_reg_kernel(Ink2MixArgs a) {
+    __shared__ float s_w[INK2_MIX_SW];
+    const Ink2MixCol c = a.col[blockIdx.x];
+    ink2_prefetch_vec(ink2_p<const void>(c.query), a.d * 4u, c.pad);
+    ink2_prefetch_vec(ink2_p<const void>(c.gamma), a.d * 4u, c.pad);
+    ink2_pdl_entry(INK2_TRIG(1u));
+
+    const uint32_t t = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t d = a.d;
+    const float* cur = ink2_p<const float>(c.cur) + static_cast<size_t>(t) * d;
+    float* out = ink2_p<float>(c.out) + static_cast<size_t>(t) * d;
+    const float* gamma = ink2_p<const float>(c.gamma);
+
+    float vc[K_MAX];
+#pragma unroll
+    for (uint32_t k = 0u; k < K_MAX; ++k) {
+        const uint32_t i = tid + k * 256u;
+        vc[k] = i < d ? loopy_ld_act(cur + i) : 0.0f;
+    }
+    float part = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < K_MAX; ++k) {
+        if (tid + k * 256u < d) part = fmaf(vc[k], vc[k], part);
+    }
+    const float ss_cur = ink2_cta_sum(part, s_w);
+    const float inv = ink2_rms_inv(ss_cur, d, 1e-6f);
+
+    if (c.push != 0u) {
+        float* push = ink2_p<float>(c.push) + static_cast<size_t>(t) * d;
+#pragma unroll
+        for (uint32_t k = 0u; k < K_MAX; ++k) {
+            const uint32_t i = tid + k * 256u;
+            if (i < d) push[i] = __fmul_rn(vc[k], inv);
+        }
+    }
+
+    if (c.query == 0u) {
+        const float inv_post = ink2_rms_inv(ss_cur, d, a.eps_post);
+#pragma unroll
+        for (uint32_t k0 = 0u; k0 < K_MAX; k0 += 3u) {
+            float g[3];
+#pragma unroll
+            for (uint32_t b = 0u; b < 3u; ++b) {
+                const uint32_t k = k0 + b;
+                const uint32_t i = tid + k * 256u;
+                g[b] = (k < K_MAX && gamma != nullptr && i < d) ? ink2_ldw(gamma + i) : 0.0f;
+            }
+#pragma unroll
+            for (uint32_t b = 0u; b < 3u; ++b) {
+                const uint32_t k = k0 + b;
+                if (k < K_MAX) {
+                    const uint32_t i = tid + k * 256u;
+                    if (i < d) out[i] = gamma != nullptr ? __fmul_rn(__fmul_rn(vc[k], inv_post), g[b]) : vc[k];
+                }
+            }
+        }
+        return;
+    }
+
+    const float* query = ink2_p<const float>(c.query);
+    float vs[S_CAP][K_MAX];
+    float dp[S_CAP];
+#pragma unroll
+    for (uint32_t s = 0u; s < S_CAP; ++s) dp[s] = 0.0f;
+    float dp_cur = 0.0f;
+
+#pragma unroll
+    for (uint32_t k0 = 0u; k0 < K_MAX; k0 += 3u) {
+        float q[3];
+#pragma unroll
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            const uint32_t k = k0 + b;
+            const uint32_t i = tid + k * 256u;
+            if (k < K_MAX && i < d) {
+                vc[k] = __fmul_rn(vc[k], inv);
+                q[b] = ink2_ldw(query + i);
+#pragma unroll
+                for (uint32_t s = 0u; s < S_CAP; ++s) {
+                    if (s < c.n_states) {
+                        vs[s][k] = loopy_ld_act(ink2_p<const float>(c.states[s]) + static_cast<size_t>(t) * d + i);
+                    }
+                }
+            } else {
+                q[b] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            const uint32_t k = k0 + b;
+            const uint32_t i = tid + k * 256u;
+            if (k < K_MAX && i < d) {
+                dp_cur = fmaf(vc[k], q[b], dp_cur);
+#pragma unroll
+                for (uint32_t s = 0u; s < S_CAP; ++s) {
+                    if (s < c.n_states) dp[s] = fmaf(vs[s][k], q[b], dp[s]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t s = 0u; s < S_CAP; ++s) {
+        if (s < c.n_states) {
+            const float r = ink2_warp_sum(dp[s]);
+            if (lane == 0u) s_w[s * 8u + warp] = r;
+        }
+    }
+    {
+        const float rc = ink2_warp_sum(dp_cur);
+        if (lane == 0u) s_w[c.n_states * 8u + warp] = rc;
+    }
+    __syncthreads();
+
+    const float inv_sqrt_d = __fdiv_rn(1.0f, sqrtf(static_cast<float>(d)));
+    float p[S_CAP + 1u];
+#pragma unroll
+    for (uint32_t s = 0u; s <= S_CAP; ++s) {
+        if (s <= c.n_states) {
+            float tot = s_w[s * 8u];
+#pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                tot = __fadd_rn(tot, s_w[s * 8u + w]);
+            }
+            p[s] = __fmul_rn(tot, inv_sqrt_d);
+        }
+    }
+    __syncthreads();
+
+    float m = p[0];
+#pragma unroll
+    for (uint32_t s = 1u; s <= S_CAP; ++s) {
+        if (s <= c.n_states) m = fmaxf(m, p[s]);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s <= S_CAP; ++s) {
+        if (s <= c.n_states) {
+            p[s] = expf(__fsub_rn(p[s], m));
+            sum = __fadd_rn(sum, p[s]);
+        }
+    }
+    float p_cur = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0u; s <= S_CAP; ++s) {
+        if (s <= c.n_states) p[s] = __fdiv_rn(p[s], sum);
+        if (s == c.n_states) p_cur = p[s];
+    }
+
+#pragma unroll
+    for (uint32_t k = 0u; k < K_MAX; ++k) {
+        const uint32_t i = tid + k * 256u;
+        if (i < d) {
+            if (c.n_states == 0u) {
+                vc[k] = __fmul_rn(p[0], vc[k]);
+            } else {
+                float o = __fmul_rn(p[0], vs[0][k]);
+#pragma unroll
+                for (uint32_t s = 1u; s < S_CAP; ++s) {
+                    if (s < c.n_states) o = fmaf(p[s], vs[s][k], o);
+                }
+                vc[k] = fmaf(p_cur, vc[k], o);
+            }
+        }
+    }
+
+    if (gamma == nullptr) {
+#pragma unroll
+        for (uint32_t k = 0u; k < K_MAX; ++k) {
+            const uint32_t i = tid + k * 256u;
+            if (i < d) out[i] = vc[k];
+        }
+        return;
+    }
+
+    float part2 = 0.0f;
+#pragma unroll
+    for (uint32_t k = 0u; k < K_MAX; ++k) {
+        if (tid + k * 256u < d) part2 = fmaf(vc[k], vc[k], part2);
+    }
+    const float inv2 = ink2_rms_inv(ink2_cta_sum(part2, s_w), d, a.eps_post);
+#pragma unroll
+    for (uint32_t k0 = 0u; k0 < K_MAX; k0 += 3u) {
+        float g[3];
+#pragma unroll
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            const uint32_t k = k0 + b;
+            const uint32_t i = tid + k * 256u;
+            g[b] = (k < K_MAX && i < d) ? ink2_ldw(gamma + i) : 0.0f;
+        }
+#pragma unroll
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            const uint32_t k = k0 + b;
+            if (k < K_MAX) {
+                const uint32_t i = tid + k * 256u;
+                if (i < d) out[i] = __fmul_rn(__fmul_rn(vc[k], inv2), g[b]);
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) ink2_mix_kernel(Ink2MixArgs a) {
     extern __shared__ float ink2_mix_smem[];
     ink2_mix_col_body<true>(a, ink2_mix_smem);
@@ -1243,9 +1747,17 @@ __device__ __forceinline__ float ink2_row_f(const Ink2Mat& m, uint32_t row, cons
     const uint32_t lane = threadIdx.x & 31u;
     float acc[1] = {0.0f};
     if (m.fmt == INK2_FMT_BF16) {
-        ink2_rows_acc<INK2_FMT_BF16, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        if (ink2_use_pair256(m, n_units)) {
+            ink2_rows_acc_pair256<INK2_FMT_BF16, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        } else {
+            ink2_rows_acc<INK2_FMT_BF16, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        }
     } else {
-        ink2_rows_acc<INK2_FMT_F32, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        if (ink2_use_pair256(m, n_units)) {
+            ink2_rows_acc_pair256<INK2_FMT_F32, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        } else {
+            ink2_rows_acc<INK2_FMT_F32, 1u>(rq, nullptr, 0u, n_units, xs, n_units, 0u, lane, 32u, 1u, acc);
+        }
     }
     return ink2_warp_sum(acc[0]);
 }
@@ -1372,72 +1884,92 @@ __global__ void __launch_bounds__(256) ink2_mix_tail_kernel(Ink2MixArgs a, Ink2M
 // Loop controllers
 // ---------------------------------------------------------------------------
 
-// g = W_down [rms(cur); rms(msg)]. Grid (n_ctrl * ceil(rank / 4), tokens), 128 threads, one
-// row per warp. The 2 d inputs are staged in split planes like the dense GEMV.
+// One row of an F32 or BF16 controller weight matrix against unscaled SMEM planes (cur [0..nh),
+// msg [nh..n_units)), applying inv_c and inv_m once per warp instead of a SMEM rescaling pass.
+__device__ __forceinline__ float ink2_row_f_split(
+    const Ink2Mat& m, uint32_t row, const float4* xs, uint32_t n_units, uint32_t nh, float inv_c, float inv_m
+) {
+    const uint8_t* rq = ink2_p<const uint8_t>(m.qs) + static_cast<size_t>(row) * ink2_row_q_bytes(m.fmt, m.n_cols);
+    const size_t msg_q_off = static_cast<size_t>(nh) * (m.fmt == INK2_FMT_BF16 ? 16u : 32u);
+    const uint32_t lane = threadIdx.x & 31u;
+    float acc_c[1] = {0.0f};
+    float acc_m[1] = {0.0f};
+    if (m.fmt == INK2_FMT_BF16) {
+        ink2_rows_acc_pair256<INK2_FMT_BF16, 1u>(rq, nullptr, 0u, nh, xs, n_units, 0u, lane, 32u, 1u, acc_c);
+        ink2_rows_acc_pair256<INK2_FMT_BF16, 1u>(
+            rq + msg_q_off, nullptr, 0u, n_units - nh, xs + nh, n_units, 0u, lane, 32u, 1u, acc_m
+        );
+    } else {
+        ink2_rows_acc_pair256<INK2_FMT_F32, 1u>(rq, nullptr, 0u, nh, xs, n_units, 0u, lane, 32u, 1u, acc_c);
+        ink2_rows_acc_pair256<INK2_FMT_F32, 1u>(
+            rq + msg_q_off, nullptr, 0u, n_units - nh, xs + nh, n_units, 0u, lane, 32u, 1u, acc_m
+        );
+    }
+    return __fadd_rn(__fmul_rn(ink2_warp_sum(acc_c[0]), inv_c), __fmul_rn(ink2_warp_sum(acc_m[0]), inv_m));
+}
+
+// g = W_down [rms(cur); rms(msg)]. Grid (n_ctrl * ceil(rank / warps), tokens), one row per warp.
+// The 2 d inputs are staged in split planes like the dense GEMV.
+template <bool NOPASS2>
 __global__ void __launch_bounds__(128) ink2_ctrl_down_kernel(Ink2CtrlArgs a) {
     extern __shared__ float4 ink2_cd_smem[];
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
+    const uint32_t warps = blockDim.x >> 5;
     const uint32_t d = a.d;
-    const uint32_t groups = (a.rank + 3u) / 4u;
+    const uint32_t groups = (a.rank + warps - 1u) / warps;
     const uint32_t ci = blockIdx.x / groups;
-    const uint32_t row = (blockIdx.x % groups) * 4u + warp;
+    const uint32_t row = (blockIdx.x % groups) * warps + warp;
     const uint32_t t = blockIdx.y;
     const uint32_t n_units = (2u * d) / 8u;
     float4* xs = ink2_cd_smem;
     float* s_w = reinterpret_cast<float*>(ink2_cd_smem + 2u * n_units);
     const Ink2Mat wd = a.w_down[ci];
-    ink2_prefetch_rows(wd, (blockIdx.x % groups) * 4u, 4u);
+    ink2_prefetch_rows(wd, (blockIdx.x % groups) * warps, warps);
     ink2_pdl_entry(INK2_TRIG(3u));
 
     const float* cur = ink2_p<const float>(a.cur[ci]) + static_cast<size_t>(t) * d;
     const float* msg = ink2_p<const float>(a.msg[ci]) + static_cast<size_t>(t) * d;
-    // Batches of loads, then the fmaf chain in element order (d = 2304 is 18 elements per
-    // thread: 3 batches of 6 instead of 18 dependent round trips).
-    constexpr uint32_t CB = 6u;
-    const uint32_t nt = blockDim.x;
+    const uint32_t n4 = d / 4u;
+    const uint32_t nh = n4 >> 1;
     float pc = 0.0f;
     float pm = 0.0f;
-    for (uint32_t i0 = tid; i0 < d; i0 += CB * nt) {
-        float vc[CB];
-        float vm[CB];
-#pragma unroll
-        for (uint32_t k = 0u; k < CB; ++k) {
-            const uint32_t i = i0 + k * nt;
-            vc[k] = i < d ? loopy_ld_act(cur + i) : 0.0f;
-            vm[k] = i < d ? loopy_ld_act(msg + i) : 0.0f;
-        }
-#pragma unroll
-        for (uint32_t k = 0u; k < CB; ++k) {
-            if (i0 + k * nt < d) {
-                pc = fmaf(vc[k], vc[k], pc);
-                pm = fmaf(vm[k], vm[k], pm);
-            }
-        }
+    for (uint32_t i4 = tid; i4 < n4; i4 += blockDim.x) {
+        const float4 vc = loopy_ld_act(reinterpret_cast<const float4*>(cur) + i4);
+        const float4 vm = loopy_ld_act(reinterpret_cast<const float4*>(msg) + i4);
+        pc = fmaf(vc.x, vc.x, fmaf(vc.y, vc.y, fmaf(vc.z, vc.z, fmaf(vc.w, vc.w, pc))));
+        pm = fmaf(vm.x, vm.x, fmaf(vm.y, vm.y, fmaf(vm.z, vm.z, fmaf(vm.w, vm.w, pm))));
+        xs[(i4 & 1u) * n_units + (i4 >> 1)] = vc;
+        xs[(i4 & 1u) * n_units + nh + (i4 >> 1)] = vm;
     }
     const float inv_c = ink2_rms_inv(ink2_cta_sum(pc, s_w), d, 1e-6f);
     const float inv_m = ink2_rms_inv(ink2_cta_sum(pm, s_w), d, 1e-6f);
 
-    const uint32_t n4 = d / 4u;
-#pragma unroll 3
-    for (uint32_t i = tid; i < 2u * n4; i += blockDim.x) {
-        const bool is_msg = i >= n4;
-        const float4* src = reinterpret_cast<const float4*>(is_msg ? msg : cur) + (is_msg ? i - n4 : i);
-        const float inv = is_msg ? inv_m : inv_c;
-        float4 v = loopy_ld_act(src);
-        v.x = __fmul_rn(v.x, inv);
-        v.y = __fmul_rn(v.y, inv);
-        v.z = __fmul_rn(v.z, inv);
-        v.w = __fmul_rn(v.w, inv);
-        xs[(i & 1u) * n_units + (i >> 1)] = v;
-    }
-    __syncthreads();
+    if constexpr (NOPASS2) {
+        float acc = 0.0f;
+        if (row < a.rank) acc = ink2_row_f_split(wd, row, xs, n_units, nh, inv_c, inv_m);
+        if (lane == 0u && row < a.rank) {
+            ink2_p<float>(a.g[ci])[static_cast<size_t>(t) * a.rank + row] = acc;
+        }
+    } else {
+        for (uint32_t j = tid; j < 2u * n_units; j += blockDim.x) {
+            const uint32_t col_in_plane = j < n_units ? j : (j - n_units);
+            const float inv = col_in_plane >= nh ? inv_m : inv_c;
+            float4 v = xs[j];
+            v.x = __fmul_rn(v.x, inv);
+            v.y = __fmul_rn(v.y, inv);
+            v.z = __fmul_rn(v.z, inv);
+            v.w = __fmul_rn(v.w, inv);
+            xs[j] = v;
+        }
+        __syncthreads();
 
-    float acc = 0.0f;
-    if (row < a.rank) acc = ink2_row_f(wd, row, xs, n_units);
-    if (lane == 0u && row < a.rank) {
-        ink2_p<float>(a.g[ci])[static_cast<size_t>(t) * a.rank + row] = acc;
+        float acc = 0.0f;
+        if (row < a.rank) acc = ink2_row_f(wd, row, xs, n_units);
+        if (lane == 0u && row < a.rank) {
+            ink2_p<float>(a.g[ci])[static_cast<size_t>(t) * a.rank + row] = acc;
+        }
     }
 }
 
@@ -1516,28 +2048,36 @@ __global__ void __launch_bounds__(128) ink2_ctrl_apply_kernel(Ink2CtrlArgs a) {
         __fadd_rn(__fsub_rn(cv, __fmul_rn(forget, cv)), __fmul_rn(gain, mv));
 }
 
-__global__ void __launch_bounds__(32) ink2_ctrl_apply_vec4_kernel(Ink2CtrlArgs a) {
-    extern __shared__ float ink2_cav4_smem[];
+template <uint32_t VW>
+__global__ void __launch_bounds__(32) ink2_ctrl_apply_vec_kernel(Ink2CtrlArgs a) {
+    extern __shared__ float ink2_cav_smem[];
     const uint32_t tid = threadIdx.x;
     const uint32_t d = a.d;
-    const uint32_t d4 = d >> 2;
+    const uint32_t dv = d / VW;
     const uint32_t rank = a.rank;
-    const uint32_t groups = (d4 + 31u) / 32u;
+    const uint32_t groups = (dv + 31u) / 32u;
     const uint32_t gi = blockIdx.x % groups;
     const uint32_t ci = blockIdx.x / groups;
-    const uint32_t c4 = gi * 32u + tid;
+    const uint32_t cv_idx = gi * 32u + tid;
     const uint32_t t = blockIdx.y;
     const Ink2Mat wg = a.w_gain[ci];
     const Ink2Mat wf = a.w_forget[ci];
     {
-        const uint32_t cl0 = gi * 128u;
-        for (uint32_t i = tid; i < rank * 2u; i += 32u) {
-            const uint32_t r = i >> 1;
-            const uint32_t cl = cl0 + (i & 1u) * 64u;
+        const uint32_t cl0 = gi * (32u * VW);
+        const uint32_t lines_per_row = VW == 4u ? 2u : 1u;
+        for (uint32_t i = tid; i < rank * lines_per_row; i += 32u) {
+            const uint32_t r = VW == 4u ? (i >> 1) : i;
+            const uint32_t cl = cl0 + (VW == 4u ? (i & 1u) * 64u : 0u);
             if (cl < d) {
                 const size_t off = (static_cast<size_t>(r) * d + cl) * 2u;
                 ink2_pf_l2(ink2_p<const uint8_t>(wg.qs) + off);
                 ink2_pf_l2(ink2_p<const uint8_t>(wf.qs) + off);
+                if constexpr (VW == 2u) {
+                    if (cl + 32u < d) {
+                        ink2_pf_l2(ink2_p<const uint8_t>(wg.qs) + off + 64u);
+                        ink2_pf_l2(ink2_p<const uint8_t>(wf.qs) + off + 64u);
+                    }
+                }
             }
         }
     }
@@ -1545,49 +2085,107 @@ __global__ void __launch_bounds__(32) ink2_ctrl_apply_vec4_kernel(Ink2CtrlArgs a
 
     const float* g = ink2_p<const float>(a.g[ci]) + static_cast<size_t>(t) * rank;
     for (uint32_t r = tid; r < rank; r += 32u) {
-        ink2_cav4_smem[r] = loopy_ld_act(g + r);
+        ink2_cav_smem[r] = loopy_ld_act(g + r);
     }
     __syncwarp();
-    if (c4 >= d4) return;
-
-    const float4 cv = loopy_ld_act(&ink2_p<const float4>(a.cur[ci])[static_cast<size_t>(t) * d4 + c4]);
-    const float4 mv = loopy_ld_act(&ink2_p<const float4>(a.msg[ci])[static_cast<size_t>(t) * d4 + c4]);
-    const uint2* wg4 = ink2_p<const uint2>(wg.qs);
-    const uint2* wf4 = ink2_p<const uint2>(wf.qs);
+    if (cv_idx >= dv) return;
 
     constexpr uint32_t RB = 8u;
-    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
-    float af0 = 0.0f, af1 = 0.0f, af2 = 0.0f, af3 = 0.0f;
-    for (uint32_t r0 = 0u; r0 < rank; r0 += RB) {
-        uint2 wgv[RB], wfv[RB];
+    if constexpr (VW == 4u) {
+        const float4 cv = loopy_ld_act(&ink2_p<const float4>(a.cur[ci])[static_cast<size_t>(t) * dv + cv_idx]);
+        const float4 mv = loopy_ld_act(&ink2_p<const float4>(a.msg[ci])[static_cast<size_t>(t) * dv + cv_idx]);
+        const uint2* wg4 = ink2_p<const uint2>(wg.qs);
+        const uint2* wf4 = ink2_p<const uint2>(wf.qs);
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float af0 = 0.0f, af1 = 0.0f, af2 = 0.0f, af3 = 0.0f;
+        for (uint32_t r0 = 0u; r0 < rank; r0 += RB) {
+            uint2 wgv[RB], wfv[RB];
 #pragma unroll
-        for (uint32_t k = 0u; k < RB; ++k) {
-            const uint32_t r = r0 + k < rank ? r0 + k : r0;
-            const size_t off = static_cast<size_t>(r) * d4 + c4;
-            wgv[k] = ink2_ldw(&wg4[off]);
-            wfv[k] = ink2_ldw(&wf4[off]);
-        }
+            for (uint32_t k = 0u; k < RB; ++k) {
+                const uint32_t r = r0 + k < rank ? r0 + k : r0;
+                const size_t off = static_cast<size_t>(r) * dv + cv_idx;
+                wgv[k] = ink2_ldw(&wg4[off]);
+                wfv[k] = ink2_ldw(&wf4[off]);
+            }
 #pragma unroll
-        for (uint32_t k = 0u; k < RB; ++k) {
-            if (r0 + k < rank) {
-                const float gv = ink2_cav4_smem[r0 + k];
-                ag0 = fmaf(__uint_as_float((wgv[k].x & 0xFFFFu) << 16), gv, ag0);
-                ag1 = fmaf(__uint_as_float(wgv[k].x & 0xFFFF0000u), gv, ag1);
-                ag2 = fmaf(__uint_as_float((wgv[k].y & 0xFFFFu) << 16), gv, ag2);
-                ag3 = fmaf(__uint_as_float(wgv[k].y & 0xFFFF0000u), gv, ag3);
-                af0 = fmaf(__uint_as_float((wfv[k].x & 0xFFFFu) << 16), gv, af0);
-                af1 = fmaf(__uint_as_float(wfv[k].x & 0xFFFF0000u), gv, af1);
-                af2 = fmaf(__uint_as_float((wfv[k].y & 0xFFFFu) << 16), gv, af2);
-                af3 = fmaf(__uint_as_float(wfv[k].y & 0xFFFF0000u), gv, af3);
+            for (uint32_t k = 0u; k < RB; ++k) {
+                if (r0 + k < rank) {
+                    const float gv = ink2_cav_smem[r0 + k];
+                    ag0 = fmaf(__uint_as_float((wgv[k].x & 0xFFFFu) << 16), gv, ag0);
+                    ag1 = fmaf(__uint_as_float(wgv[k].x & 0xFFFF0000u), gv, ag1);
+                    ag2 = fmaf(__uint_as_float((wgv[k].y & 0xFFFFu) << 16), gv, ag2);
+                    ag3 = fmaf(__uint_as_float(wgv[k].y & 0xFFFF0000u), gv, ag3);
+                    af0 = fmaf(__uint_as_float((wfv[k].x & 0xFFFFu) << 16), gv, af0);
+                    af1 = fmaf(__uint_as_float(wfv[k].x & 0xFFFF0000u), gv, af1);
+                    af2 = fmaf(__uint_as_float((wfv[k].y & 0xFFFFu) << 16), gv, af2);
+                    af3 = fmaf(__uint_as_float(wfv[k].y & 0xFFFF0000u), gv, af3);
+                }
             }
         }
+        ink2_p<float4>(a.out[ci])[static_cast<size_t>(t) * dv + cv_idx] = make_float4(
+            __fadd_rn(__fsub_rn(cv.x, __fmul_rn(tanhf(af0), cv.x)), __fmul_rn(tanhf(ag0), mv.x)),
+            __fadd_rn(__fsub_rn(cv.y, __fmul_rn(tanhf(af1), cv.y)), __fmul_rn(tanhf(ag1), mv.y)),
+            __fadd_rn(__fsub_rn(cv.z, __fmul_rn(tanhf(af2), cv.z)), __fmul_rn(tanhf(ag2), mv.z)),
+            __fadd_rn(__fsub_rn(cv.w, __fmul_rn(tanhf(af3), cv.w)), __fmul_rn(tanhf(ag3), mv.w))
+        );
+    } else if constexpr (VW == 2u) {
+        const float2 cv = loopy_ld_act(&ink2_p<const float2>(a.cur[ci])[static_cast<size_t>(t) * dv + cv_idx]);
+        const float2 mv = loopy_ld_act(&ink2_p<const float2>(a.msg[ci])[static_cast<size_t>(t) * dv + cv_idx]);
+        const uint32_t* wg2 = ink2_p<const uint32_t>(wg.qs);
+        const uint32_t* wf2 = ink2_p<const uint32_t>(wf.qs);
+        float ag0 = 0.0f, ag1 = 0.0f;
+        float af0 = 0.0f, af1 = 0.0f;
+        for (uint32_t r0 = 0u; r0 < rank; r0 += RB) {
+            uint32_t wgv[RB], wfv[RB];
+#pragma unroll
+            for (uint32_t k = 0u; k < RB; ++k) {
+                const uint32_t r = r0 + k < rank ? r0 + k : r0;
+                const size_t off = static_cast<size_t>(r) * dv + cv_idx;
+                wgv[k] = ink2_ldw(&wg2[off]);
+                wfv[k] = ink2_ldw(&wf2[off]);
+            }
+#pragma unroll
+            for (uint32_t k = 0u; k < RB; ++k) {
+                if (r0 + k < rank) {
+                    const float gv = ink2_cav_smem[r0 + k];
+                    ag0 = fmaf(__uint_as_float((wgv[k] & 0xFFFFu) << 16), gv, ag0);
+                    ag1 = fmaf(__uint_as_float(wgv[k] & 0xFFFF0000u), gv, ag1);
+                    af0 = fmaf(__uint_as_float((wfv[k] & 0xFFFFu) << 16), gv, af0);
+                    af1 = fmaf(__uint_as_float(wfv[k] & 0xFFFF0000u), gv, af1);
+                }
+            }
+        }
+        ink2_p<float2>(a.out[ci])[static_cast<size_t>(t) * dv + cv_idx] = make_float2(
+            __fadd_rn(__fsub_rn(cv.x, __fmul_rn(tanhf(af0), cv.x)), __fmul_rn(tanhf(ag0), mv.x)),
+            __fadd_rn(__fsub_rn(cv.y, __fmul_rn(tanhf(af1), cv.y)), __fmul_rn(tanhf(ag1), mv.y))
+        );
+    } else {
+        const float cv = loopy_ld_act(ink2_p<const float>(a.cur[ci]) + static_cast<size_t>(t) * d + cv_idx);
+        const float mv = loopy_ld_act(ink2_p<const float>(a.msg[ci]) + static_cast<size_t>(t) * d + cv_idx);
+        const unsigned short* wg1 = ink2_p<const unsigned short>(wg.qs);
+        const unsigned short* wf1 = ink2_p<const unsigned short>(wf.qs);
+        float ag = 0.0f, af = 0.0f;
+        for (uint32_t r0 = 0u; r0 < rank; r0 += RB) {
+            uint16_t wgv[RB], wfv[RB];
+#pragma unroll
+            for (uint32_t k = 0u; k < RB; ++k) {
+                const uint32_t r = r0 + k < rank ? r0 + k : r0;
+                const size_t off = static_cast<size_t>(r) * d + cv_idx;
+                wgv[k] = ink2_ldw(&wg1[off]);
+                wfv[k] = ink2_ldw(&wf1[off]);
+            }
+#pragma unroll
+            for (uint32_t k = 0u; k < RB; ++k) {
+                if (r0 + k < rank) {
+                    const float gv = ink2_cav_smem[r0 + k];
+                    ag = fmaf(__uint_as_float(static_cast<uint32_t>(wgv[k]) << 16), gv, ag);
+                    af = fmaf(__uint_as_float(static_cast<uint32_t>(wfv[k]) << 16), gv, af);
+                }
+            }
+        }
+        ink2_p<float>(a.out[ci])[static_cast<size_t>(t) * d + cv_idx] =
+            __fadd_rn(__fsub_rn(cv, __fmul_rn(tanhf(af), cv)), __fmul_rn(tanhf(ag), mv));
     }
-    ink2_p<float4>(a.out[ci])[static_cast<size_t>(t) * d4 + c4] = make_float4(
-        __fadd_rn(__fsub_rn(cv.x, __fmul_rn(tanhf(af0), cv.x)), __fmul_rn(tanhf(ag0), mv.x)),
-        __fadd_rn(__fsub_rn(cv.y, __fmul_rn(tanhf(af1), cv.y)), __fmul_rn(tanhf(ag1), mv.y)),
-        __fadd_rn(__fsub_rn(cv.z, __fmul_rn(tanhf(af2), cv.z)), __fmul_rn(tanhf(ag2), mv.z)),
-        __fadd_rn(__fsub_rn(cv.w, __fmul_rn(tanhf(af3), cv.w)), __fmul_rn(tanhf(ag3), mv.w))
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1853,10 +2451,7 @@ __global__ void __launch_bounds__(256, 2) ink2_gemv_kernel(Ink2GemvArgs a) {
                 // Stage float4 j of unit cu of token t at xs[(t * planes + j) * cap + cu].
                 const uint32_t per_tok = cn * planes;
                 if (!has_mix) {
-                    // Plain input: SB float4 per thread per pass, all loads first (SB = 1 past two
-                    // tokens, where the registers run out). Same values and the same math per
-                    // element as the loop below.
-                    constexpr uint32_t SB = TC <= 2u ? 4u : 1u;
+                    constexpr uint32_t SB = TC <= 2u ? 4u : (TC <= 4u ? 2u : 1u);
                     const uint32_t n_st = TC * per_tok;
                     for (uint32_t i0 = tid; i0 < n_st; i0 += SB * INK2_THREADS) {
                         float4 vb[SB];
@@ -1930,14 +2525,31 @@ __global__ void __launch_bounds__(256, 2) ink2_gemv_kernel(Ink2GemvArgs a) {
                 const uint8_t* rq = ink2_p<const uint8_t>(sg.w.qs) + static_cast<size_t>(row) * ink2_row_q_bytes(sg.w.fmt, n_cols);
                 const uint8_t* rs = ink2_p<const uint8_t>(sg.w.scales) + static_cast<size_t>(row) * ink2_row_s_bytes(sg.w.fmt, n_cols);
                 const uint32_t tstride = planes * cap;
+                const bool use_p256 = ink2_use_pair256(sg.w, cap);
                 if (sg.w.fmt == INK2_FMT_Q8_0) {
-                    ink2_rows_acc<INK2_FMT_Q8_0, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    if (use_p256) {
+                        ink2_rows_acc_pair256<INK2_FMT_Q8_0, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    } else {
+                        ink2_rows_acc<INK2_FMT_Q8_0, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    }
                 } else if (sg.w.fmt == INK2_FMT_NVFP4) {
-                    ink2_rows_acc<INK2_FMT_NVFP4, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    if (use_p256) {
+                        ink2_rows_acc_pair256<INK2_FMT_NVFP4, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    } else {
+                        ink2_rows_acc<INK2_FMT_NVFP4, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    }
                 } else if (sg.w.fmt == INK2_FMT_BF16) {
-                    ink2_rows_acc<INK2_FMT_BF16, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    if (use_p256) {
+                        ink2_rows_acc_pair256<INK2_FMT_BF16, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    } else {
+                        ink2_rows_acc<INK2_FMT_BF16, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    }
                 } else {
-                    ink2_rows_acc<INK2_FMT_F32, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    if (use_p256) {
+                        ink2_rows_acc_pair256<INK2_FMT_F32, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    } else {
+                        ink2_rows_acc<INK2_FMT_F32, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, n_tok, acc);
+                    }
                 }
             }
         }
@@ -1956,11 +2568,6 @@ __global__ void __launch_bounds__(256, 2) ink2_gemv_kernel(Ink2GemvArgs a) {
             }
         }
         if (argmax) {
-            // Greedy picks on the soft-capped logits, the same values the SOFTCAP path writes.
-            // The cap is monotonic but can map two distinct raw logits to one float, and then
-            // the lower token id must win, as it does for a host argmax over capped logits. A
-            // lane sees its rows in increasing order, so with tanh_guard a row whose raw logit
-            // is below the raw logit of the lane's best cannot win and skips the tanh.
 #pragma unroll
             for (uint32_t t = 0u; t < TC; ++t) {
                 if (a.tanh_guard != 0u && y[t] < braw[t]) continue;
@@ -1985,7 +2592,6 @@ __global__ void __launch_bounds__(256, 2) ink2_gemv_kernel(Ink2GemvArgs a) {
                     __fmul_rn(tanhf(__fmul_rn(y[t], inv_cap)), a.softcap);
             }
         } else {
-            // Static short conv over time with a residual. Tap conv_k - 1 is the current token.
             const float* cw = ink2_p<const float>(a.conv_w) + static_cast<size_t>(row) * a.conv_k;
             const float* hist = ink2_p<const float>(a.hist);
             const float* resid = ink2_p<const float>(a.resid);
@@ -2446,12 +3052,125 @@ __device__ __forceinline__ uint32_t ink2_moe_tokens(
     return *s_cnt;
 }
 
-// Gate/up projection of the selected experts with the SiTU activation. Grid
-// (n_slots * n_groups), n_slots = min(n_tok * topk, n_exp) (CTAs past the distinct expert count
-// exit). A row group of lpr lanes computes gate row p and up row p + ff of the expert in one
-// pass over the shared activations and writes act[t][k][p] for each token t that ranked the
-// expert k-th. The FFN input norm happens here, in every CTA.
-template <int FMT, uint32_t TC>
+// Single-token MoE gate/up projection with zero uniq/token-search barriers and direct slot ids.
+template <int FMT>
+__global__ void __launch_bounds__(256, 2) ink2_moe_gate_up1_kernel(Ink2MoeArgs a) {
+    using F = Ink2Fmt<FMT>;
+    extern __shared__ float4 ink2_gu1_smem[];
+    float* s_w = reinterpret_cast<float*>(ink2_gu1_smem);
+    float4* xs = ink2_gu1_smem + 2u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    ink2_prefetch_vec(ink2_p<const void>(a.gamma), a.d * 4u, a.pad & 3u);
+    ink2_pdl_entry(INK2_TRIG(8u));
+
+    const uint32_t k = blockIdx.x / a.n_groups;
+    const uint32_t grp = blockIdx.x % a.n_groups;
+    if (k >= a.topk) return;
+    const uint32_t e = loopy_ld_act(ink2_p<const uint32_t>(a.ids) + k);
+    const uint32_t d = a.d;
+    const float* x = ink2_p<const float>(a.x);
+    const float* gamma = ink2_p<const float>(a.gamma);
+
+    float inv;
+    if (a.xinv != 0u) {
+        inv = loopy_ld_act(ink2_p<const float>(a.xinv));
+    } else {
+        float ss = 0.0f;
+        constexpr uint32_t NB = 3u;
+        for (uint32_t i0 = tid; i0 < d; i0 += NB * INK2_THREADS) {
+            float v[NB];
+#pragma unroll
+            for (uint32_t b = 0u; b < NB; ++b) {
+                const uint32_t i = i0 + b * INK2_THREADS;
+                v[b] = i < d ? loopy_ld_act(x + i) : 0.0f;
+            }
+#pragma unroll
+            for (uint32_t b = 0u; b < NB; ++b) {
+                if (i0 + b * INK2_THREADS < d) ss = fmaf(v[b], v[b], ss);
+            }
+        }
+        inv = ink2_rms_inv(ink2_cta_sum(ss, s_w), d, a.eps);
+    }
+
+    const uint32_t n_units = d / F::EPU;
+    const uint32_t cap = a.chunk_units;
+    const uint32_t n_chunks = (n_units + cap - 1u) / cap;
+    const uint32_t tstride = F::PLANES * cap;
+    const uint32_t lpr = a.lpr;
+    const uint32_t rpg = 32u / lpr;
+    const uint32_t sl = lane & (lpr - 1u);
+    const uint32_t slot = lane / lpr;
+    const uint32_t rows_step = 8u * rpg;
+    const uint32_t ff = a.ff;
+    const size_t qb = ink2_row_q_bytes(FMT, d);
+    const size_t sb = ink2_row_s_bytes(FMT, d);
+    const float inv_beta = __fdiv_rn(1.0f, a.situ_beta);
+    const float inv_lb = a.situ_linear_beta > 0.0f ? __fdiv_rn(1.0f, a.situ_linear_beta) : 0.0f;
+    const float* rsc = ink2_p<const float>(a.gate_up.row_scale);
+    float* act = ink2_p<float>(a.act);
+    const bool use_p256 = ink2_use_pair256(a.gate_up, cap);
+
+    for (uint32_t ri = 0u; ri < a.rpw; ++ri) {
+        const uint32_t p = (grp * a.rpw + ri) * rows_step + warp * rpg + slot;
+        const bool valid = p < ff;
+        const size_t row_g = static_cast<size_t>(e) * (2u * ff) + p;
+        const size_t row_u = row_g + ff;
+        float ag[1] = {0.0f};
+        float au[1] = {0.0f};
+        for (uint32_t c0 = 0u; c0 < n_units; c0 += cap) {
+            const uint32_t cn = min(cap, n_units - c0);
+            if (n_chunks > 1u || ri == 0u) {
+                __syncthreads();
+                const uint32_t per_tok = cn * F::PLANES;
+                for (uint32_t i = tid; i < per_tok; i += INK2_THREADS) {
+                    const uint32_t cu = i / F::PLANES;
+                    const uint32_t j = i - cu * F::PLANES;
+                    const uint32_t e0 = (c0 + cu) * F::EPU + j * 4u;
+                    float4 v = loopy_ld_act(reinterpret_cast<const float4*>(x + e0));
+                    const float4 gm = ink2_ldw(reinterpret_cast<const float4*>(gamma + e0));
+                    v.x = __fmul_rn(__fmul_rn(v.x, inv), gm.x);
+                    v.y = __fmul_rn(__fmul_rn(v.y, inv), gm.y);
+                    v.z = __fmul_rn(__fmul_rn(v.z, inv), gm.z);
+                    v.w = __fmul_rn(__fmul_rn(v.w, inv), gm.w);
+                    xs[j * cap + cu] = v;
+                }
+                __syncthreads();
+            }
+            if (valid) {
+                const uint8_t* rq_g = ink2_p<const uint8_t>(a.gate_up.qs) + row_g * qb;
+                const uint8_t* rs_g = ink2_p<const uint8_t>(a.gate_up.scales) + row_g * sb;
+                const uint8_t* rq_u = ink2_p<const uint8_t>(a.gate_up.qs) + row_u * qb;
+                const uint8_t* rs_u = ink2_p<const uint8_t>(a.gate_up.scales) + row_u * sb;
+                if (use_p256) {
+                    ink2_gu_acc_pair256<FMT, 1u>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, 1u, ag, au);
+                } else {
+                    ink2_gu_acc_unit<FMT, 1u>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, 1u, ag, au);
+                }
+            }
+        }
+        const float gv = ink2_group_sum(ag[0], lpr);
+        const float uv = ink2_group_sum(au[0], lpr);
+        if (!valid || sl != 0u) continue;
+        float g = gv;
+        float up = uv;
+        if (rsc != nullptr) {
+            g = __fmul_rn(g, ink2_ldw(rsc + row_g));
+            up = __fmul_rn(up, ink2_ldw(rsc + row_u));
+        }
+        float av = __fmul_rn(tanhf(__fmul_rn(g, inv_beta)), a.situ_beta);
+        av = __fmul_rn(av, ink2_sigmoid(g));
+        if (a.situ_linear_beta > 0.0f) {
+            up = __fmul_rn(tanhf(__fmul_rn(up, inv_lb)), a.situ_linear_beta);
+        }
+        act[static_cast<size_t>(k) * ff + p] = __fmul_rn(av, up);
+    }
+}
+
+// Multi-token gate/up projection of the selected experts with SiTU activation, strip-mined
+// in groups of up to MC (2 or 4) active tokens per expert so dynamic SMEM stays <= 40 KB (2+ CTAs/SM).
+template <int FMT, uint32_t MC>
 __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up_kernel(Ink2MoeArgs a) {
     using F = Ink2Fmt<FMT>;
     extern __shared__ float4 ink2_gu_smem[];
@@ -2477,53 +3196,53 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up_kernel(Ink2MoeArgs a)
     const float* x = ink2_p<const float>(a.x);
     const float* gamma = ink2_p<const float>(a.gamma);
 
-    // RMS norm per token, the same per-thread chains and tree as ink2_cta_sum. The router launch
-    // runs the same loop on the same x with the same eps, so with a.xinv its scales are reused.
     if (a.xinv != 0u) {
         if (tid < nc) sf[INK2_MT_INV + tid] = loopy_ld_act(ink2_p<const float>(a.xinv) + s_tok[tid]);
         __syncthreads();
     } else {
-        float ss[TC];
+        for (uint32_t b0 = 0u; b0 < nc; b0 += MC) {
+            const uint32_t mb = min(MC, nc - b0);
+            float ss[MC];
 #pragma unroll
-        for (uint32_t t = 0u; t < TC; ++t) {
-            ss[t] = 0.0f;
-        }
-        // NB elements per thread per pass, loads first, as in the GEMV norm pass.
-        constexpr uint32_t NB = TC <= 2u ? 3u : 1u;
-        for (uint32_t i0 = tid; i0 < d; i0 += NB * INK2_THREADS) {
-            float v[NB][TC];
-#pragma unroll
-            for (uint32_t k = 0u; k < NB; ++k) {
-                const uint32_t i = i0 + k * INK2_THREADS < d ? i0 + k * INK2_THREADS : i0;
-#pragma unroll
-                for (uint32_t t = 0u; t < TC; ++t) {
-                    v[k][t] = t < nc ? loopy_ld_act(x + static_cast<size_t>(s_tok[t]) * d + i) : 0.0f;
-                }
+            for (uint32_t t = 0u; t < MC; ++t) {
+                ss[t] = 0.0f;
             }
+            constexpr uint32_t NB = MC <= 2u ? 3u : 1u;
+            for (uint32_t i0 = tid; i0 < d; i0 += NB * INK2_THREADS) {
+                float v[NB][MC];
 #pragma unroll
-            for (uint32_t k = 0u; k < NB; ++k) {
-                if (i0 + k * INK2_THREADS < d) {
+                for (uint32_t b = 0u; b < NB; ++b) {
+                    const uint32_t i = i0 + b * INK2_THREADS < d ? i0 + b * INK2_THREADS : i0;
 #pragma unroll
-                    for (uint32_t t = 0u; t < TC; ++t) {
-                        if (t < nc) ss[t] = fmaf(v[k][t], v[k][t], ss[t]);
+                    for (uint32_t t = 0u; t < MC; ++t) {
+                        v[b][t] = t < mb ? loopy_ld_act(x + static_cast<size_t>(s_tok[b0 + t]) * d + i) : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (uint32_t b = 0u; b < NB; ++b) {
+                    if (i0 + b * INK2_THREADS < d) {
+#pragma unroll
+                        for (uint32_t t = 0u; t < MC; ++t) {
+                            if (t < mb) ss[t] = fmaf(v[b][t], v[b][t], ss[t]);
+                        }
                     }
                 }
             }
-        }
 #pragma unroll
-        for (uint32_t t = 0u; t < TC; ++t) {
-            const float r = ink2_warp_sum(ss[t]);
-            if (lane == 0u) sf[INK2_MT_WSS + t * 8u + warp] = r;
-        }
-        __syncthreads();
-        if (tid < nc) {
-            float tot = sf[INK2_MT_WSS + tid * 8u];
-            for (uint32_t w = 1u; w < 8u; ++w) {
-                tot = __fadd_rn(tot, sf[INK2_MT_WSS + tid * 8u + w]);
+            for (uint32_t t = 0u; t < MC; ++t) {
+                const float r = ink2_warp_sum(ss[t]);
+                if (lane == 0u) sf[INK2_MT_WSS + t * 8u + warp] = r;
             }
-            sf[INK2_MT_INV + tid] = ink2_rms_inv(tot, d, a.eps);
+            __syncthreads();
+            if (tid < mb) {
+                float tot = sf[INK2_MT_WSS + tid * 8u];
+                for (uint32_t w = 1u; w < 8u; ++w) {
+                    tot = __fadd_rn(tot, sf[INK2_MT_WSS + tid * 8u + w]);
+                }
+                sf[INK2_MT_INV + b0 + tid] = ink2_rms_inv(tot, d, a.eps);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const uint32_t n_units = d / F::EPU;
@@ -2542,104 +3261,98 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_gate_up_kernel(Ink2MoeArgs a)
     const float inv_lb = a.situ_linear_beta > 0.0f ? __fdiv_rn(1.0f, a.situ_linear_beta) : 0.0f;
     const float* rsc = ink2_p<const float>(a.gate_up.row_scale);
     float* act = ink2_p<float>(a.act);
+    const bool use_p256 = ink2_use_pair256(a.gate_up, cap);
 
-    for (uint32_t ri = 0u; ri < a.rpw; ++ri) {
-        const uint32_t p = (grp * a.rpw + ri) * rows_step + warp * rpg + slot;
-        const bool valid = p < ff;
-        const size_t row_g = static_cast<size_t>(e) * (2u * ff) + p;
-        const size_t row_u = row_g + ff;
-        float ag[TC];
-        float au[TC];
+    for (uint32_t s0 = 0u; s0 < nc; s0 += MC) {
+        const uint32_t m = min(MC, nc - s0);
+        for (uint32_t ri = 0u; ri < a.rpw; ++ri) {
+            const uint32_t p = (grp * a.rpw + ri) * rows_step + warp * rpg + slot;
+            const bool valid = p < ff;
+            const size_t row_g = static_cast<size_t>(e) * (2u * ff) + p;
+            const size_t row_u = row_g + ff;
+            float ag[MC];
+            float au[MC];
 #pragma unroll
-        for (uint32_t t = 0u; t < TC; ++t) {
-            ag[t] = 0.0f;
-            au[t] = 0.0f;
-        }
-        for (uint32_t c0 = 0u; c0 < n_units; c0 += cap) {
-            const uint32_t cn = min(cap, n_units - c0);
-            if (n_chunks > 1u || ri == 0u) {
-                __syncthreads();
-                const uint32_t per_tok = cn * F::PLANES;
-                for (uint32_t i = tid; i < TC * per_tok; i += INK2_THREADS) {
-                    const uint32_t t = i / per_tok;
-                    const uint32_t r = i - t * per_tok;
-                    const uint32_t cu = r / F::PLANES;
-                    const uint32_t j = r - cu * F::PLANES;
-                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if (t < nc) {
+            for (uint32_t t = 0u; t < MC; ++t) {
+                ag[t] = 0.0f;
+                au[t] = 0.0f;
+            }
+            for (uint32_t c0 = 0u; c0 < n_units; c0 += cap) {
+                const uint32_t cn = min(cap, n_units - c0);
+                if (n_chunks > 1u || ri == 0u) {
+                    __syncthreads();
+                    const uint32_t per_tok = cn * F::PLANES;
+                    for (uint32_t i = tid; i < m * per_tok; i += INK2_THREADS) {
+                        const uint32_t t = i / per_tok;
+                        const uint32_t r = i - t * per_tok;
+                        const uint32_t cu = r / F::PLANES;
+                        const uint32_t j = r - cu * F::PLANES;
                         const uint32_t e0 = (c0 + cu) * F::EPU + j * 4u;
-                        const float inv = sf[INK2_MT_INV + t];
-                        v = loopy_ld_act(reinterpret_cast<const float4*>(x + static_cast<size_t>(s_tok[t]) * d + e0));
+                        const float inv = sf[INK2_MT_INV + s0 + t];
+                        float4 v = loopy_ld_act(reinterpret_cast<const float4*>(x + static_cast<size_t>(s_tok[s0 + t]) * d + e0));
                         const float4 gm = ink2_ldw(reinterpret_cast<const float4*>(gamma + e0));
                         v.x = __fmul_rn(__fmul_rn(v.x, inv), gm.x);
                         v.y = __fmul_rn(__fmul_rn(v.y, inv), gm.y);
                         v.z = __fmul_rn(__fmul_rn(v.z, inv), gm.z);
                         v.w = __fmul_rn(__fmul_rn(v.w, inv), gm.w);
+                        xs[(t * F::PLANES + j) * cap + cu] = v;
                     }
-                    xs[(t * F::PLANES + j) * cap + cu] = v;
+                    __syncthreads();
                 }
-                __syncthreads();
-            }
-            if (valid) {
-                const uint8_t* rq_g = ink2_p<const uint8_t>(a.gate_up.qs) + row_g * qb;
-                const uint8_t* rs_g = ink2_p<const uint8_t>(a.gate_up.scales) + row_g * sb;
-                const uint8_t* rq_u = ink2_p<const uint8_t>(a.gate_up.qs) + row_u * qb;
-                const uint8_t* rs_u = ink2_p<const uint8_t>(a.gate_up.scales) + row_u * sb;
-                for (uint32_t cu = sl; cu < cn; cu += lpr) {
-                    const Ink2Raw rg = ink2_unit_raw<FMT>(rq_g, rs_g, c0 + cu);
-                    const Ink2Raw ru = ink2_unit_raw<FMT>(rq_u, rs_u, c0 + cu);
-#pragma unroll
-                    for (uint32_t h = 0u; h < F::PIECES; ++h) {
-                        float wg[16];
-                        float wu[16];
-                        float dg;
-                        float du;
-                        ink2_piece<FMT>(rg, h, wg, dg);
-                        ink2_piece<FMT>(ru, h, wu, du);
-#pragma unroll
-                        for (uint32_t t = 0u; t < TC; ++t) {
-                            if (t < nc) {
-                                // One activation load for both rows.
-                                float4 xv[F::PPL];
-                                const float4* xp = xs + t * tstride + h * F::PPL * cap;
-#pragma unroll
-                                for (uint32_t j = 0u; j < F::PPL; ++j) {
-                                    xv[j] = xp[j * cap + cu];
-                                }
-                                ag[t] = ink2_piece_dot_x<FMT>(wg, dg, xv, ag[t]);
-                                au[t] = ink2_piece_dot_x<FMT>(wu, du, xv, au[t]);
-                            }
+                if (valid) {
+                    const uint8_t* rq_g = ink2_p<const uint8_t>(a.gate_up.qs) + row_g * qb;
+                    const uint8_t* rs_g = ink2_p<const uint8_t>(a.gate_up.scales) + row_g * sb;
+                    const uint8_t* rq_u = ink2_p<const uint8_t>(a.gate_up.qs) + row_u * qb;
+                    const uint8_t* rs_u = ink2_p<const uint8_t>(a.gate_up.scales) + row_u * sb;
+                    if (use_p256) {
+                        if (m == 1u) {
+                            float ag1[1] = {ag[0]};
+                            float au1[1] = {au[0]};
+                            ink2_gu_acc_pair256<FMT, 1u>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, 1u, ag1, au1);
+                            ag[0] = ag1[0];
+                            au[0] = au1[0];
+                        } else {
+                            ink2_gu_acc_pair256<FMT, MC>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, m, ag, au);
+                        }
+                    } else {
+                        if (m == 1u) {
+                            float ag1[1] = {ag[0]};
+                            float au1[1] = {au[0]};
+                            ink2_gu_acc_unit<FMT, 1u>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, 1u, ag1, au1);
+                            ag[0] = ag1[0];
+                            au[0] = au1[0];
+                        } else {
+                            ink2_gu_acc_unit<FMT, MC>(rq_g, rs_g, rq_u, rs_u, c0, cn, xs, cap, tstride, sl, lpr, m, ag, au);
                         }
                     }
                 }
             }
-        }
-        float gv[TC];
-        float uv[TC];
+            float gv[MC];
+            float uv[MC];
 #pragma unroll
-        for (uint32_t t = 0u; t < TC; ++t) {
-            gv[t] = ink2_group_sum(ag[t], lpr);
-            uv[t] = ink2_group_sum(au[t], lpr);
-        }
-        if (!valid || sl != 0u) continue;
-        const float rs_gv = rsc != nullptr ? ink2_ldw(rsc + row_g) : 1.0f;
-        const float rs_uv = rsc != nullptr ? ink2_ldw(rsc + row_u) : 1.0f;
+            for (uint32_t t = 0u; t < MC; ++t) {
+                gv[t] = ink2_group_sum(ag[t], lpr);
+                uv[t] = ink2_group_sum(au[t], lpr);
+            }
+            if (!valid || sl != 0u) continue;
+            const float rs_gv = rsc != nullptr ? ink2_ldw(rsc + row_g) : 1.0f;
+            const float rs_uv = rsc != nullptr ? ink2_ldw(rsc + row_u) : 1.0f;
 #pragma unroll
-        for (uint32_t t = 0u; t < TC; ++t) {
-            if (t >= nc) continue;
-            float g = gv[t];
-            float up = uv[t];
-            if (rsc != nullptr) {
-                g = __fmul_rn(g, rs_gv);
-                up = __fmul_rn(up, rs_uv);
+            for (uint32_t t = 0u; t < MC; ++t) {
+                if (t >= m) continue;
+                float g = gv[t];
+                float up = uv[t];
+                if (rsc != nullptr) {
+                    g = __fmul_rn(g, rs_gv);
+                    up = __fmul_rn(up, rs_uv);
+                }
+                float av = __fmul_rn(tanhf(__fmul_rn(g, inv_beta)), a.situ_beta);
+                av = __fmul_rn(av, ink2_sigmoid(g));
+                if (a.situ_linear_beta > 0.0f) {
+                    up = __fmul_rn(tanhf(__fmul_rn(up, inv_lb)), a.situ_linear_beta);
+                }
+                act[(static_cast<size_t>(s_tok[s0 + t]) * a.topk + s_slot[s0 + t]) * ff + p] = __fmul_rn(av, up);
             }
-            // situ(gate, up) = beta tanh(gate / beta) sigmoid(gate) * lb tanh(up / lb)
-            float av = __fmul_rn(tanhf(__fmul_rn(g, inv_beta)), a.situ_beta);
-            av = __fmul_rn(av, ink2_sigmoid(g));
-            if (a.situ_linear_beta > 0.0f) {
-                up = __fmul_rn(tanhf(__fmul_rn(up, inv_lb)), a.situ_linear_beta);
-            }
-            act[(static_cast<size_t>(s_tok[t]) * a.topk + s_slot[t]) * ff + p] = __fmul_rn(av, up);
         }
     }
 }
@@ -2721,7 +3434,11 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down_kernel(Ink2MoeArgs a) {
             if (valid) {
                 const uint8_t* rq = ink2_p<const uint8_t>(a.down.qs) + row * qb;
                 const uint8_t* rs = ink2_p<const uint8_t>(a.down.scales) + row * sb;
-                ink2_rows_acc<FMT, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, nc, acc);
+                if (ink2_use_pair256(a.down, cap)) {
+                    ink2_rows_acc_pair256<FMT, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, nc, acc);
+                } else {
+                    ink2_rows_acc<FMT, TC>(rq, rs, c0, cn, xs, cap, tstride, sl, lpr, nc, acc);
+                }
             }
         }
         float y[TC];
@@ -2832,6 +3549,7 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down1_kernel(Ink2MoeArgs a) {
     float* hist_w = ink2_p<float>(a.hist);
     const float* resid = ink2_p<const float>(a.resid);
     float* out = ink2_p<float>(a.out);
+    const bool use_p256 = ink2_use_pair256(a.down, n_units);
 
     for (uint32_t grp = blockIdx.x; grp < a.n_groups; grp += gridDim.x) {
         const uint32_t r0 = grp * R;
@@ -2847,7 +3565,11 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down1_kernel(Ink2MoeArgs a) {
                 row = static_cast<size_t>(loopy_ld_act(ids + k)) * d + c;
                 const uint8_t* rq = ink2_p<const uint8_t>(a.down.qs) + row * qb;
                 const uint8_t* rs = ink2_p<const uint8_t>(a.down.scales) + row * sb;
-                ink2_rows_acc<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                if (use_p256) {
+                    ink2_rows_acc_pair256<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                } else {
+                    ink2_rows_acc<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                }
             }
             const float y = ink2_group_sum(acc[0], lpr);
             if (valid && sl == 0u) {
@@ -2924,6 +3646,7 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down_small_kernel(Ink2MoeArgs
     float* hist_w = ink2_p<float>(a.hist);
     const float* resid = ink2_p<const float>(a.resid);
     float* out = ink2_p<float>(a.out);
+    const bool use_p256 = ink2_use_pair256(a.down, n_units);
 
     for (uint32_t t = 0u; t < nt; ++t) {
         for (uint32_t i = tid; i < topk * tstride; i += INK2_THREADS) {
@@ -2949,7 +3672,11 @@ __global__ void __launch_bounds__(256, 2) ink2_moe_down_small_kernel(Ink2MoeArgs
                 row = static_cast<size_t>(s_ids[t * topk + k]) * d + c;
                 const uint8_t* rq = ink2_p<const uint8_t>(a.down.qs) + row * qb;
                 const uint8_t* rs = ink2_p<const uint8_t>(a.down.scales) + row * sb;
-                ink2_rows_acc<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                if (use_p256) {
+                    ink2_rows_acc_pair256<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                } else {
+                    ink2_rows_acc<FMT, 1u>(rq, rs, 0u, n_units, xs + k * tstride, n_units, tstride, sl, lpr, 1u, acc);
+                }
             }
             const float y = ink2_group_sum(acc[0], lpr);
             if (valid && sl == 0u) {
@@ -3081,6 +3808,41 @@ static inline uint32_t ink2_lpr_down(uint32_t fmt, uint32_t n_units) {
     return ink2_lpr(n_units);
 }
 
+// Deterministic lanes-per-row selection shared by single-token and window paths.
+// Depends strictly on matrix shape/format, never on n_tok, so window outputs stay bit-exact.
+static inline uint32_t ink2_lpr_mat(const Ink2Mat& m, uint32_t n_units, uint32_t cap, bool is_down, bool is_gu) {
+    if (!ink2_use_pair256(m, cap)) {
+        return is_down ? ink2_lpr_down(m.fmt, n_units) : ink2_lpr(n_units);
+    }
+    static const int forced = ink2_env_int("LOOPY_INKLING2_LPR", 0);
+    if (forced == 4 || forced == 8 || forced == 16) return static_cast<uint32_t>(forced);
+    if (forced == 32) return 16u;
+    const uint32_t n_pairs = n_units >> 1;
+    if (is_down) {
+        static const int forced_dn = ink2_env_int("LOOPY_INKLING2_DOWN_LPR", 0);
+        if (forced_dn == 4 || forced_dn == 8 || forced_dn == 16) {
+            return static_cast<uint32_t>(forced_dn);
+        }
+        if (m.fmt == INK2_FMT_NVFP4 && n_pairs >= 8u) return 4u;
+    } else if (is_gu) {
+        static const int forced_gu = ink2_env_int("LOOPY_INKLING2_GU_LPR", 0);
+        if (forced_gu == 4 || forced_gu == 8 || forced_gu == 16) {
+            return static_cast<uint32_t>(forced_gu);
+        }
+        if (n_pairs == 36u && m.fmt == INK2_FMT_NVFP4) return 4u;
+    } else {
+        static const int forced_gv = ink2_env_int("LOOPY_INKLING2_GEMV_LPR", 0);
+        if (forced_gv == 4 || forced_gv == 8 || forced_gv == 16) {
+            return static_cast<uint32_t>(forced_gv);
+        }
+        if (m.n_rows <= 512u && n_pairs >= 32u) return 16u;
+    }
+    for (uint32_t l = 16u; l >= 4u; l >>= 1) {
+        if (n_pairs % l == 0u) return l;
+    }
+    return n_pairs >= 8u ? 8u : 4u;
+}
+
 // Units per staged chunk: all of them when tc tokens fit in budget_floats, else a multiple of 32.
 static inline uint32_t ink2_chunk_units(uint32_t n_units, uint32_t tc, uint32_t epu, size_t budget_floats) {
     if (static_cast<uint64_t>(n_units) * tc * epu <= budget_floats) return n_units;
@@ -3117,15 +3879,19 @@ static inline cudaError_t ink2_allow_smem(K kernel) {
 template <int FMT>
 static inline cudaError_t ink2_allow_moe() {
     cudaError_t e = cudaSuccess;
-    const cudaError_t r[13] = {
+    const cudaError_t r[12] = {
+        ink2_allow_smem(ink2_moe_gate_up1_kernel<FMT>),
+        ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 2u>),
+        ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 4u>),
         ink2_allow_smem(ink2_moe_down1_kernel<FMT>),
         ink2_allow_smem(ink2_moe_down_small_kernel<FMT, 2u>),
         ink2_allow_smem(ink2_moe_down_small_kernel<FMT, 4u>),
-        ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 1u>), ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 2u>),
-        ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 4u>), ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 8u>),
-        ink2_allow_smem(ink2_moe_gate_up_kernel<FMT, 16u>), ink2_allow_smem(ink2_moe_down_kernel<FMT, 1u>),
-        ink2_allow_smem(ink2_moe_down_kernel<FMT, 2u>), ink2_allow_smem(ink2_moe_down_kernel<FMT, 4u>),
-        ink2_allow_smem(ink2_moe_down_kernel<FMT, 8u>), ink2_allow_smem(ink2_moe_down_kernel<FMT, 16u>),
+        ink2_allow_smem(ink2_moe_down_small_kernel<FMT, 8u>),
+        ink2_allow_smem(ink2_moe_down_kernel<FMT, 1u>),
+        ink2_allow_smem(ink2_moe_down_kernel<FMT, 2u>),
+        ink2_allow_smem(ink2_moe_down_kernel<FMT, 4u>),
+        ink2_allow_smem(ink2_moe_down_kernel<FMT, 8u>),
+        ink2_allow_smem(ink2_moe_down_kernel<FMT, 16u>),
     };
     for (cudaError_t x : r) {
         if (x != cudaSuccess) e = x;
@@ -3139,10 +3905,12 @@ extern "C" int32_t loopy_cuda_ink2_init(void) {
     cudaError_t e = cudaSuccess;
     const cudaError_t r[] = {
         ink2_allow_smem(ink2_gemv_kernel<1u>), ink2_allow_smem(ink2_gemv_kernel<2u>),
-        ink2_allow_smem(ink2_gemv_kernel<4u>), ink2_allow_smem(ink2_gemv_kernel<8u>),
-        ink2_allow_smem(ink2_gemv_kernel<16u>), ink2_allow_smem(ink2_mix_tail_kernel),
-        ink2_allow_smem(ink2_ctrl_down_kernel), ink2_allow_moe<INK2_FMT_Q8_0>(),
-        ink2_allow_moe<INK2_FMT_NVFP4>(), ink2_allow_moe<INK2_FMT_F32>(),
+        ink2_allow_smem(ink2_gemv_kernel<3u>), ink2_allow_smem(ink2_gemv_kernel<4u>),
+        ink2_allow_smem(ink2_gemv_kernel<8u>), ink2_allow_smem(ink2_gemv_kernel<16u>),
+        ink2_allow_smem(ink2_mix_tail_kernel),
+        ink2_allow_smem(ink2_ctrl_down_kernel<true>), ink2_allow_smem(ink2_ctrl_down_kernel<false>),
+        ink2_allow_moe<INK2_FMT_Q8_0>(),
+        ink2_allow_moe<INK2_FMT_NVFP4>(), ink2_allow_moe<INK2_FMT_BF16>(), ink2_allow_moe<INK2_FMT_F32>(),
     };
     for (cudaError_t x : r) {
         if (x != cudaSuccess) e = x;
@@ -3226,7 +3994,7 @@ extern "C" int32_t loopy_cuda_ink2_dequant_rows(uint64_t stream, const Ink2Mat* 
 extern "C" int32_t loopy_cuda_ink2_embed(uint64_t stream, const Ink2EmbedArgs* args) {
     const Ink2EmbedArgs a = *args;
     if (a.n_tok == 0u || a.n_tok > INK2_MAX_TOK) return INK2_BAD;
-    if (a.embd.fmt != INK2_FMT_Q8_0 && a.embd.fmt != INK2_FMT_F32) return INK2_BAD;
+    if (a.embd.fmt != INK2_FMT_Q8_0 && a.embd.fmt != INK2_FMT_BF16 && a.embd.fmt != INK2_FMT_F32) return INK2_BAD;
     return ink2_launch(ink2_embed_kernel, dim3(a.n_tok), dim3(256), 8u * sizeof(float), stream, a.n_tok, a);
 }
 
@@ -3235,15 +4003,35 @@ extern "C" int32_t loopy_cuda_ink2_mix(uint64_t stream, const Ink2MixArgs* args)
     if (a.n_tok == 0u || a.n_tok > INK2_MAX_TOK || a.n_col == 0u || a.n_col > INK2_MAX_COLS) return INK2_BAD;
     const uint32_t pf_mode = ink2_gamma_pf();
     static const int mix_grouped = ink2_env_int("LOOPY_INKLING2_MIX_GROUPED", 0);
+    static const int mix_reg = ink2_env_int("LOOPY_INKLING2_MIX_REG", 1);
     bool vec4_ok = mix_grouped != 0 && (a.d & 3u) == 0u;
+    uint32_t max_states = 0u;
     for (uint32_t c = 0u; c < a.n_col; ++c) {
         const Ink2MixCol& col = a.col[c];
         if (col.n_states > INK2_MAX_STATES) return INK2_BAD;
         a.col[c].pad = pf_mode;
+        if (col.n_states > max_states) max_states = col.n_states;
         if (col.gamma != 0u || ((col.cur | col.out | col.query | col.push) & 15u) != 0u) vec4_ok = false;
         for (uint32_t s = 0u; s < col.n_states && vec4_ok; ++s) {
             if ((col.states[s] & 15u) != 0u) vec4_ok = false;
         }
+    }
+    if (mix_reg != 0 && mix_grouped == 0 && a.d <= 4096u) {
+        const uint32_t k_max = (a.d + 255u) / 256u;
+        const size_t smem = INK2_MIX_SW * sizeof(float);
+        const dim3 grid(a.n_col, a.n_tok);
+        const dim3 block(256);
+#define INK2_MIX_REG(S)                                                                                        \
+    if (k_max <= 1u) return ink2_launch(ink2_mix_reg_kernel<1u, S>, grid, block, smem, stream, a.n_tok, a);    \
+    if (k_max <= 4u) return ink2_launch(ink2_mix_reg_kernel<4u, S>, grid, block, smem, stream, a.n_tok, a);    \
+    if (k_max <= 9u) return ink2_launch(ink2_mix_reg_kernel<9u, S>, grid, block, smem, stream, a.n_tok, a);    \
+    if (k_max <= 12u) return ink2_launch(ink2_mix_reg_kernel<12u, S>, grid, block, smem, stream, a.n_tok, a);  \
+    return ink2_launch(ink2_mix_reg_kernel<16u, S>, grid, block, smem, stream, a.n_tok, a);
+        if (max_states <= 4u) {
+            INK2_MIX_REG(4u)
+        }
+        INK2_MIX_REG(8u)
+#undef INK2_MIX_REG
     }
     if (vec4_ok) {
         Ink2MixGroupedArgs ga = {};
@@ -3346,28 +4134,68 @@ static inline bool ink2_ctrl_ok(const Ink2CtrlArgs& a) {
 extern "C" int32_t loopy_cuda_ink2_ctrl_down(uint64_t stream, const Ink2CtrlArgs* args) {
     const Ink2CtrlArgs a = *args;
     if (!ink2_ctrl_ok(a)) return INK2_BAD;
+    static const uint32_t threads = [] {
+        const int v = ink2_env_int("LOOPY_INKLING2_CTRL_THREADS", 128);
+        return (v == 32 || v == 64 || v == 128) ? static_cast<uint32_t>(v) : 128u;
+    }();
+    const uint32_t warps = threads >> 5;
     const size_t smem = static_cast<size_t>(2u * a.d) * sizeof(float) + 8u * sizeof(float);
     if (smem > ink2_smem_max()) return INK2_BAD;
-    const uint32_t groups = (a.rank + 3u) / 4u;
-    return ink2_launch(ink2_ctrl_down_kernel, dim3(a.n_ctrl * groups, a.n_tok), dim3(128), smem, stream, a.n_tok, a);
+    const uint32_t groups = (a.rank + warps - 1u) / warps;
+    static const int nopass2_env = ink2_env_int("LOOPY_INKLING2_CTRL_NOPASS2", 1);
+    const uint32_t n_units = (2u * a.d) / 8u;
+    const uint32_t nh = (a.d / 4u) >> 1;
+    bool split_ok = nopass2_env != 0 && (a.d & 7u) == 0u && n_units == 2u * nh && (nh & 1u) == 0u;
+    for (uint32_t ci = 0u; ci < a.n_ctrl && split_ok; ++ci) {
+        if (!ink2_use_pair256(a.w_down[ci], n_units)) split_ok = false;
+    }
+    if (split_ok) {
+        return ink2_launch(
+            ink2_ctrl_down_kernel<true>, dim3(a.n_ctrl * groups, a.n_tok), dim3(threads), smem, stream, a.n_tok, a
+        );
+    }
+    return ink2_launch(
+        ink2_ctrl_down_kernel<false>, dim3(a.n_ctrl * groups, a.n_tok), dim3(threads), smem, stream, a.n_tok, a
+    );
 }
 
 extern "C" int32_t loopy_cuda_ink2_ctrl_apply(uint64_t stream, const Ink2CtrlArgs* args) {
     const Ink2CtrlArgs a = *args;
     if (!ink2_ctrl_ok(a)) return INK2_BAD;
     static const int mix_grouped = ink2_env_int("LOOPY_INKLING2_MIX_GROUPED", 1);
-    bool vec4_ok = mix_grouped != 0 && (a.d & 3u) == 0u;
-    for (uint32_t ci = 0u; ci < a.n_ctrl && vec4_ok; ++ci) {
-        if (a.w_gain[ci].fmt != INK2_FMT_BF16 || a.w_forget[ci].fmt != INK2_FMT_BF16) vec4_ok = false;
-        if (((a.w_gain[ci].qs | a.w_forget[ci].qs) & 7u) != 0u) vec4_ok = false;
-        if (((a.cur[ci] | a.msg[ci] | a.out[ci]) & 15u) != 0u) vec4_ok = false;
-    }
-    if (vec4_ok) {
-        const uint32_t d4 = a.d >> 2;
-        const uint32_t groups = (d4 + 31u) / 32u;
-        return ink2_launch(
-            ink2_ctrl_apply_vec4_kernel, dim3(a.n_ctrl * groups, a.n_tok), dim3(32), a.rank * sizeof(float), stream, a.n_tok, a
-        );
+    static const int ctrl_vw_env = ink2_env_int("LOOPY_INKLING2_CTRL_VW", 0);
+    if (mix_grouped != 0) {
+        bool bf16_ok = true;
+        uint64_t qs_or = 0u;
+        uint64_t act_or = 0u;
+        for (uint32_t ci = 0u; ci < a.n_ctrl; ++ci) {
+            if (a.w_gain[ci].fmt != INK2_FMT_BF16 || a.w_forget[ci].fmt != INK2_FMT_BF16) {
+                bf16_ok = false;
+                break;
+            }
+            qs_or |= a.w_gain[ci].qs | a.w_forget[ci].qs;
+            act_or |= a.cur[ci] | a.msg[ci] | a.out[ci];
+        }
+        if (bf16_ok) {
+            uint32_t vw = ctrl_vw_env == 1 || ctrl_vw_env == 2 || ctrl_vw_env == 4
+                ? static_cast<uint32_t>(ctrl_vw_env)
+                : (a.n_ctrl * a.n_tok <= 4u ? 2u : 4u);
+            auto vw_ok = [&](uint32_t v) {
+                if ((a.d & (v - 1u)) != 0u) return false;
+                if ((qs_or & (v * 2u - 1u)) != 0u) return false;
+                if ((act_or & (v * 4u - 1u)) != 0u) return false;
+                return true;
+            };
+            while (vw > 1u && !vw_ok(vw)) vw >>= 1;
+            if (vw_ok(vw)) {
+                const uint32_t groups = (a.d / vw + 31u) / 32u;
+                const dim3 grid(a.n_ctrl * groups, a.n_tok);
+                const size_t smem = a.rank * sizeof(float);
+                if (vw == 1u) return ink2_launch(ink2_ctrl_apply_vec_kernel<1u>, grid, dim3(32), smem, stream, a.n_tok, a);
+                if (vw == 2u) return ink2_launch(ink2_ctrl_apply_vec_kernel<2u>, grid, dim3(32), smem, stream, a.n_tok, a);
+                return ink2_launch(ink2_ctrl_apply_vec_kernel<4u>, grid, dim3(32), smem, stream, a.n_tok, a);
+            }
+        }
     }
     const uint32_t groups = (a.d + 127u) / 128u;
     return ink2_launch(
@@ -3417,9 +4245,9 @@ extern "C" int32_t loopy_cuda_ink2_gemv(uint64_t stream, const Ink2GemvArgs* arg
         if (tk.n_exp != a.seg[0].w.n_rows || tk.n_exp < tk.topk || tk.n_exp > INK2_MAX_EXPERTS) return INK2_BAD;
     }
 
-    // The kernel instance stages tc token slots (n_tok rounded up to 1, 2, 4, 8 or 16), so the
+    // The kernel instance stages tc token slots (n_tok rounded up to 1, 2, 3, 4, 8 or 16), so the
     // shared memory budget counts tc slots, not n_tok.
-    const uint32_t tc = ink2_tc(a.n_tok);
+    const uint32_t tc = a.n_tok == 3u ? 3u : ink2_tc(a.n_tok);
     const size_t tail_bytes = INK2_GT_FLOATS * sizeof(float);
     const size_t budget = (ink2_smem_max() - tail_bytes - 64u) / sizeof(float);
     uint32_t steps = 0u;
@@ -3439,9 +4267,9 @@ extern "C" int32_t loopy_cuda_ink2_gemv(uint64_t stream, const Ink2GemvArgs* arg
         const uint32_t epu = ink2_fmt_epu(sg.w.fmt);
         sg.planes = epu / 4u;
         sg.n_units = sg.w.n_cols / epu;
-        sg.lpr = ink2_lpr(sg.n_units);
         sg.chunk_units = ink2_chunk_units(sg.n_units, tc, epu, budget);
         if (sg.chunk_units == 0u) return INK2_BAD;
+        sg.lpr = ink2_lpr_mat(sg.w, sg.n_units, sg.chunk_units, false, false);
         if (sg.chunk_units < sg.n_units) multi_chunk = true;
         sg.prefetch = ink2_prefetch_on() | (ink2_gamma_pf() << 1);
         steps += (sg.w.n_rows + 8u * (32u / sg.lpr) - 1u) / (8u * (32u / sg.lpr));
@@ -3477,6 +4305,7 @@ extern "C" int32_t loopy_cuda_ink2_gemv(uint64_t stream, const Ink2GemvArgs* arg
     switch (tc) {
         case 1u: return ink2_launch(ink2_gemv_kernel<1u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
         case 2u: return ink2_launch(ink2_gemv_kernel<2u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
+        case 3u: return ink2_launch(ink2_gemv_kernel<3u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
         case 4u: return ink2_launch(ink2_gemv_kernel<4u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
         case 8u: return ink2_launch(ink2_gemv_kernel<8u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
         default: return ink2_launch(ink2_gemv_kernel<16u>, dim3(cta), dim3(256), smem, stream, a.n_tok, a);
@@ -3507,7 +4336,7 @@ extern "C" int32_t loopy_cuda_ink2_attn(uint64_t stream, const Ink2AttnArgs* arg
 }
 
 static inline bool ink2_moe_fmt(uint32_t fmt) {
-    return fmt == INK2_FMT_Q8_0 || fmt == INK2_FMT_NVFP4 || fmt == INK2_FMT_F32;
+    return fmt == INK2_FMT_Q8_0 || fmt == INK2_FMT_NVFP4 || fmt == INK2_FMT_BF16 || fmt == INK2_FMT_F32;
 }
 
 static inline bool ink2_moe_ok(const Ink2MoeArgs& a) {
@@ -3536,30 +4365,49 @@ extern "C" int32_t loopy_cuda_ink2_moe_gate_up(uint64_t stream, const Ink2MoeArg
     if (a.rpw == 0u) a.rpw = env_rpw > 0 ? static_cast<uint32_t>(env_rpw) : 1u;
     const uint32_t epu = ink2_fmt_epu(a.gate_up.fmt);
     const uint32_t n_units = a.d / epu;
-    const uint32_t tc = ink2_tc(a.n_tok);
-    a.lpr = ink2_lpr(n_units);
-    const uint32_t rows_cta = 8u * (32u / a.lpr) * a.rpw;
-    a.n_groups = (a.ff + rows_cta - 1u) / rows_cta;
     a.pad = ink2_gamma_pf();
+    if (a.n_tok == 1u) {
+        const size_t head = 32u;
+        const size_t budget = (ink2_smem_max() - head - 64u) / sizeof(float);
+        a.chunk_units = ink2_chunk_units(n_units, 1u, epu, budget);
+        if (a.chunk_units == 0u) return INK2_BAD;
+        a.lpr = ink2_lpr_mat(a.gate_up, n_units, a.chunk_units, false, true);
+        const uint32_t rows_cta = 8u * (32u / a.lpr) * a.rpw;
+        a.n_groups = (a.ff + rows_cta - 1u) / rows_cta;
+        const size_t smem = head + static_cast<size_t>(epu / 4u) * a.chunk_units * 16u;
+        if (smem > ink2_smem_max()) return INK2_BAD;
+        const dim3 grid(a.topk * a.n_groups);
+        if (a.gate_up.fmt == INK2_FMT_Q8_0) {
+            return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_Q8_0>, grid, dim3(256), smem, stream, a.n_tok, a);
+        } else if (a.gate_up.fmt == INK2_FMT_NVFP4) {
+            return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_NVFP4>, grid, dim3(256), smem, stream, a.n_tok, a);
+        } else if (a.gate_up.fmt == INK2_FMT_BF16) {
+            return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_BF16>, grid, dim3(256), smem, stream, a.n_tok, a);
+        }
+        return ink2_launch(ink2_moe_gate_up1_kernel<INK2_FMT_F32>, grid, dim3(256), smem, stream, a.n_tok, a);
+    }
+    const uint32_t mc = a.n_tok <= 2u ? 2u : 4u;
     const size_t head = INK2_MT_WORDS * 4u;
     const size_t budget = (ink2_smem_max() - head - 64u) / sizeof(float);
-    a.chunk_units = ink2_chunk_units(n_units, tc, epu, budget);
+    a.chunk_units = ink2_chunk_units(n_units, mc, epu, budget);
     if (a.chunk_units == 0u) return INK2_BAD;
-    const size_t smem = head + static_cast<size_t>(tc) * (epu / 4u) * a.chunk_units * 16u;
+    a.lpr = ink2_lpr_mat(a.gate_up, n_units, a.chunk_units, false, true);
+    const uint32_t rows_cta = 8u * (32u / a.lpr) * a.rpw;
+    a.n_groups = (a.ff + rows_cta - 1u) / rows_cta;
+    const size_t smem = head + static_cast<size_t>(mc) * (epu / 4u) * a.chunk_units * 16u;
     if (smem > ink2_smem_max()) return INK2_BAD;
     const dim3 grid(ink2_moe_slots(a) * a.n_groups);
 #define INK2_GU(F)                                                                                   \
-    switch (tc) {                                                                                    \
-        case 1u: return ink2_launch(ink2_moe_gate_up_kernel<F, 1u>, grid, dim3(256), smem, stream, a.n_tok, a);  \
-        case 2u: return ink2_launch(ink2_moe_gate_up_kernel<F, 2u>, grid, dim3(256), smem, stream, a.n_tok, a);  \
-        case 4u: return ink2_launch(ink2_moe_gate_up_kernel<F, 4u>, grid, dim3(256), smem, stream, a.n_tok, a);  \
-        case 8u: return ink2_launch(ink2_moe_gate_up_kernel<F, 8u>, grid, dim3(256), smem, stream, a.n_tok, a);  \
-        default: return ink2_launch(ink2_moe_gate_up_kernel<F, 16u>, grid, dim3(256), smem, stream, a.n_tok, a); \
-    }
+    if (mc == 2u) {                                                                                  \
+        return ink2_launch(ink2_moe_gate_up_kernel<F, 2u>, grid, dim3(256), smem, stream, a.n_tok, a);  \
+    }                                                                                                \
+    return ink2_launch(ink2_moe_gate_up_kernel<F, 4u>, grid, dim3(256), smem, stream, a.n_tok, a);
     if (a.gate_up.fmt == INK2_FMT_Q8_0) {
         INK2_GU(INK2_FMT_Q8_0)
     } else if (a.gate_up.fmt == INK2_FMT_NVFP4) {
         INK2_GU(INK2_FMT_NVFP4)
+    } else if (a.gate_up.fmt == INK2_FMT_BF16) {
+        INK2_GU(INK2_FMT_BF16)
     } else {
         INK2_GU(INK2_FMT_F32)
     }
@@ -3577,10 +4425,11 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
     static const int env_d1_rows = ink2_env_int("LOOPY_INKLING2_DOWN1_ROWS", 8);
     if (env_d1 != 0 && a.n_tok == 1u && env_d1_rows > 0) {
         const uint32_t epu1 = ink2_fmt_epu(a.down.fmt);
+        const uint32_t n_units1 = a.ff / epu1;
         const uint32_t rows = static_cast<uint32_t>(env_d1_rows);
         const size_t smem1 = static_cast<size_t>(a.topk) * a.ff * sizeof(float) + static_cast<size_t>(a.topk) * rows * sizeof(float);
         if (a.ff % epu1 == 0u && smem1 <= ink2_smem_max()) {
-            a.lpr = ink2_lpr_down(a.down.fmt, a.ff / epu1);
+            a.lpr = ink2_lpr_mat(a.down, n_units1, n_units1, true, false);
             a.rpw = rows;
             a.n_groups = (a.d + rows - 1u) / rows;
             static const int env_sm_grid = ink2_env_int("LOOPY_INKLING2_DOWN1_SM_GRID", 0);
@@ -3590,41 +4439,48 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
                 return ink2_launch(ink2_moe_down1_kernel<INK2_FMT_Q8_0>, grid1, dim3(256), smem1, stream, a.n_tok, a);
             } else if (a.down.fmt == INK2_FMT_NVFP4) {
                 return ink2_launch(ink2_moe_down1_kernel<INK2_FMT_NVFP4>, grid1, dim3(256), smem1, stream, a.n_tok, a);
+            } else if (a.down.fmt == INK2_FMT_BF16) {
+                return ink2_launch(ink2_moe_down1_kernel<INK2_FMT_BF16>, grid1, dim3(256), smem1, stream, a.n_tok, a);
             }
             return ink2_launch(ink2_moe_down1_kernel<INK2_FMT_F32>, grid1, dim3(256), smem1, stream, a.n_tok, a);
         }
     }
-    static const int env_ds = ink2_env_int("LOOPY_INKLING2_DOWN_SMALL", 0);
-    static const int env_ds_rows = ink2_env_int("LOOPY_INKLING2_DOWN_SMALL_ROWS", 16);
-    if (env_ds != 0 && a.n_tok >= 2u && a.n_tok <= 4u && env_ds_rows > 0) {
+    static const int env_ds = ink2_env_int("LOOPY_INKLING2_DOWN_SMALL", 1);
+    static const int env_ds_max = ink2_env_int("LOOPY_INKLING2_DOWN_SMALL_MAX", 8);
+    static const int env_ds_rows = ink2_env_int("LOOPY_INKLING2_DOWN_SMALL_ROWS", 8);
+    if (env_ds != 0 && env_ds_max > 0 && a.n_tok >= 2u
+        && a.n_tok <= static_cast<uint32_t>(env_ds_max) && a.n_tok <= 8u && env_ds_rows > 0) {
         const uint32_t epus = ink2_fmt_epu(a.down.fmt);
+        const uint32_t n_unitss = a.ff / epus;
         const uint32_t rows = static_cast<uint32_t>(env_ds_rows);
-        const uint32_t tcs = a.n_tok <= 2u ? 2u : 4u;
+        const uint32_t tcs = a.n_tok <= 2u ? 2u : (a.n_tok <= 4u ? 4u : 8u);
         const size_t smems = static_cast<size_t>(a.topk) * a.ff * sizeof(float)
             + static_cast<size_t>(a.topk) * rows * sizeof(float)
             + static_cast<size_t>(tcs) * rows * sizeof(float)
             + static_cast<size_t>(tcs) * a.topk * (sizeof(uint32_t) + sizeof(float))
             + 32u;
         if (a.ff % epus == 0u && smems <= ink2_smem_max()) {
-            a.lpr = ink2_lpr_down(a.down.fmt, a.ff / epus);
+            a.lpr = ink2_lpr_mat(a.down, n_unitss, n_unitss, true, false);
             a.rpw = rows;
             a.n_groups = (a.d + rows - 1u) / rows;
             const dim3 grids(a.n_groups);
+#define INK2_DS(T)                                                                                                  \
+    if (a.down.fmt == INK2_FMT_Q8_0) {                                                                              \
+        return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_Q8_0, T>, grids, dim3(256), smems, stream, a.n_tok, a); \
+    } else if (a.down.fmt == INK2_FMT_NVFP4) {                                                                      \
+        return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_NVFP4, T>, grids, dim3(256), smems, stream, a.n_tok, a); \
+    } else if (a.down.fmt == INK2_FMT_BF16) {                                                                       \
+        return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_BF16, T>, grids, dim3(256), smems, stream, a.n_tok, a); \
+    }                                                                                                               \
+    return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_F32, T>, grids, dim3(256), smems, stream, a.n_tok, a);
             if (tcs == 2u) {
-                if (a.down.fmt == INK2_FMT_Q8_0) {
-                    return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_Q8_0, 2u>, grids, dim3(256), smems, stream, a.n_tok, a);
-                } else if (a.down.fmt == INK2_FMT_NVFP4) {
-                    return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_NVFP4, 2u>, grids, dim3(256), smems, stream, a.n_tok, a);
-                }
-                return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_F32, 2u>, grids, dim3(256), smems, stream, a.n_tok, a);
+                INK2_DS(2u)
+            } else if (tcs == 4u) {
+                INK2_DS(4u)
             } else {
-                if (a.down.fmt == INK2_FMT_Q8_0) {
-                    return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_Q8_0, 4u>, grids, dim3(256), smems, stream, a.n_tok, a);
-                } else if (a.down.fmt == INK2_FMT_NVFP4) {
-                    return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_NVFP4, 4u>, grids, dim3(256), smems, stream, a.n_tok, a);
-                }
-                return ink2_launch(ink2_moe_down_small_kernel<INK2_FMT_F32, 4u>, grids, dim3(256), smems, stream, a.n_tok, a);
+                INK2_DS(8u)
             }
+#undef INK2_DS
         }
     }
     static const int env_rpw = ink2_env_int("LOOPY_INKLING2_DOWN_RPW", 1);
@@ -3632,7 +4488,7 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
     const uint32_t epu = ink2_fmt_epu(a.down.fmt);
     const uint32_t n_units = a.ff / epu;
     const uint32_t tc = ink2_tc(a.n_tok);
-    a.lpr = ink2_lpr_down(a.down.fmt, n_units);
+    a.lpr = ink2_lpr_mat(a.down, n_units, n_units, true, false);
     const uint32_t rows_cta = 8u * (32u / a.lpr) * a.rpw;
     a.n_groups = (a.d + rows_cta - 1u) / rows_cta;
     if (a.n_groups > INK2_SYNC_WORDS) return INK2_BAD;
@@ -3657,6 +4513,8 @@ extern "C" int32_t loopy_cuda_ink2_moe_down(uint64_t stream, const Ink2MoeArgs* 
         INK2_DN(INK2_FMT_Q8_0)
     } else if (a.down.fmt == INK2_FMT_NVFP4) {
         INK2_DN(INK2_FMT_NVFP4)
+    } else if (a.down.fmt == INK2_FMT_BF16) {
+        INK2_DN(INK2_FMT_BF16)
     } else {
         INK2_DN(INK2_FMT_F32)
     }

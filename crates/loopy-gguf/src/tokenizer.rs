@@ -125,6 +125,7 @@ pub struct Tokenizer {
     add_bos_token: bool,
     add_space_prefix: bool,
     ignore_merges: bool,
+    has_chat_template: bool,
     pre_type: Option<String>,
     bpe_pre: BpePreTokenizer,
 }
@@ -214,6 +215,9 @@ impl Tokenizer {
             } else {
                 3
             });
+        let has_chat_template = gguf
+            .get_str("tokenizer.chat_template")
+            .is_some_and(|s| !s.trim().is_empty());
         let default_add_bos = !matches!(kind, TokenizerKind::Gpt2Bpe);
         let add_bos_token = gguf
             .get_bool("tokenizer.ggml.add_bos_token")
@@ -322,6 +326,7 @@ impl Tokenizer {
             add_bos_token,
             add_space_prefix,
             ignore_merges,
+            has_chat_template,
             pre_type,
             bpe_pre,
         })
@@ -329,6 +334,10 @@ impl Tokenizer {
 
     pub fn kind(&self) -> TokenizerKind {
         self.kind
+    }
+
+    pub fn has_chat_template(&self) -> bool {
+        self.has_chat_template
     }
 
     pub fn vocab_size(&self) -> usize {

@@ -54,11 +54,13 @@ use loopy_cuda::inkling2_prefill::{
     self as pf, Ink2PfAct, Ink2PfAttnArgs, Ink2PfBgemmArgs, Ink2PfCombineArgs, Ink2PfCombineConvArgs,
     Ink2PfConvArgs, Ink2PfCtrlBatchArgs, Ink2PfEmbedArgs, Ink2PfHistArgs, Ink2PfMixArgs,
     Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPlan, Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg,
-    INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16, INK2PF_ACT_INT8, INK2PF_BEPI_CTRL,
-    INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE, INK2PF_EPI_SITU, INK2PF_EPI_STORE, INK2PF_FMT_BF16,
+    INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16,
+    INK2PF_ACT_INT8, INK2PF_BEPI_CTRL, INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE, INK2PF_EPI_SITU,
+    INK2PF_EPI_STORE, INK2PF_FMT_BF16,
     INK2PF_FMT_F32, INK2PF_FMT_NVFP4, INK2PF_FMT_Q8_0, INK2PF_MAX_CONV, INK2PF_MAX_EXPERTS,
-    INK2PF_MAX_GQA, INK2PF_MAX_SEGS, INK2PF_MAX_STATES, INK2PF_MAX_TOPK, INK2PF_MM_BN64,
-    INK2PF_MM_CURSOR1, INK2PF_MM_PERSIST, INK2PF_PREP_BF16, INK2PF_PREP_FP4, INK2PF_PREP_INT16,
+    INK2PF_MAX_GQA, INK2PF_MAX_SEGS, INK2PF_MAX_STATES, INK2PF_MAX_TOPK, INK2PF_MM_BN128,
+    INK2PF_MM_BN64, INK2PF_MM_CURSOR1, INK2PF_MM_PERSIST, INK2PF_PREP_BF16, INK2PF_PREP_FP4,
+    INK2PF_PREP_INT16,
     INK2PF_PREP_INT8, INK2PF_SITU_ROWS,
 };
 use loopy_cuda::inkling2_prefill_host::{self as host, Fp4Tier, PfDims};
@@ -178,8 +180,9 @@ struct PfBufs {
     fp4_ao: Ink2PfAct,
     /// FP4 encoding of the FFN input (per-row global scale), FP4 tiers only.
     fp4_ffn: Ink2PfAct,
-    /// Down GEMM input in pair order: INT16, and FP4 for the FP4 tiers.
+    /// Down GEMM input in pair order: INT16, and FP4 or BF16 when the experts use those formats.
     act_mid: Ink2PfAct,
+    bf_mid: BfPair,
     fp4_mid: Ink2PfAct,
     /// Controller input `[rms(cur); rms(msg)]` and bottleneck, bf16 pairs. The bottleneck rows
     /// have `rank_pad` columns, zero past `rank`.
@@ -274,6 +277,15 @@ fn f16_to_f32(h: u16) -> f32 {
 /// True for the weight formats the BF16 tensor-core GEMM reads.
 fn is_bf_mat(m: &Ink2Mat) -> bool {
     m.fmt == INK2PF_FMT_F32 || m.fmt == INK2PF_FMT_BF16
+}
+
+fn bf_act(p: BfPair) -> Ink2PfAct {
+    Ink2PfAct {
+        q: p.hi,
+        q2: p.lo,
+        kind: if p.lo != 0 { INK2PF_ACT_BF16_SPLIT } else { INK2PF_ACT_BF16 },
+        ..Ink2PfAct::default()
+    }
 }
 
 /// Walks the visit schedule the way the decode engine does and assigns every residual stream
@@ -462,7 +474,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
         return no("situ_beta is zero".into());
     }
     let embd = weights.token_embd;
-    if embd.fmt != INK2PF_FMT_Q8_0 && embd.fmt != INK2PF_FMT_F32 {
+    if embd.fmt != INK2PF_FMT_Q8_0 && embd.fmt != INK2PF_FMT_BF16 && embd.fmt != INK2PF_FMT_F32 {
         return no(format!("token embedding format {}", embd.fmt));
     }
     let rank = cfg.loop_gate_rank as u32;
@@ -490,7 +502,9 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
             }
         }
         for (name, m) in [("ffn_gate_up_exps", lw.gate_up), ("ffn_down_exps", lw.down)] {
-            if m.fmt != INK2PF_FMT_Q8_0 && m.fmt != INK2PF_FMT_NVFP4 || !pf::gemm_supported(m.fmt, m.n_cols, true) {
+            if (m.fmt != INK2PF_FMT_Q8_0 && m.fmt != INK2PF_FMT_NVFP4 && m.fmt != INK2PF_FMT_BF16)
+                || !pf::gemm_supported(m.fmt, m.n_cols, true)
+            {
                 return no(format!("layer {il} {name}: format {} with {} columns", m.fmt, m.n_cols));
             }
         }
@@ -526,6 +540,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
 struct PfNeeds {
     bf_attn_in: bool,
     bf_ao: bool,
+    bf_experts: bool,
     nvfp4_experts: bool,
     nvfp4_in: bool,
     nvfp4_ao: bool,
@@ -539,6 +554,7 @@ fn needs_of(weights: &Inkling2Weights) -> PfNeeds {
         attn.extend(lw.v_conv_proj);
         n.bf_attn_in |= attn.iter().any(is_bf_mat);
         n.bf_ao |= is_bf_mat(&lw.wo);
+        n.bf_experts |= lw.gate_up.fmt == INK2PF_FMT_BF16 || lw.down.fmt == INK2PF_FMT_BF16;
         n.nvfp4_experts |= lw.gate_up.fmt == INK2PF_FMT_NVFP4 || lw.down.fmt == INK2PF_FMT_NVFP4;
         n.nvfp4_in |= attn.iter().any(|m| m.fmt == INK2PF_FMT_NVFP4);
         n.nvfp4_ao |= lw.wo.fmt == INK2PF_FMT_NVFP4;
@@ -560,6 +576,7 @@ fn dims_of(cfg: &Inkling2Config, n_pool: usize, needs: PfNeeds) -> PfDims {
         n_heads: cfg.n_heads,
         n_pool,
         bf16_attn_inputs: if needs.bf_attn_in { 3 } else { 0 },
+        bf16_experts: needs.bf_experts,
     }
 }
 
@@ -670,6 +687,7 @@ fn alloc_bufs(
     }
     let bf_ao = if needs.bf_ao { bf(cap, q_dim, "ink2pf.bf_ao", false)? } else { BfPair::default() };
     let bf_ffn = bf(cap, d, "ink2pf.bf_ffn", false)?;
+    let bf_mid = if needs.bf_experts { bf(pairs, ff, "ink2pf.bf_mid", false)? } else { BfPair::default() };
     let (bf_ctrl, bf_g) = if cfg.has_loop() {
         // Space for up to 3 batched controllers; bottleneck columns past the rank stay zero.
         (bf(3 * cap, 2 * d, "ink2pf.bf_ctrl", false)?, bf(3 * cap, rank_pad, "ink2pf.bf_g", true)?)
@@ -735,6 +753,7 @@ fn alloc_bufs(
         fp4_ao,
         fp4_ffn,
         act_mid,
+        bf_mid,
         fp4_mid,
         bf_ctrl,
         bf_g,
@@ -790,9 +809,9 @@ struct DenseSeg {
     ldo: u32,
 }
 
-/// Launches the GEMMs of segments that share one input. Quantized matrices with the same
-/// format and row length go into one multi-segment launch (up to eight). F32 and BF16 matrices
-/// run one by one on the BF16 tensor cores.
+/// Launches the GEMMs of segments that share one input. Quantized and BF16 matrices with the same
+/// format and row length go into one multi-segment launch (up to eight). F32 matrices
+/// run one by one on `pf::bgemm`.
 #[allow(clippy::too_many_arguments)]
 fn dense_gemms(
     stream: &CudaStream,
@@ -804,12 +823,13 @@ fn dense_gemms(
     bf: BfPair,
     n: u32,
 ) -> loopy_cuda::Result<()> {
-    let mut quant: Vec<DenseSeg> = segs.iter().copied().filter(|s| !is_bf_mat(&s.w)).collect();
+    let mut quant: Vec<DenseSeg> = segs.iter().copied().filter(|s| s.w.fmt != INK2PF_FMT_F32).collect();
     while !quant.is_empty() {
         let key = (quant[0].w.fmt, quant[0].w.n_cols);
         let act = match key.0 {
             INK2PF_FMT_Q8_0 => *act_q8,
             INK2PF_FMT_NVFP4 => act_fp4.unwrap_or(*act_int16),
+            INK2PF_FMT_BF16 => bf_act(bf),
             _ => *act_int16,
         };
         let mut a = Ink2PfMmArgs {
@@ -834,7 +854,7 @@ fn dense_gemms(
         quant = rest;
         pf::mm(stream, &a)?;
     }
-    for s in segs.iter().filter(|s| is_bf_mat(&s.w)) {
+    for s in segs.iter().filter(|s| s.w.fmt == INK2PF_FMT_F32) {
         let a = Ink2PfBgemmArgs {
             w: s.w,
             x_hi: bf.hi,
@@ -1425,8 +1445,12 @@ impl Inkling2FastPrefill {
         let hist_rows = hist_rows as u32;
         let eps = cfg.rms_norm_eps;
         let pool = &b.pool;
-        let bn_uniform: u32 = if moe_persist && cfg.n_experts > 1 {
-            if n_pairs / (cfg.n_experts as u32) >= 28 { 64 } else { 32 }
+        let moe_bn_env = env_usize("LOOPY_INKLING2_MOE_BN").filter(|&b| matches!(b, 0 | 16 | 32 | 64 | 128));
+        let bn_uniform: u32 = if let Some(b) = moe_bn_env {
+            if moe_persist && cfg.n_experts > 1 { b as u32 } else { 0 }
+        } else if moe_persist && cfg.n_experts > 1 {
+            let avg = n_pairs / (cfg.n_experts as u32);
+            if avg >= 28 { 128 } else if avg >= 8 { 64 } else { 32 }
         } else {
             0
         };
@@ -1761,20 +1785,23 @@ impl Inkling2FastPrefill {
                 ffn_in = b.u_ffn;
             }
 
-            // Encodings of the FFN input: bf16 for the router, INT8/INT16 for Q8_0 experts, INT16
-            // or FP4 for NVFP4 experts on the FP4 tiers.
+            // Encodings of the FFN input: bf16 for router/BF16 experts, INT8/INT16 for Q8_0 experts,
+            // INT16 or FP4 for NVFP4 experts on the FP4 tiers.
             let router_bf = is_bf_mat(&lw.router);
+            let gu_bf = lw.gate_up.fmt == INK2PF_FMT_BF16;
             let gu_fp4 = lw.gate_up.fmt == INK2PF_FMT_NVFP4 && tier != Fp4Tier::Int && b.fp4_ffn.q != 0;
+            let down_bf = lw.down.fmt == INK2PF_FMT_BF16;
             let down_fp4 = lw.down.fmt == INK2PF_FMT_NVFP4 && tier != Fp4Tier::Int && b.fp4_mid.q != 0 && situ_g.is_some();
-            let need_ffn_int = !router_bf || !gu_fp4;
+            let need_ffn_bf = router_bf || gu_bf;
+            let need_ffn_int = !router_bf || (!gu_bf && !gu_fp4);
             let ffn_needs_int16 = (!router_bf && lw.router.fmt != INK2PF_FMT_Q8_0)
-                || (!gu_fp4 && lw.gate_up.fmt != INK2PF_FMT_Q8_0);
+                || (!gu_bf && !gu_fp4 && lw.gate_up.fmt != INK2PF_FMT_Q8_0);
             let mut ffn_act = b.act_in[0];
             if need_ffn_int && q8_int8 && !ffn_needs_int16 {
                 ffn_act.kind = INK2PF_ACT_INT8;
             }
             let mut flags = 0u32;
-            if router_bf {
+            if need_ffn_bf {
                 flags |= INK2PF_PREP_BF16;
             }
             if gu_fp4 {
@@ -1827,21 +1854,25 @@ impl Inkling2FastPrefill {
 
             // Experts: persistent uniform-BN or 4-class tiled GEMMs.
             let mut mid_int = b.act_mid;
-            if !down_fp4 && q8_int8 && lw.down.fmt == INK2PF_FMT_Q8_0 {
+            if !down_bf && !down_fp4 && q8_int8 && lw.down.fmt == INK2PF_FMT_Q8_0 {
                 mid_int.kind = INK2PF_ACT_INT8;
             }
-            let mid = if down_fp4 {
+            let mid = if down_bf {
+                bf_act(b.bf_mid)
+            } else if down_fp4 {
                 Ink2PfAct { gconst: situ_g.unwrap_or(0.0), ..b.fp4_mid }
             } else {
                 mid_int
             };
             let persist_flags = match bn_uniform {
+                16 => INK2PF_MM_PERSIST | loopy_cuda::inkling2_prefill::INK2PF_MM_BN16,
                 32 => INK2PF_MM_PERSIST,
                 64 => INK2PF_MM_PERSIST | INK2PF_MM_BN64,
+                128 => INK2PF_MM_PERSIST | INK2PF_MM_BN128,
                 _ => 0,
             };
             let mut gate_up = Ink2PfMmArgs {
-                act: if gu_fp4 { b.fp4_ffn } else { ffn_act },
+                act: if gu_bf { bf_act(b.bf_ffn) } else if gu_fp4 { b.fp4_ffn } else { ffn_act },
                 act_out: mid,
                 plan: b.plan,
                 gather: b.pair_tok,

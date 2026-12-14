@@ -81,6 +81,16 @@ static __device__ __forceinline__ float fa_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+static __device__ __forceinline__ float fa_exp2f(float x) {
+#if defined(__CUDA_ARCH__)
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+#else
+    return exp2f(x);
+#endif
+}
+
 // Splits x into an f16 hi part and an f16 lo part with hi + lo close to x (about 22 bits).
 static __device__ __forceinline__ void fa_split(float x, float& hi, float& lo) {
     hi = __half2float(__float2half_rn(x));
@@ -326,8 +336,9 @@ __global__ void __launch_bounds__(FA_THREADS, 2) fa_attn_kernel(Ink2PfFaArgs fa)
         sr0 += __shfl_xor_sync(0xffffffffu, sr0, 2);
         sr1 += __shfl_xor_sync(0xffffffffu, sr1, 1);
         sr1 += __shfl_xor_sync(0xffffffffu, sr1, 2);
-        const float rs0 = a.rel_clip_t / fmaxf(sqrtf(sr0), a.rel_clip_t) * tau0;
-        const float rs1 = a.rel_clip_t / fmaxf(sqrtf(sr1), a.rel_clip_t) * tau1;
+        constexpr float M_LOG2E_F = 1.4426950408889634f;
+        const float rs0 = a.rel_clip_t / fmaxf(sqrtf(sr0), a.rel_clip_t) * tau0 * M_LOG2E_F;
+        const float rs1 = a.rel_clip_t / fmaxf(sqrtf(sr1), a.rel_clip_t) * tau1 * M_LOG2E_F;
         if constexpr (SPLIT_F16) {
             float hh[8];
             float ll[8];
@@ -351,8 +362,9 @@ __global__ void __launch_bounds__(FA_THREADS, 2) fa_attn_kernel(Ink2PfFaArgs fa)
             rh[3] = fa_pack_h2(rv1[2] * rs1, rv1[3] * rs1);
         }
     }
-    const float sink0 = fa_p<const float>(a.sink)[static_cast<size_t>(t0) * a.n_heads + h];
-    const float sink1 = fa_p<const float>(a.sink)[static_cast<size_t>(t1) * a.n_heads + h];
+    constexpr float M_LOG2E_F = 1.4426950408889634f;
+    const float sink0 = fa_p<const float>(a.sink)[static_cast<size_t>(t0) * a.n_heads + h] * M_LOG2E_F;
+    const float sink1 = fa_p<const float>(a.sink)[static_cast<size_t>(t1) * a.n_heads + h] * M_LOG2E_F;
 
     float o[16][4];
 #pragma unroll
@@ -394,7 +406,7 @@ __global__ void __launch_bounds__(FA_THREADS, 2) fa_attn_kernel(Ink2PfFaArgs fa)
 
     const float* rel_bias = fa_p<const float>(a.rel_bias);
     float* bm = s_bm + warp * 16u * FA_BCOLS;
-    const float kq = a.kq_scale;
+    const float kq = a.kq_scale * M_LOG2E_F;
     const uint32_t win = a.window;
 
     load_rows(s_k, kv_k, kc, k_start);
@@ -484,17 +496,17 @@ __global__ void __launch_bounds__(FA_THREADS, 2) fa_attn_kernel(Ink2PfFaArgs fa)
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float al0 = expf(m0 - mx0);
-        const float al1 = expf(m1 - mx1);
+        const float al0 = fa_exp2f(m0 - mx0);
+        const float al1 = fa_exp2f(m1 - mx1);
         float ps0 = 0.0f;
         float ps1 = 0.0f;
         uint32_t pa[4][2];
 #pragma unroll
         for (uint32_t n = 0u; n < 4u; ++n) {
-            const float e0 = expf(sacc[n][0] - mx0);
-            const float e1 = expf(sacc[n][1] - mx0);
-            const float e2 = expf(sacc[n][2] - mx1);
-            const float e3 = expf(sacc[n][3] - mx1);
+            const float e0 = fa_exp2f(sacc[n][0] - mx0);
+            const float e1 = fa_exp2f(sacc[n][1] - mx0);
+            const float e2 = fa_exp2f(sacc[n][2] - mx1);
+            const float e3 = fa_exp2f(sacc[n][3] - mx1);
             ps0 += e0 + e1;
             ps1 += e2 + e3;
             pa[n][0] = fa_pack_h2(e0, e1);
@@ -643,15 +655,17 @@ __global__ void __launch_bounds__(FA_GQA3_THREADS, 2) fa_attn_gqa3_kernel(Ink2Pf
         sr0 += __shfl_xor_sync(0xffffffffu, sr0, 2);
         sr1 += __shfl_xor_sync(0xffffffffu, sr1, 1);
         sr1 += __shfl_xor_sync(0xffffffffu, sr1, 2);
-        const float rs0 = a.rel_clip_t / fmaxf(sqrtf(sr0), a.rel_clip_t) * tau0;
-        const float rs1 = a.rel_clip_t / fmaxf(sqrtf(sr1), a.rel_clip_t) * tau1;
+        constexpr float M_LOG2E_F = 1.4426950408889634f;
+        const float rs0 = a.rel_clip_t / fmaxf(sqrtf(sr0), a.rel_clip_t) * tau0 * M_LOG2E_F;
+        const float rs1 = a.rel_clip_t / fmaxf(sqrtf(sr1), a.rel_clip_t) * tau1 * M_LOG2E_F;
         rh[0] = fa_pack_h2(rv0[0] * rs0, rv0[1] * rs0);
         rh[1] = fa_pack_h2(rv1[0] * rs1, rv1[1] * rs1);
         rh[2] = fa_pack_h2(rv0[2] * rs0, rv0[3] * rs0);
         rh[3] = fa_pack_h2(rv1[2] * rs1, rv1[3] * rs1);
     }
-    const float sink0 = fa_p<const float>(a.sink)[static_cast<size_t>(t0) * a.n_heads + h];
-    const float sink1 = fa_p<const float>(a.sink)[static_cast<size_t>(t1) * a.n_heads + h];
+    constexpr float M_LOG2E_F = 1.4426950408889634f;
+    const float sink0 = fa_p<const float>(a.sink)[static_cast<size_t>(t0) * a.n_heads + h] * M_LOG2E_F;
+    const float sink1 = fa_p<const float>(a.sink)[static_cast<size_t>(t1) * a.n_heads + h] * M_LOG2E_F;
 
     float o[16][4];
 #pragma unroll
@@ -690,7 +704,7 @@ __global__ void __launch_bounds__(FA_GQA3_THREADS, 2) fa_attn_gqa3_kernel(Ink2Pf
 
     const float* rel_bias = fa_p<const float>(a.rel_bias);
     float* bm = s_bm + warp * 16u * FA_BCOLS;
-    const float kq = a.kq_scale;
+    const float kq = a.kq_scale * M_LOG2E_F;
     const uint32_t win = a.window;
 
     load_rows(s_k, kv_k, kc, k_start);
@@ -766,17 +780,17 @@ __global__ void __launch_bounds__(FA_GQA3_THREADS, 2) fa_attn_gqa3_kernel(Ink2Pf
         mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-        const float al0 = expf(m0 - mx0);
-        const float al1 = expf(m1 - mx1);
+        const float al0 = fa_exp2f(m0 - mx0);
+        const float al1 = fa_exp2f(m1 - mx1);
         float ps0 = 0.0f;
         float ps1 = 0.0f;
         uint32_t pa[4][2];
 #pragma unroll
         for (uint32_t n = 0u; n < 4u; ++n) {
-            const float e0 = expf(sacc[n][0] - mx0);
-            const float e1 = expf(sacc[n][1] - mx0);
-            const float e2 = expf(sacc[n][2] - mx1);
-            const float e3 = expf(sacc[n][3] - mx1);
+            const float e0 = fa_exp2f(sacc[n][0] - mx0);
+            const float e1 = fa_exp2f(sacc[n][1] - mx0);
+            const float e2 = fa_exp2f(sacc[n][2] - mx1);
+            const float e3 = fa_exp2f(sacc[n][3] - mx1);
             ps0 += e0 + e1;
             ps1 += e2 + e3;
             pa[n][0] = fa_pack_h2(e0, e1);

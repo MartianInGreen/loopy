@@ -239,6 +239,7 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
     const uint32_t n_act = b_last - b_first + 1u;
     const uint32_t blk = b_first + s;
     const bool active = s < n_act;
+    if (!active) return;
 
     // Shared memory, float4 units so every region is 16 byte aligned.
     const uint32_t win_f4 = (INK2_MAX_TOK * hd) / 8u;   // f16 rows of one window buffer
@@ -524,6 +525,8 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
             }
         }
         __syncthreads();
+        const float* gate_raw = ink2a_p<const float>(a.gate_raw) + static_cast<size_t>(t) * q_dim;
+        float* out = ink2a_p<float>(a.out) + static_cast<size_t>(t) * q_dim;
         for (uint32_t idx = tid; idx < G * hd; idx += INK2A_THREADS) {
             const uint32_t g = idx / hd;
             const uint32_t i = idx % hd;
@@ -542,22 +545,33 @@ __global__ void __launch_bounds__(INK2A_THREADS) ink2a_attn_split_kernel(Ink2Att
                 m = mn;
             }
             const uint32_t h = hk * G + g;
-            float* dst = part + (static_cast<size_t>(t) * a.n_heads + h) * part_head + static_cast<size_t>(s) * ws_stride;
-            dst[i] = acc;
-            if (i == 0u) {
-                dst[hd] = m;
-                dst[hd + 1u] = l;
+            if (n_act == 1u) {
+                const float mx = fmaxf(0.0f, m);
+                const float f = m == ink2a_neg_inf() ? 0.0f : expf(__fsub_rn(m, mx));
+                const float ll = __fadd_rn(fmaf(l, f, 0.0f), expf(__fsub_rn(0.0f, mx)));
+                const float o = __fdiv_rn(fmaf(acc, f, 0.0f), ll);
+                out[h * hd + i] = __fmul_rn(o, ink2a_sigmoid(loopy_ld_act(gate_raw + h * hd + i)));
+            } else {
+                float* dst = part + (static_cast<size_t>(t) * a.n_heads + h) * part_head + static_cast<size_t>(s) * ws_stride;
+                dst[i] = acc;
+                if (i == 0u) {
+                    dst[hd] = m;
+                    dst[hd + 1u] = l;
+                }
             }
         }
     }
+    if (n_act == 1u) {
+        return;
+    }
 
-    // Last CTA of this (token, KV head) merges the splits.
+    // Last active CTA of this (token, KV head) merges the splits.
     __threadfence();
     __syncthreads();
     uint32_t* cnt = ink2a_p<uint32_t>(sa.counters) + t * a.n_kv_heads + hk;
     if (tid == 0u) {
         const uint32_t prev = atomicAdd(cnt, 1u);
-        *s_flag = prev == S - 1u ? 1u : 0u;
+        *s_flag = prev == n_act - 1u ? 1u : 0u;
     }
     __syncthreads();
     if (*s_flag == 0u) {

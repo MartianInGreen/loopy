@@ -226,12 +226,24 @@ constexpr uint32_t BM = INK2PF_BM;
 constexpr uint32_t BK = 64;
 constexpr uint32_t BK128 = 128;
 constexpr uint32_t STAGES = 3;
-constexpr uint32_t NONE = 0xFFFFFFFFu;
+constexpr uint32_t BN128_STAGES = 3;
 constexpr int M_Q8 = 0;
 constexpr int M_F4I = 1;
 constexpr int M_F4F = 2;
 constexpr int M_F4F2 = 3;
 constexpr int M_Q8I8 = 4;
+
+template <uint32_t BN, int MODE>
+__host__ __device__ constexpr uint32_t stages_for() {
+    return (BN == 128u && (MODE == M_Q8I8 || MODE == M_F4F)) ? BN128_STAGES : STAGES;
+}
+
+template <uint32_t BN>
+__host__ __device__ constexpr uint32_t stages_for_f4_k128() {
+    return (BN == 16u) ? 2u : ((BN == 128u) ? BN128_STAGES : STAGES);
+}
+
+constexpr uint32_t NONE = 0xFFFFFFFFu;
 
 template <int MODE>
 struct Tr {
@@ -248,10 +260,10 @@ struct Tr {
 
 template <uint32_t BN, int MODE>
 struct Smem {
-    uint8_t a[STAGES][BM][Tr<MODE>::A_LD];
-    uint8_t b[STAGES][Tr<MODE>::B_PLANES][BN][Tr<MODE>::B_LD];
-    uint32_t as[STAGES][BM];                  // 2 f16 (Q8_0) or 4 UE4M3 (NVFP4) weight scales
-    uint32_t bs[STAGES][BN][Tr<MODE>::BS_W];  // 2 f32 (INT16) or 4 UE4M3 per term (FP4)
+    uint8_t a[stages_for<BN, MODE>()][BM][Tr<MODE>::A_LD];
+    uint8_t b[stages_for<BN, MODE>()][Tr<MODE>::B_PLANES][BN][Tr<MODE>::B_LD];
+    uint32_t as[stages_for<BN, MODE>()][BM];                  // 2 f16 (Q8_0) or 4 UE4M3 (NVFP4) weight scales
+    uint32_t bs[stages_for<BN, MODE>()][BN][Tr<MODE>::BS_W];  // 2 f32 (INT16) or 4 UE4M3 per term (FP4)
     uint32_t col_row[BN];                     // activation row of each tile column
     float col_g[BN];                          // FP4: global scale of each column
     uint32_t a_row[BM];                       // absolute weight row of each tile row, or NONE
@@ -259,10 +271,10 @@ struct Smem {
 
 template <uint32_t BN>
 struct SmemF4K128 {
-    uint8_t a[STAGES][BM][64];     // 128 E2M1 weights = 64 bytes/row, XOR-swizzled
-    uint8_t b[STAGES][BN][64];     // 128 E2M1 activations = 64 bytes/col, XOR-swizzled
-    uint32_t as[STAGES][BM][2];    // 8 UE4M3 weight scales loaded via cp8
-    uint32_t bs[STAGES][BN][2];    // 8 UE4M3 activation scales loaded via cp8
+    uint8_t a[stages_for_f4_k128<BN>()][BM][64];     // 128 E2M1 weights = 64 bytes/row, XOR-swizzled
+    uint8_t b[stages_for_f4_k128<BN>()][BN][64];     // 128 E2M1 activations = 64 bytes/col, XOR-swizzled
+    uint32_t as[stages_for_f4_k128<BN>()][BM][2];    // 8 UE4M3 weight scales loaded via cp8
+    uint32_t bs[stages_for_f4_k128<BN>()][BN][2];    // 8 UE4M3 activation scales loaded via cp8
     uint32_t col_row[BN];
     float col_g[BN];
     uint32_t a_row[BM];
@@ -273,17 +285,41 @@ __host__ __device__ constexpr uint32_t threads_for() {
     return BN >= 32u ? 256u : 128u;
 }
 
+template <uint32_t BN>
+constexpr size_t situ_tile_bytes() {
+    constexpr uint32_t TILE_BN = (BN == 128u) ? 64u : BN;
+    return static_cast<size_t>(BM) * (TILE_BN + 4u) * sizeof(float);
+}
+
 template <uint32_t BN, int MODE, int EPI>
 constexpr size_t smem_bytes() {
     const size_t pipe = sizeof(Smem<BN, MODE>);
-    const size_t tile = static_cast<size_t>(BM) * (BN + 4u) * sizeof(float);
+    const size_t tile = situ_tile_bytes<BN>();
     return (EPI == static_cast<int>(INK2PF_EPI_SITU) && tile > pipe) ? tile : pipe;
 }
 
 template <uint32_t BN, int EPI>
 constexpr size_t smem_bytes_f4_k128() {
     const size_t pipe = sizeof(SmemF4K128<BN>);
-    const size_t tile = static_cast<size_t>(BM) * (BN + 4u) * sizeof(float);
+    const size_t tile = situ_tile_bytes<BN>();
+    return (EPI == static_cast<int>(INK2PF_EPI_SITU) && tile > pipe) ? tile : pipe;
+}
+
+constexpr uint32_t BK_BF16 = 32;
+constexpr uint32_t STAGES_BF16 = 2;
+
+template <uint32_t BN, bool SPLIT_X>
+struct SmemBf16 {
+    __nv_bfloat16 a[STAGES_BF16][BM][32];
+    __nv_bfloat16 b[STAGES_BF16][SPLIT_X ? 2 : 1][BN][32];
+    uint32_t col_row[BN];
+    uint32_t a_row[BM];
+};
+
+template <uint32_t BN, int EPI, bool SPLIT_X>
+constexpr size_t smem_bytes_bf16() {
+    const size_t pipe = sizeof(SmemBf16<BN, SPLIT_X>);
+    const size_t tile = situ_tile_bytes<BN>();
     return (EPI == static_cast<int>(INK2PF_EPI_SITU) && tile > pipe) ? tile : pipe;
 }
 
@@ -347,6 +383,24 @@ __device__ __forceinline__ void situ_quantize_tile(
                 if (!int8_only) ld32[kw] = lw;
             }
             pf_p<float>(o_scale)[p * (ff / 32u) + ch / 32u] = d;
+        }
+    } else if (o_kind == INK2PF_ACT_BF16 || o_kind == INK2PF_ACT_BF16_SPLIT) {
+        const bool split = (o_kind == INK2PF_ACT_BF16_SPLIT) && (o_q2 != 0u);
+        __nv_bfloat16* qhi = pf_p<__nv_bfloat16>(o_q);
+        __nv_bfloat16* qlo = split ? pf_p<__nv_bfloat16>(o_q2) : nullptr;
+        for (uint32_t u = tid; u < INK2PF_SITU_ROWS * BN; u += THREADS) {
+            const uint32_t k = u & (INK2PF_SITU_ROWS - 1u);
+            const uint32_t c = u / INK2PF_SITU_ROWS;
+            if (c >= n_col) continue;
+            const float gv = tile[k * LDT + c];
+            const float uv = tile[(INK2PF_SITU_ROWS + k) * LDT + c];
+            const float sv = pf_situ(gv, uv, beta, inv_beta, lb, inv_lb);
+            const size_t idx = static_cast<size_t>(col0 + c) * ff + (chan0 + k);
+            const __nv_bfloat16 hi = __float2bfloat16_rn(sv);
+            qhi[idx] = hi;
+            if (split) {
+                qlo[idx] = __float2bfloat16_rn(__fsub_rn(sv, __bfloat162float(hi)));
+            }
         }
     } else {
         const float G = o_gconst;
@@ -654,32 +708,76 @@ __device__ __forceinline__ void mm_epilogue(
             }
         }
         __syncthreads();
-        constexpr uint32_t LDT = BN + 4u;
-        float* tile = reinterpret_cast<float*>(pf_mm_smem);
+        if constexpr (BN == 128u) {
+            constexpr uint32_t LDT64 = 64u + 4u;
+            float* tile = reinterpret_cast<float*>(pf_mm_smem);
+            auto store_half = [&](uint32_t target_wn) {
+                if (wn == target_wn) {
 #pragma unroll
-        for (uint32_t i = 0u; i < 2u; ++i) {
+                    for (uint32_t i = 0u; i < 2u; ++i) {
 #pragma unroll
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t r = wm * 32u + i * 16u + g + 8u * h;
+                        for (uint32_t h = 0u; h < 2u; ++h) {
+                            const uint32_t r = wm * 32u + i * 16u + g + 8u * h;
 #pragma unroll
-                for (uint32_t j = 0u; j < NT; ++j) {
-                    const uint32_t c = wn * WN + j * 8u + tig * 2u;
-                    if constexpr (K_F4A) {
-                        tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h] * cs[j][0];
-                        tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h] * cs[j][1];
-                    } else {
-                        tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h];
-                        tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h];
+                            for (uint32_t j = 0u; j < NT; ++j) {
+                                const uint32_t c = j * 8u + tig * 2u;
+                                if constexpr (K_F4A) {
+                                    tile[r * LDT64 + c] = acc[i][j][2u * h] * rs[i][h] * cs[j][0];
+                                    tile[r * LDT64 + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h] * cs[j][1];
+                                } else {
+                                    tile[r * LDT64 + c] = acc[i][j][2u * h] * rs[i][h];
+                                    tile[r * LDT64 + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h];
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            store_half(0u);
+            __syncthreads();
+            situ_quantize_tile<64u, THREADS>(
+                a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
+                a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0, n_col < 64u ? n_col : 64u,
+                a.situ_beta, a.situ_lb
+            );
+            if (n_col > 64u) {
+                __syncthreads();
+                store_half(1u);
+                __syncthreads();
+                situ_quantize_tile<64u, THREADS>(
+                    a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
+                    a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0 + 64u, n_col - 64u,
+                    a.situ_beta, a.situ_lb
+                );
+            }
+        } else {
+            constexpr uint32_t LDT = BN + 4u;
+            float* tile = reinterpret_cast<float*>(pf_mm_smem);
+#pragma unroll
+            for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+                for (uint32_t h = 0u; h < 2u; ++h) {
+                    const uint32_t r = wm * 32u + i * 16u + g + 8u * h;
+#pragma unroll
+                    for (uint32_t j = 0u; j < NT; ++j) {
+                        const uint32_t c = wn * WN + j * 8u + tig * 2u;
+                        if constexpr (K_F4A) {
+                            tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h] * cs[j][0];
+                            tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h] * cs[j][1];
+                        } else {
+                            tile[r * LDT + c] = acc[i][j][2u * h] * rs[i][h];
+                            tile[r * LDT + c + 1u] = acc[i][j][2u * h + 1u] * rs[i][h];
+                        }
                     }
                 }
             }
+            __syncthreads();
+            situ_quantize_tile<BN, THREADS>(
+                a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
+                a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0, n_col,
+                a.situ_beta, a.situ_lb
+            );
         }
-        __syncthreads();
-        situ_quantize_tile<BN, THREADS>(
-            a.act_out.q, a.act_out.q2, a.act_out.scale, a.act_out.scale2,
-            a.act_out.kind, a.act_out.gconst, tile, rb, ff, col0, n_col,
-            a.situ_beta, a.situ_lb
-        );
     }
 }
 
@@ -974,18 +1072,19 @@ __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel(const Ink2PfMmArg
             }
         };
 
+        constexpr uint32_t S = stages_for<BN, MODE>();
 #pragma unroll
-        for (uint32_t s = 0u; s < STAGES - 1u; ++s) {
+        for (uint32_t s = 0u; s < S - 1u; ++s) {
             if (s < nk) load(s, kt0 + s);
             pfa::commit();
         }
         for (uint32_t i = 0u; i < nk; ++i) {
-            pfa::wait<STAGES - 2>();
+            pfa::wait<S - 2>();
             __syncthreads();
-            const uint32_t nx = i + STAGES - 1u;
-            if (nx < nk) load(nx % STAGES, kt0 + nx);
+            const uint32_t nx = i + S - 1u;
+            if (nx < nk) load(nx % S, kt0 + nx);
             pfa::commit();
-            compute(i % STAGES);
+            compute(i % S);
         }
         pfa::wait<0>();
 
@@ -1067,45 +1166,74 @@ __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel_f4f_k128(const In
         const size_t sc_stride = K / 16u;
         const uint8_t* xb0 = pf_p<const uint8_t>(a.act.q);
         const uint8_t* xs0 = pf_p<const uint8_t>(a.act.scale);
+        constexpr uint32_t CH = 4u; // 64 bytes / 16 bytes
+        constexpr uint32_t NA_IT = (BM * CH) / THREADS;
+        const uint8_t* wq_row[NA_IT];
+        bool wq_ok[NA_IT];
+#pragma unroll
+        for (uint32_t it = 0u; it < NA_IT; ++it) {
+            const uint32_t c = tid + it * THREADS;
+            const uint32_t r = c >> 2;
+            const uint32_t part = c & 3u;
+            const uint32_t wr = sm.a_row[r];
+            wq_ok[it] = wr != NONE;
+            wq_row[it] = wq_ok[it] ? (wq + static_cast<size_t>(wr) * stride + part * 16u) : wq;
+        }
+        const uint32_t wsc_wr = tid < BM ? sm.a_row[tid] : NONE;
+        const bool wsc_ok = wsc_wr != NONE;
+        const uint8_t* wsc_row = wsc_ok ? (wsc + static_cast<size_t>(wsc_wr) * sc_stride) : wsc;
+        constexpr uint32_t NB_IT = (BN * CH + THREADS - 1u) / THREADS;
+        const uint8_t* xb_row[NB_IT];
+        bool xb_ok[NB_IT];
+#pragma unroll
+        for (uint32_t it = 0u; it < NB_IT; ++it) {
+            const uint32_t c = tid + it * THREADS;
+            if ((BN * CH) % THREADS == 0u || c < BN * CH) {
+                const uint32_t r = c >> 2;
+                const uint32_t part = c & 3u;
+                const uint32_t row = direct_col ? (r < n_col ? col0 + r : NONE) : sm.col_row[r];
+                xb_ok[it] = row != NONE;
+                xb_row[it] = xb_ok[it] ? (xb0 + static_cast<size_t>(row) * stride + part * 16u) : xb0;
+            } else {
+                xb_ok[it] = false;
+                xb_row[it] = xb0;
+            }
+        }
+        const uint32_t xs_raw = tid < BN ? (direct_col ? (tid < n_col ? col0 + tid : NONE) : sm.col_row[tid]) : NONE;
+        const bool xs_ok = xs_raw != NONE;
+        const uint8_t* xs_row = xs_ok ? (xs0 + static_cast<size_t>(xs_raw) * sc_stride) : xs0;
 
         auto load = [&](uint32_t st, uint32_t kt) {
             const uint32_t k0 = kt * BK128;
-            constexpr uint32_t CH = 4u; // 64 bytes / 16 bytes
             const uint32_t k0_b = k0 / 2u;
             const uint32_t k0_s = k0 / 16u;
 #pragma unroll
-            for (uint32_t it = 0u; it < (BM * CH) / THREADS; ++it) {
+            for (uint32_t it = 0u; it < NA_IT; ++it) {
                 const uint32_t c = tid + it * THREADS;
                 const uint32_t r = c >> 2;
                 const uint32_t part = c & 3u;
-                const uint32_t wr = sm.a_row[r];
-                const bool ok = wr != NONE;
-                const uint8_t* src = ok ? wq + static_cast<size_t>(wr) * stride + k0_b + part * 16u : wq;
+                const bool ok = wq_ok[it];
+                const uint8_t* src = ok ? wq_row[it] + k0_b : wq;
                 pfa::cp16(&sm.a[st][r][(part ^ ((r >> 1) & 3u)) * 16u], src, ok);
             }
             if (tid < BM) {
-                const uint32_t wr = sm.a_row[tid];
-                const bool ok = wr != NONE;
-                const uint8_t* src = ok ? wsc + static_cast<size_t>(wr) * sc_stride + k0_s : wsc;
-                pfa::cp8(&sm.as[st][tid][0], src, ok);
+                const uint8_t* src = wsc_ok ? wsc_row + k0_s : wsc;
+                pfa::cp8(&sm.as[st][tid][0], src, wsc_ok);
             }
 #pragma unroll
-            for (uint32_t it = 0u; it < (BN * CH + THREADS - 1u) / THREADS; ++it) {
+            for (uint32_t it = 0u; it < NB_IT; ++it) {
                 const uint32_t c = tid + it * THREADS;
                 if ((BN * CH) % THREADS == 0u || c < BN * CH) {
                     const uint32_t r = c >> 2;
                     const uint32_t part = c & 3u;
-                    const uint32_t row = direct_col ? (r < n_col ? col0 + r : NONE) : sm.col_row[r];
-                    const bool ok = row != NONE;
-                    const uint8_t* src = ok ? xb0 + static_cast<size_t>(row) * stride + k0_b + part * 16u : xb0;
+                    const bool ok = xb_ok[it];
+                    const uint8_t* src = ok ? xb_row[it] + k0_b : xb0;
                     pfa::cp16(&sm.b[st][r][(part ^ ((r >> 1) & 3u)) * 16u], src, ok);
                 }
             }
             if (tid < BN) {
-                const uint32_t row = direct_col ? (tid < n_col ? col0 + tid : NONE) : sm.col_row[tid];
-                const bool ok = row != NONE;
-                const uint8_t* src = ok ? xs0 + static_cast<size_t>(row) * sc_stride + k0_s : xs0;
-                pfa::cp8(&sm.bs[st][tid][0], src, ok);
+                const uint8_t* src = xs_ok ? xs_row + k0_s : xs0;
+                pfa::cp8(&sm.bs[st][tid][0], src, xs_ok);
             }
         };
 
@@ -1160,23 +1288,196 @@ __global__ void __launch_bounds__(threads_for<BN>()) mm_kernel_f4f_k128(const In
             }
         };
 
+        constexpr uint32_t S = stages_for_f4_k128<BN>();
 #pragma unroll
-        for (uint32_t s = 0u; s < STAGES - 1u; ++s) {
+        for (uint32_t s = 0u; s < S - 1u; ++s) {
             if (s < nk) load(s, kt0 + s);
             pfa::commit();
         }
         for (uint32_t i = 0u; i < nk; ++i) {
-            pfa::wait<STAGES - 2>();
+            pfa::wait<S - 2>();
             __syncthreads();
-            const uint32_t nx = i + STAGES - 1u;
-            if (nx < nk) load(nx % STAGES, kt0 + nx);
+            const uint32_t nx = i + S - 1u;
+            if (nx < nk) load(nx % S, kt0 + nx);
             pfa::commit();
-            compute(i % STAGES);
+            compute(i % S);
         }
         pfa::wait<0>();
 
         mm_epilogue<BN, true, EPI, NT>(
             a, pf_mm_smem, sm.a_row, sm.col_g, acc, w, out_ptr, ldo,
+            moe, rb, row_base, row_off, n_rows, col0, n_col, ff
+        );
+        if constexpr (!PERSIST) break;
+        __syncthreads();
+    }
+}
+
+template <uint32_t BN, int EPI, bool PERSIST = false, bool SPLIT_X = true>
+__global__ void __launch_bounds__(threads_for<BN>(), (!SPLIT_X && BN == 128u) ? 2 : 1) mm_kernel_bf16(const Ink2PfMmArgs a) {
+    constexpr uint32_t THREADS = threads_for<BN>();
+    constexpr uint32_t WARPS_N = THREADS / 128u;
+    constexpr uint32_t WN = BN / WARPS_N;
+    constexpr uint32_t NT = WN / 8u;
+    static_assert(NT >= 2u && (NT % 2u) == 0u, "warp tiling");
+    constexpr bool SITU = EPI == static_cast<int>(INK2PF_EPI_SITU);
+
+    LOOPY_PDL_ENTRY();
+    extern __shared__ __align__(16) uint8_t pf_mm_smem[];
+    __shared__ uint32_t pf_mm_task;
+    SmemBf16<BN, SPLIT_X>& sm = *reinterpret_cast<SmemBf16<BN, SPLIT_X>*>(pf_mm_smem);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wm = warp & 3u;
+    const uint32_t wn = warp >> 2;
+
+    const bool moe = a.plan != 0u;
+    const uint32_t ff = a.rows_per_expert / 2u;
+    const uint32_t rblocks = SITU ? ff / INK2PF_SITU_ROWS : (a.rows_per_expert + BM - 1u) / BM;
+    const Ink2PfPlan* pl = moe ? pf_p<const Ink2PfPlan>(a.plan) : nullptr;
+    const uint32_t total_tasks = PERSIST ? loopy_ld_act(&pl->n_tiles[0]) * rblocks : 1u;
+    const bool direct_col = a.gather == 0u;
+
+    while (true) {
+        uint32_t rb, row_off, col0, n_col, row_base, n_rows, ldo;
+        Ink2PfMat w;
+        uint64_t out_ptr;
+        if (!mm_pick_task<BN, PERSIST, SITU>(a, pl, moe, ff, rblocks, total_tasks, pf_mm_task,
+                rb, row_off, col0, n_col, row_base, n_rows, w, out_ptr, ldo)) {
+            if constexpr (PERSIST) break;
+            return;
+        }
+        const uint32_t K = w.n_cols;
+
+        if (tid < BM) {
+            uint32_t row;
+            bool ok;
+            if constexpr (SITU) {
+                row = tid < INK2PF_SITU_ROWS ? rb * INK2PF_SITU_ROWS + tid : ff + rb * INK2PF_SITU_ROWS + (tid - INK2PF_SITU_ROWS);
+                ok = true;
+            } else {
+                row = rb * BM + tid;
+                ok = row < n_rows;
+            }
+            sm.a_row[tid] = ok ? row_base + row : NONE;
+        }
+        if (!direct_col && tid < BN) {
+            uint32_t row = NONE;
+            if (tid < n_col) {
+                row = loopy_ld_act(&pf_p<const uint32_t>(a.gather)[col0 + tid]);
+            }
+            sm.col_row[tid] = row;
+        }
+        __syncthreads();
+
+        const __nv_bfloat16* wq = pf_p<const __nv_bfloat16>(w.qs);
+        const __nv_bfloat16* xb0 = pf_p<const __nv_bfloat16>(a.act.q);
+        const __nv_bfloat16* xb1 = pf_p<const __nv_bfloat16>(a.act.q2);
+
+        auto load = [&](uint32_t st, uint32_t kt) {
+            const uint32_t k0 = kt * BK_BF16;
+            constexpr uint32_t CH = 4u; // 32 bf16 / 8 bf16 per cp16
+#pragma unroll
+            for (uint32_t it = 0u; it < (BM * CH) / THREADS; ++it) {
+                const uint32_t c = tid + it * THREADS;
+                const uint32_t r = c >> 2;
+                const uint32_t part = c & 3u;
+                const uint32_t wr = sm.a_row[r];
+                const bool ok = wr != NONE;
+                const __nv_bfloat16* src = ok ? wq + static_cast<size_t>(wr) * K + k0 + part * 8u : wq;
+                pfa::cp16(&sm.a[st][r][(part ^ ((r >> 1) & 3u)) * 8u], src, ok);
+            }
+#pragma unroll
+            for (uint32_t p = 0u; p < (SPLIT_X ? 2u : 1u); ++p) {
+                const __nv_bfloat16* xb = (p == 0u) ? xb0 : xb1;
+#pragma unroll
+                for (uint32_t it = 0u; it < (BN * CH + THREADS - 1u) / THREADS; ++it) {
+                    const uint32_t c = tid + it * THREADS;
+                    if ((BN * CH) % THREADS == 0u || c < BN * CH) {
+                        const uint32_t r = c >> 2;
+                        const uint32_t part = c & 3u;
+                        const uint32_t row = direct_col ? (r < n_col ? col0 + r : NONE) : sm.col_row[r];
+                        const bool ok = row != NONE;
+                        const __nv_bfloat16* src = ok ? xb + static_cast<size_t>(row) * K + k0 + part * 8u : xb;
+                        pfa::cp16(&sm.b[st][p][r][(part ^ ((r >> 1) & 3u)) * 8u], src, ok);
+                    }
+                }
+            }
+        };
+
+        float acc[2][NT][4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+            for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) acc[i][j][e] = 0.0f;
+            }
+        }
+
+        const uint32_t KT = K / BK_BF16;
+        uint32_t kt0 = 0u;
+        uint32_t kt1 = KT;
+        if (!moe && gridDim.z > 1u) {
+            const uint32_t per = (KT + gridDim.z - 1u) / gridDim.z;
+            kt0 = min(KT, blockIdx.z * per);
+            kt1 = min(KT, kt0 + per);
+        }
+        const uint32_t nk = kt1 - kt0;
+
+        auto compute = [&](uint32_t st) {
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 2u; ++ks) {
+                uint32_t af[2][4];
+#pragma unroll
+                for (uint32_t i = 0u; i < 2u; ++i) {
+                    const uint32_t ra = wm * 32u + i * 16u;
+                    const uint32_t r = ra + (lane & 15u);
+                    const uint32_t ch = (ks * 2u + (lane >> 4)) ^ ((r >> 1) & 3u);
+                    pfa::ldsm4(af[i][0], af[i][1], af[i][2], af[i][3], &sm.a[st][r][ch * 8u]);
+                }
+                uint32_t bh[NT][2];
+                uint32_t bl[NT][2];
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; j += 2u) {
+                    const uint32_t col = wn * WN + j * 8u + (lane >> 4) * 8u + (lane & 7u);
+                    const uint32_t ch = (ks * 2u + ((lane >> 3) & 1u)) ^ ((col >> 1) & 3u);
+                    pfa::ldsm4(bh[j][0], bh[j][1], bh[j + 1u][0], bh[j + 1u][1], &sm.b[st][0][col][ch * 8u]);
+                    if constexpr (SPLIT_X) {
+                        pfa::ldsm4(bl[j][0], bl[j][1], bl[j + 1u][0], bl[j + 1u][1], &sm.b[st][1][col][ch * 8u]);
+                    }
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+#pragma unroll
+                    for (uint32_t i = 0u; i < 2u; ++i) {
+                        pfa::hmma_bf16(acc[i][j], af[i], bh[j][0], bh[j][1]);
+                        if constexpr (SPLIT_X) {
+                            pfa::hmma_bf16(acc[i][j], af[i], bl[j][0], bl[j][1]);
+                        }
+                    }
+                }
+            }
+        };
+
+#pragma unroll
+        for (uint32_t s = 0u; s < STAGES_BF16 - 1u; ++s) {
+            if (s < nk) load(s, kt0 + s);
+            pfa::commit();
+        }
+        for (uint32_t i = 0u; i < nk; ++i) {
+            pfa::wait<STAGES_BF16 - 2>();
+            __syncthreads();
+            const uint32_t nx = i + STAGES_BF16 - 1u;
+            if (nx < nk) load(nx % STAGES_BF16, kt0 + nx);
+            pfa::commit();
+            compute(i % STAGES_BF16);
+        }
+        pfa::wait<0>();
+
+        mm_epilogue<BN, false, EPI, NT>(
+            a, pf_mm_smem, sm.a_row, nullptr, acc, w, out_ptr, ldo,
             moe, rb, row_base, row_off, n_rows, col0, n_col, ff
         );
         if constexpr (!PERSIST) break;
@@ -1231,10 +1532,10 @@ constexpr uint32_t LDR = BK + 8u; // [m][k] or [n][k] rows, 80 bytes
 constexpr uint32_t LDT = BM + 8u; // [k][m] rows, 144 bytes
 constexpr uint32_t A_ELEMS = (BM * LDR > BK * LDT) ? BM * LDR : BK * LDT;
 
-template <bool DUAL, bool F32W, bool SPLIT_X>
+template <bool DUAL, bool F32W, bool SPLIT_X, uint32_t BN_T = BN>
 struct Smem {
     __nv_bfloat16 a[STAGES][DUAL ? 2 : 1][F32W ? 2 : 1][A_ELEMS]; // [matrix][hi, lo]
-    __nv_bfloat16 x[STAGES][SPLIT_X ? 2 : 1][BN * LDR];            // [hi, lo]
+    __nv_bfloat16 x[STAGES][SPLIT_X ? 2 : 1][BN_T * LDR];          // [hi, lo]
 };
 
 __device__ __forceinline__ void split_bf16(float v, __nv_bfloat16& hi, __nv_bfloat16& lo) {
@@ -1242,17 +1543,22 @@ __device__ __forceinline__ void split_bf16(float v, __nv_bfloat16& hi, __nv_bflo
     lo = __float2bfloat16_rn(__fsub_rn(v, __bfloat162float(hi)));
 }
 
-template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X>
+template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X, uint32_t BN_T = BN>
 __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_split, uint32_t n_splits) {
+    static_assert(BN_T == 16u || BN_T == 32u || BN_T == 64u, "BN_T");
     constexpr bool DUAL = EPI == INK2PF_BEPI_CTRL;
     constexpr uint32_t NMAT = DUAL ? 2u : 1u;
+    constexpr uint32_t WARPS_N = (BN_T == 64u) ? 2u : 1u;
+    constexpr uint32_t WARPS_M = 4u / WARPS_N;
+    constexpr uint32_t MI = 4u / WARPS_M;
+    constexpr uint32_t NJ = (BN_T / WARPS_N) / 8u;
     extern __shared__ __align__(16) uint8_t pf_bg_smem[];
-    Smem<DUAL, F32W, SPLIT_X>& sm = *reinterpret_cast<Smem<DUAL, F32W, SPLIT_X>*>(pf_bg_smem);
+    Smem<DUAL, F32W, SPLIT_X, BN_T>& sm = *reinterpret_cast<Smem<DUAL, F32W, SPLIT_X, BN_T>*>(pf_bg_smem);
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const uint32_t wm = warp & 1u;
-    const uint32_t wn = warp >> 1;
+    const uint32_t wm = (WARPS_N == 1u) ? warp : (warp & 1u);
+    const uint32_t wn = (WARPS_N == 1u) ? 0u : (warp >> 1);
     const uint32_t g = lane >> 2;
     const uint32_t tig = lane & 3u;
     const uint32_t M = a.m;
@@ -1260,7 +1566,7 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
     const uint32_t N = a.n_tok;
     const uint32_t LDX = a.ldx != 0u ? a.ldx : K;
     const uint32_t m0 = blockIdx.x * BM;
-    const uint32_t n0 = blockIdx.y * BN;
+    const uint32_t n0 = blockIdx.y * BN_T;
     const uint64_t wsrc[2] = {a.w.qs, a.w2.qs};
 
     auto load = [&](uint32_t st, uint32_t kt) {
@@ -1319,28 +1625,32 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
             }
         }
         const __nv_bfloat16* xp[2] = {pf_p<const __nv_bfloat16>(a.x_hi), pf_p<const __nv_bfloat16>(a.x_lo)};
-        constexpr uint32_t NX_IT = SPLIT_X ? 4u : 2u;
+        constexpr uint32_t X_CHUNKS = BN_T * 4u;
+        constexpr uint32_t TOTAL_X = (SPLIT_X ? 2u : 1u) * X_CHUNKS;
+        constexpr uint32_t NX_IT = (TOTAL_X + THREADS - 1u) / THREADS;
 #pragma unroll
         for (uint32_t it = 0u; it < NX_IT; ++it) {
             const uint32_t c = tid + it * THREADS;
-            const uint32_t p = SPLIT_X ? (c >> 8) : 0u;
-            const uint32_t cc = c & 255u;
-            const uint32_t r = cc >> 2;
-            const uint32_t part = cc & 3u;
-            const uint32_t n = n0 + r;
-            const bool ok = n < N && k0 + part * 8u < LDX;
-            const __nv_bfloat16* src = ok ? xp[p] + static_cast<size_t>(n) * LDX + k0 + part * 8u : xp[p];
-            pfa::cp16(&sm.x[st][p][r * LDR + part * 8u], src, ok);
+            if ((TOTAL_X % THREADS) == 0u || c < TOTAL_X) {
+                const uint32_t p = SPLIT_X ? (c / X_CHUNKS) : 0u;
+                const uint32_t cc = c % X_CHUNKS;
+                const uint32_t r = cc >> 2;
+                const uint32_t part = cc & 3u;
+                const uint32_t n = n0 + r;
+                const bool ok = n < N && k0 + part * 8u < LDX;
+                const __nv_bfloat16* src = ok ? xp[p] + static_cast<size_t>(n) * LDX + k0 + part * 8u : xp[p];
+                pfa::cp16(&sm.x[st][p][r * LDR + part * 8u], src, ok);
+            }
         }
     };
 
-    float acc[NMAT][2][4][4];
+    float acc[NMAT][MI][NJ][4];
 #pragma unroll
     for (uint32_t mat = 0u; mat < NMAT; ++mat) {
 #pragma unroll
-        for (uint32_t i = 0u; i < 2u; ++i) {
+        for (uint32_t i = 0u; i < MI; ++i) {
 #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
+            for (uint32_t j = 0u; j < NJ; ++j) {
 #pragma unroll
                 for (uint32_t e = 0u; e < 4u; ++e) acc[mat][i][j][e] = 0.0f;
             }
@@ -1360,11 +1670,11 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
     auto compute = [&](uint32_t st) {
 #pragma unroll
         for (uint32_t kk = 0u; kk < BK; kk += 16u) {
-            uint32_t bh[4][2];
-            uint32_t bl[4][2];
+            uint32_t bh[NJ][2];
+            uint32_t bl[NJ][2];
 #pragma unroll
-            for (uint32_t j = 0u; j < 4u; j += 2u) {
-                const uint32_t n = wn * 32u + j * 8u + (lane & 7u) + (lane >> 4) * 8u;
+            for (uint32_t j = 0u; j < NJ; j += 2u) {
+                const uint32_t n = wn * (NJ * 8u) + j * 8u + (lane & 7u) + (lane >> 4) * 8u;
                 const uint32_t k = kk + ((lane >> 3) & 1u) * 8u;
                 pfa::ldsm4(bh[j][0], bh[j][1], bh[j + 1u][0], bh[j + 1u][1], &sm.x[st][0][n * LDR + k]);
                 if constexpr (SPLIT_X) {
@@ -1374,10 +1684,10 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
 #pragma unroll
             for (uint32_t mat = 0u; mat < NMAT; ++mat) {
 #pragma unroll
-                for (uint32_t i = 0u; i < 2u; ++i) {
+                for (uint32_t i = 0u; i < MI; ++i) {
                     uint32_t ah[4];
                     uint32_t al[4];
-                    const uint32_t mb = wm * 32u + i * 16u;
+                    const uint32_t mb = wm * (MI * 16u) + i * 16u;
                     if constexpr (!TRANS) {
                         const uint32_t off = (mb + (lane & 15u)) * LDR + kk + (lane >> 4) * 8u;
                         pfa::ldsm4(ah[0], ah[1], ah[2], ah[3], &sm.a[st][mat][0][off]);
@@ -1389,7 +1699,7 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
                         if constexpr (F32W) pfa::ldsm4t(al[0], al[1], al[2], al[3], &sm.a[st][mat][1][off]);
                     }
 #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
+                    for (uint32_t j = 0u; j < NJ; ++j) {
                         pfa::hmma_bf16(acc[mat][i][j], ah, bh[j][0], bh[j][1]);
                         if constexpr (SPLIT_X) {
                             pfa::hmma_bf16(acc[mat][i][j], ah, bl[j][0], bl[j][1]);
@@ -1415,17 +1725,17 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
     const float* rs0 = pf_p<const float>(a.w.row_scale);
     const float* rs1 = pf_p<const float>(a.w2.row_scale);
 #pragma unroll
-    for (uint32_t i = 0u; i < 2u; ++i) {
+    for (uint32_t i = 0u; i < MI; ++i) {
 #pragma unroll
         for (uint32_t h = 0u; h < 2u; ++h) {
-            const uint32_t m = m0 + wm * 32u + i * 16u + g + 8u * h;
+            const uint32_t m = m0 + wm * (MI * 16u) + i * 16u + g + 8u * h;
             if (m >= M) continue;
             const float r0 = rs0 != nullptr ? pf_ldw(&rs0[m]) : 1.0f;
 #pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
+            for (uint32_t j = 0u; j < NJ; ++j) {
 #pragma unroll
                 for (uint32_t e = 0u; e < 2u; ++e) {
-                    const uint32_t n = n0 + wn * 32u + j * 8u + tig * 2u + e;
+                    const uint32_t n = n0 + wn * (NJ * 8u) + j * 8u + tig * 2u + e;
                     if (n >= N) continue;
                     const float v = acc[0][i][j][2u * h + e];
                     const size_t o = static_cast<size_t>(n) * M + m;
@@ -1454,12 +1764,12 @@ __device__ __forceinline__ void bgemm_body(const Ink2PfBgemmArgs& a, uint32_t z_
     }
 }
 
-template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X = true>
+template <bool TRANS, bool F32W, uint32_t EPI, bool SPLIT_X = true, uint32_t BN_T = BN>
 __global__ void __launch_bounds__(THREADS) bgemm_kernel(const Ink2PfBgemmArgs a) {
     LOOPY_PDL_ENTRY();
     const uint32_t z = (EPI == INK2PF_BEPI_CTRL) ? 0u : blockIdx.z;
     const uint32_t nz = (EPI == INK2PF_BEPI_CTRL) ? 1u : gridDim.z;
-    bgemm_body<TRANS, F32W, EPI, SPLIT_X>(a, z, nz);
+    bgemm_body<TRANS, F32W, EPI, SPLIT_X, BN_T>(a, z, nz);
 }
 
 __device__ __forceinline__ Ink2PfBgemmArgs ctrl_down_args(const Ink2PfCtrlBatchArgs& b, uint32_t c, uint32_t splits) {
@@ -1485,16 +1795,16 @@ __device__ __forceinline__ Ink2PfBgemmArgs ctrl_down_args(const Ink2PfCtrlBatchA
     return a;
 }
 
-template <bool F32W, bool SPLIT_X>
+template <bool F32W, bool SPLIT_X, uint32_t BN_T = BN>
 __global__ void __launch_bounds__(THREADS) bgemm_batch_down_kernel(const Ink2PfCtrlBatchArgs b, uint32_t splits) {
     LOOPY_PDL_ENTRY();
     const uint32_t split_idx = blockIdx.z / b.n_ctrl;
     const uint32_t c = blockIdx.z - split_idx * b.n_ctrl;
     const Ink2PfBgemmArgs a = ctrl_down_args(b, c, splits);
-    bgemm_body<false, F32W, INK2PF_BEPI_SPLIT, SPLIT_X>(a, split_idx, splits);
+    bgemm_body<false, F32W, INK2PF_BEPI_SPLIT, SPLIT_X, BN_T>(a, split_idx, splits);
 }
 
-template <bool F32W, bool SPLIT_X>
+template <bool F32W, bool SPLIT_X, uint32_t BN_T = BN>
 __global__ void __launch_bounds__(THREADS) bgemm_batch_apply_kernel(const Ink2PfCtrlBatchArgs b) {
     LOOPY_PDL_ENTRY();
     const uint32_t c = blockIdx.z;
@@ -1515,7 +1825,7 @@ __global__ void __launch_bounds__(THREADS) bgemm_batch_apply_kernel(const Ink2Pf
     a.epi = INK2PF_BEPI_CTRL;
     a.sm_count = b.sm_count;
     a.ldx = b.ldx;
-    bgemm_body<true, F32W, INK2PF_BEPI_CTRL, SPLIT_X>(a, 0u, 1u);
+    bgemm_body<true, F32W, INK2PF_BEPI_CTRL, SPLIT_X, BN_T>(a, 0u, 1u);
 }
 
 // Sums split-K partials in split order, then the STORE or SPLIT epilogue.
