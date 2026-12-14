@@ -9,21 +9,25 @@ Self-hosted LLM inference engine in Rust, CUDA, and Apple Silicon Metal. Runs GG
 
 ## Supported models and benchmark gains
 
-Every GGUF row compares `loopy` with `llama.cpp` on the same file, with speculative decoding where the row names it. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier. The Ollama figure comes from a separate run 2 days before the `loopy` one. The MLX row compares the custom Metal MLX runner at 6-bit attention with stock `mlx_lm` at 8-bit attention. Full tables, dates and parity checks live in [Benchmarks](#benchmarks).
+All throughput values are in `tok/s`. Every GGUF row compares `loopy` with `llama.cpp` on the same file, using speculative decoding where noted. On the RTX 5090 and the M1 Max the two engines ran in interleaved rounds. On the Mac mini M4 Pro, `loopy` ran 5 rounds against one stored `llama.cpp` run made earlier. Full tables, dates, parity checks, and Ollama comparisons live in [Benchmarks](#benchmarks).
 
-| Model | Quant | Hardware | Single-user decode | Prefill | Concurrent batch |
-| --- | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | `Q4_K_M` | RTX 5090, CUDA | `504.6 tok/s` MTP, `2.51x` vs llama.cpp, `2.47x` vs Ollama | `14,720 tok/s` `pp2048`, `2.12x` | `1,373 tok/s` B=16, `2.72x` |
-| Qwen4-35B-A3B | `IQ2_XS` | Mac mini M4 Pro, Metal | `73.8 tok/s` MTP, `1.63x` | `566.6 tok/s` `pp512`, `1.80x` | `118.6 tok/s` B=8, `1.50x`; `120.9 tok/s` B=16 |
-| Inkling 2 Mini | `NVFP4` | RTX 5090, CUDA | `246.7 tok/s` DSpark, `1.95x` against llama.cpp plain decode; `257.3 tok/s` with `--repack all`, separate run | `17,590 tok/s` `pp2048`, `2.60x` | `927.6 tok/s` B=16, `2.76x`; `3,223.7 tok/s` B=64 and `6,405.8 tok/s` B=128 `synthetic64`, separate runs |
-| Inkling 2 Mini | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `39.8 tok/s` DSpark, `2.82x` | `350.3 tok/s` `pp512`, `1.35x` | `75.9 tok/s` B=8; `87.3 tok/s` B=16 |
-| Inkling 2 Mini Base | `3-bit` MLX | Mac mini M4 Pro, Metal + MLX | `58.1 tok/s` plain, `2.83x`; `60.2` to `102.8 tok/s` DSpark, `2.96x` to `5.00x` against stock plain decode | `363.6 tok/s` `pp512`, `1.28x` | `136.6 tok/s` B=8; `149.1 tok/s` B=16; no stock batch run |
-| Gemma 4 26B-A4B | `Q4_0` | RTX 5090, CUDA | `368.1 tok/s` `tg128`, `1.17x`; `362.7 tok/s` auto mean | `10,322 tok/s` `pp2048`, `0.66x` | `1,217 tok/s` B=16, `2.05x` |
-| Gemma 4 26B-A4B | `Q4_0` | Apple M1 Max, Metal | `81.1 tok/s` `tg128`, `1.16x`, `0.55 GB` host RSS; the `Q2_K` file runs `59.8 tok/s`, `0.93x` | `506.7 tok/s` `pp2048`, `0.65x` | `147.9 tok/s` B=8 decode only, `1.58x`; end to end `52.7` against `73.8 tok/s`, `0.71x` |
-| Gemma 4 26B-A4B | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `82.8 tok/s` MTP, `1.36x`; `64.7 tok/s` `tg128`, `1.16x` | `711.2 tok/s` `pp512`, `1.06x` | n/a |
-| Gemma 4 31B | `UD-IQ3_XXS` | Mac mini M4 Pro, Metal | `22.9 tok/s` MTP, `1.22x`; `13.3 tok/s` `tg128`, `1.31x` | `95.0 tok/s` `pp512`, `1.09x` | n/a |
+| Model | Hardware | Decode, tok/s | vs llama.cpp | Prefill, tok/s | vs llama.cpp | Batch, tok/s | vs llama.cpp |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B `Q4_K_M` | RTX 5090, CUDA | 504.6 MTP | **2.51x** | 14,720 pp2048 | **2.12x** | 1,373 B=16 | **2.72x** |
+| Qwen4-35B-A3B `IQ2_XS` | M4 Pro, Metal | 73.8 MTP | **1.63x** | 566.6 pp512 | **1.80x** | 118.6 B=8 | **1.50x**¹ |
+| Inkling 2 Mini `NVFP4` | RTX 5090, CUDA | 246.7 DSpark | **1.95x**² | 17,590 pp2048 | **2.60x** | 927.6 B=16 | **2.76x**² |
+| Inkling 2 Mini `UD-IQ3_XXS` | M4 Pro, Metal | 39.8 DSpark | **2.82x** | 350.3 pp512 | **1.35x** | 75.9 B=8 | n/a³ |
+| Inkling 2 Mini Base `3-bit`⁴ | M4 Pro, MLX | 58.1 plain | **2.83x**⁴ | 363.6 pp512 | **1.28x**⁴ | 136.6 B=8 | n/a⁴ |
+| Gemma 4 26B-A4B `Q4_0` | RTX 5090, CUDA | 368.1 tg128 | **1.17x** | 10,322 pp2048 | 0.66x | 1,217 B=16 | **2.05x** |
+| Gemma 4 26B-A4B `Q4_0`⁵ | M1 Max, Metal | 81.1 tg128 | **1.16x** | 506.7 pp2048 | 0.65x | 147.9 B=8 | **1.58x**⁵ |
+| Gemma 4 26B-A4B `UD-IQ3_XXS` | M4 Pro, Metal | 82.8 MTP | **1.36x** | 711.2 pp512 | **1.06x** | n/a | n/a |
+| Gemma 4 31B `UD-IQ3_XXS` | M4 Pro, Metal | 22.9 MTP | **1.22x** | 95.0 pp512 | **1.09x** | n/a | n/a |
 
-Rows marked "separate run" come from standalone runs on 2026-12-13 whose raw output is not in the repo. The MLX fast-runner numbers exist only as text in [scripts/inkling2_base_mlx/README.md](scripts/inkling2_base_mlx/README.md).
+1. Qwen4-35B-A3B `IQ2_XS` on the Mac mini M4 Pro also reaches `120.9 tok/s` at B=16, where `llama.cpp` swaps at `3.6 tok/s`.
+2. Inkling 2 Mini `NVFP4` DSpark compares against `llama.cpp` plain decode because `llama.cpp` ran with no drafter; plain `loopy` decode is `206.7 tok/s`, `1.64x`. Separate runs on 2026-12-13 whose raw output is not in the repo reached `257.3 tok/s` with `--repack all`, `2.04x`. Separate batch runs reached `3,223.7 tok/s` at B=64 and `6,405.8 tok/s` at B=128 `synthetic64`, where `llama.cpp` OOMs.
+3. Inkling 2 Mini `UD-IQ3_XXS` reaches `87.3 tok/s` at B=16; `llama.cpp` swaps at B=8, `2.4 tok/s`, and was not run at B=16.
+4. The MLX row compares the custom Metal MLX runner at 6-bit attention against stock `mlx_lm` at 8-bit attention, not `llama.cpp`. DSpark reaches `60.2` to `102.8 tok/s`, `2.96x` to `5.00x` against stock plain decode, and B=16 reaches `149.1 tok/s` with no stock batch run. Fast-runner numbers exist only as text in [scripts/inkling2_base_mlx/README.md](scripts/inkling2_base_mlx/README.md).
+5. Gemma 4 26B-A4B `Q4_0` on Apple M1 Max uses `0.55 GB` peak host RSS vs `10.78 GB` for `llama.cpp`. Its B=8 figure is decode-only; end-to-end B=8 is `52.7` against `73.8 tok/s`, `0.71x`. The `Q2_K` file on M1 Max runs `59.8 tok/s` on `tg128`, `0.93x`.
 
 `loopy` also supports Gemma 4 Dense, Gemma 4 Edge E2B and E4B, and Gemma 3.
 
