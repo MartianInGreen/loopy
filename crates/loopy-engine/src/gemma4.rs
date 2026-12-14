@@ -1023,7 +1023,7 @@ pub(crate) fn encode_lm_head_greedy(
     // (a verify window), then the argmax over the logits. On an M4 Pro the Q3_K head of Gemma 4
     // 31B takes 3.7 ms for one token and 6.3 ms for seven this way, against 6.1 and 12.4 ms on
     // `lm_head_argmax`.
-    if n_tok <= MOE_MAX_VERIFY_TOKENS && scratch.q4q_half.is_some() && Qwen4QuantKernels::supports(lm_w.qtype) && d % 256 == 0 {
+    if n_tok <= MOE_MAX_VERIFY_TOKENS && scratch.q4q_half.is_some() && Qwen4QuantKernels::supports(lm_w.qtype) && d.is_multiple_of(256) {
         if let Some(logits) = scratch.logits.as_ref().filter(|b| b.len() >= n_tok * vocab * 4) {
             let mat = Q4Mat {
                 w: lm_w.view.clone(),
@@ -2080,8 +2080,7 @@ pub(crate) fn encode_embed_and_layers(
             )));
         }
 
-        if !profiling && lw.moe.is_some() {
-            let moe = lw.moe.as_ref().expect("moe checked");
+        if let Some(moe) = lw.moe.as_ref().filter(|_| !profiling) {
             let pfn1 = lw.post_ffw_norm_1.as_ref().expect("post_ffw_norm_1 checked");
 
             encode_linear(
@@ -3309,7 +3308,7 @@ fn q4q_mat(w: &QuantWeight, out: &BufferView, rows: u32, cols: u32) -> Q4Mat {
 fn mmh_window_ok(q: &Qwen4QuantKernels, mut types: impl Iterator<Item = QuantType>, cols: u32, n_tok: u32, h: &BufferView) -> bool {
     q.half_prefill
         && n_tok >= Q4Q_MMH_MIN_TOK
-        && cols % 8 == 0
+        && cols.is_multiple_of(8)
         && types.all(|ty| Qwen4QuantKernels::mmh_supports(ty) && Qwen4QuantKernels::mmh_cols_ok(ty, cols, Q4Q_MMH_TILE.1))
         && Qwen4QuantKernels::mmh_halves(cols, n_tok) * 2 <= h.len
 }

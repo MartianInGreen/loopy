@@ -247,7 +247,7 @@ impl Inkling2Config {
         if self.n_phys_layers == 0 || self.hidden_size == 0 || self.head_dim == 0 {
             return bad("inkling2: zero layer count, hidden size or head dim".into());
         }
-        if self.n_kv_heads == 0 || self.n_heads % self.n_kv_heads != 0 {
+        if self.n_kv_heads == 0 || !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return bad(format!(
                 "inkling2: head_count {} must be a multiple of head_count_kv {}",
                 self.n_heads, self.n_kv_heads
@@ -300,8 +300,8 @@ impl Inkling2Config {
                 || self.loop_start == 0
                 || self.loop_start >= self.loop_end
                 || self.loop_end > self.n_phys_layers
-                || self.loop_start % b != 0
-                || self.loop_end % b != 0
+                || !self.loop_start.is_multiple_of(b)
+                || !self.loop_end.is_multiple_of(b)
             {
                 return bad(format!(
                     "inkling2_loop: invalid loop core [{}, {}) with block size {}, {} passes, gate rank {} for {} layers",
@@ -350,7 +350,7 @@ impl Inkling2Config {
                 pass,
                 has_messages: pass > 0,
                 is_swa: cfg.layer_is_swa[phys],
-                starts_block: phys % cfg.attn_res_block_size == 0,
+                starts_block: phys.is_multiple_of(cfg.attn_res_block_size),
                 resets_to_prelude: pass > 0 && phys == cfg.loop_start,
             });
         };

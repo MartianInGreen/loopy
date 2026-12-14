@@ -100,7 +100,7 @@ pub fn nvfp4_sub_to_v2(src: &[u8; 8]) -> [u8; 8] {
 /// Repacks raw GGML NVFP4 blocks (row-major) into the v2 quant plane and the sanitized scale
 /// plane. Rows are contiguous runs of blocks, so the planes come out row-major too.
 pub fn repack_nvfp4_v2(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), LayoutError> {
-    if raw.len() % NVFP4_RAW_BLOCK_BYTES != 0 {
+    if !raw.len().is_multiple_of(NVFP4_RAW_BLOCK_BYTES) {
         return Err(LayoutError::BadLength {
             len: raw.len(),
             block: NVFP4_RAW_BLOCK_BYTES,
@@ -237,7 +237,7 @@ pub fn e2m1_code(v: f32) -> u8 {
 /// Converts even pairs of raw GGML Q8_0 blocks (34 bytes each, 64 elements per pair) to NVFP4
 /// layout v2 (`qs`, `scales`), matching `ink2_q8_to_nvfp4_kernel`.
 pub fn repack_q8_0_to_nvfp4_v2(raw_q8: &[u8]) -> Result<(Vec<u8>, Vec<u8>), LayoutError> {
-    if raw_q8.len() % (2 * Q8_0_RAW_BLOCK_BYTES) != 0 {
+    if !raw_q8.len().is_multiple_of(2 * Q8_0_RAW_BLOCK_BYTES) {
         return Err(LayoutError::BadLength {
             len: raw_q8.len(),
             block: 2 * Q8_0_RAW_BLOCK_BYTES,

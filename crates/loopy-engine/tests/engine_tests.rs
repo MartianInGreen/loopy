@@ -979,13 +979,11 @@ fn test_real_gemma4_26b_parity_and_profile() {
     engine.reset();
     let pre_p = engine.prefill(&prompt_ids, 512, SamplingMode::Greedy).unwrap();
     let mut tok = pre_p.next_token_id;
-    let mut pos = prompt_ids.len();
     engine.clear_profile();
     engine.set_profiling(true);
-    for _ in 0..8 {
+    for pos in prompt_ids.len()..prompt_ids.len() + 8 {
         let out = engine.forward_window(&[tok], pos, SamplingMode::Greedy).unwrap();
         tok = out.token_ids[0];
-        pos += 1;
     }
     println!("\n=== Decode-Only Profile (Off, 8 tokens, n_tok=1) ===\n{}", engine.profile().format_table());
 

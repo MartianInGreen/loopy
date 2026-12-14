@@ -93,7 +93,7 @@ fn prefill_vs_seq_all_tokens() {
             .collect();
         per.sort_by(|x, y| y.0.total_cmp(&x.0));
         let (all, _) = rel_diff(&rb, &ra);
-        println!("layers {nl}: all rel {all:.3e}; worst tokens {:?}", &per[..6].iter().map(|(r, t)| format!("{t}:{r:.2e}")).collect::<Vec<_>>());
+        println!("layers {nl}: all rel {all:.3e}; worst tokens {:?}", per[..6].iter().map(|(r, t)| format!("{t}:{r:.2e}")).collect::<Vec<_>>());
     }
 }
 

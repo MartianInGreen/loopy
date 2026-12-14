@@ -208,7 +208,7 @@ pub fn fp4_situ_scale(beta: f32, lb: f32) -> Option<f32> {
 /// Encodes rows of `width` values with one or two FP4 terms. `g[r]` is the global scale of row
 /// `r`, or `None` to compute it like the prep kernel.
 pub fn quantize_fp4_rows(x: &[f32], width: usize, terms: usize, g: Option<f32>) -> Fp4Rows {
-    assert!(width % 16 == 0 && x.len() % width == 0 && (1..=2).contains(&terms));
+    assert!(width.is_multiple_of(16) && x.len().is_multiple_of(width) && (1..=2).contains(&terms));
     let n = x.len() / width;
     let mut out = Fp4Rows {
         q: vec![0; n * width / 2],

@@ -311,7 +311,7 @@ fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: 
         && n_tok <= INK2_DOWN_X4_MAX_TOK
         && matches!(ty, QuantType::NVFP4 | QuantType::IQ4NL)
         && moe_ks(d, ff, ty, top_k) == 1
-        && ff % 64 == 0
+        && ff.is_multiple_of(64)
 }
 
 /// Gemma 4 expert down on raw IQ4_NL rows takes the same 4-lane kernel, for every grouped window:
@@ -321,7 +321,7 @@ fn moe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, packed: bool, n_tok: 
 fn gmoe_down_x4(d: u32, ff: u32, ty: QuantType, top_k: u32, n_tok: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("LOOPY_GEMMA4_DOWN_X4").map_or(true, |v| v != "0"));
-    on && n_tok as usize <= INK2_MOE_PLAN_MAX_TOK && ty == QuantType::IQ4NL && moe_ks(d, ff, ty, top_k) == 1 && ff % 64 == 0
+    on && n_tok as usize <= INK2_MOE_PLAN_MAX_TOK && ty == QuantType::IQ4NL && moe_ks(d, ff, ty, top_k) == 1 && ff.is_multiple_of(64)
 }
 
 /// Row threadgroups of the decode MoE down kernel `moe_down` picks.

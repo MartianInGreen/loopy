@@ -283,8 +283,8 @@ impl QsaLayerCache {
         self.k_cache.truncate(keep);
         self.v_cache.truncate(keep);
         self.indexer_k_raw.truncate(keep);
-        if self.compress_ratio > 0 {
-            self.indexer_k_pool.truncate(keep / self.compress_ratio);
+        if let Some(n_keep) = keep.checked_div(self.compress_ratio) {
+            self.indexer_k_pool.truncate(n_keep);
         } else {
             self.indexer_k_pool.clear();
         }
@@ -1363,8 +1363,7 @@ impl CpuQwen4Model {
 
                 let idx_scale = 1.0f32 / (idx_hd as f32).sqrt();
                 let mut block_scores: Vec<(usize, f32)> = Vec::with_capacity(n_complete);
-                for b in 0..n_complete {
-                    let kp = &cache.indexer_k_pool[b];
+                for (b, kp) in cache.indexer_k_pool.iter().enumerate().take(n_complete) {
                     let mut sum_relu = 0.0f32;
                     for ih in 0..idx_nh {
                         let qh = &q_idx[ih * idx_hd..(ih + 1) * idx_hd];

@@ -86,7 +86,7 @@ pub fn is_file_backed_mmap(slice: &[u8]) -> bool {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let ps = page_size();
-        (slice.as_ptr() as usize) % ps == 0 && slice.len() >= 16 * 1024 * 1024
+        (slice.as_ptr() as usize).is_multiple_of(ps) && slice.len() >= 16 * 1024 * 1024
     }
     #[cfg(not(unix))]
     {

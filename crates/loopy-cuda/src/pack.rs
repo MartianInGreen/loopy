@@ -129,7 +129,7 @@ pub fn pack_q4_0_matrix_to_cuda(
     let total_blocks = n_rows * n_blocks;
     let mut qs_words = Vec::with_capacity(total_blocks * 4);
     let mut scales_bits = Vec::with_capacity(total_blocks);
-    for blk in raw_gguf.chunks_exact(18) {
+    for blk in raw_gguf.as_chunks::<18>().0 {
         let (d, w) = pack_q4_0_block_to_cuda(blk);
         scales_bits.push(d);
         qs_words.extend_from_slice(&w);
@@ -168,7 +168,7 @@ pub fn pack_q6_k_matrix_to_cuda(
     let mut scales = Vec::with_capacity(total_blocks * CUDA_Q6K_SCALES_BYTES);
     let mut d_bits = Vec::with_capacity(total_blocks);
 
-    for blk in raw_gguf.chunks_exact(210) {
+    for blk in raw_gguf.as_chunks::<210>().0 {
         ql.extend_from_slice(&blk[0..128]);
         qh.extend_from_slice(&blk[128..192]);
         scales.extend_from_slice(&blk[192..208]);
@@ -298,7 +298,7 @@ mod tests {
             let n_blocks = cols / 32;
             let mut raw = vec![0u8; rows * n_blocks * 18];
 
-            for (bi, blk) in raw.chunks_exact_mut(18).enumerate() {
+            for (bi, blk) in raw.as_chunks_mut::<18>().0.iter_mut().enumerate() {
                 let d_val = match bi % 5 {
                     0 => 0.0f32,
                     1 => -0.03125f32,
@@ -363,7 +363,7 @@ mod tests {
         let mut raw = vec![0u8; rows * n_blocks * 210];
         let mut rng = 0xCAFE_BABE_DEAD_BEEFu64;
 
-        for (bi, blk) in raw.chunks_exact_mut(210).enumerate() {
+        for (bi, blk) in raw.as_chunks_mut::<210>().0.iter_mut().enumerate() {
             for byte in &mut blk[0..208] {
                 *byte = (lcg_next(&mut rng) >> 56) as u8;
             }
@@ -410,7 +410,7 @@ mod tests {
         let mut raw_q8 = vec![0u8; n_blocks * 34];
         let mut rng = 0x5555_AAAA_1111_9999u64;
 
-        for blk in raw_q8.chunks_exact_mut(34) {
+        for blk in raw_q8.as_chunks_mut::<34>().0 {
             let d = 0.015f32;
             blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
             for j in 0..32 {

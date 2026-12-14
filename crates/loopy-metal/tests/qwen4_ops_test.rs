@@ -134,7 +134,7 @@ fn tensor_f32(g: &GgufFile, name: &str) -> Vec<f32> {
 fn tensor_u16(g: &GgufFile, name: &str) -> Vec<u16> {
     let info = g.require_tensor(name).unwrap();
     assert_eq!(info.ggml_type, GgmlType::BF16, "{name}");
-    g.tensor_data(info).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    g.tensor_data(info).as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
 fn bf16_to_f32(v: u16) -> f32 {
@@ -712,7 +712,7 @@ fn q4_0_table(rng: &mut Lcg, n_rows: usize) -> (Vec<u8>, Vec<u32>) {
         return (table, ids);
     }
     let mut table = vec![0u8; n_rows * row_bytes];
-    for blk in table.chunks_exact_mut(18) {
+    for blk in table.as_chunks_mut::<18>().0 {
         let d = f16::from_f32(rng.unif(-0.05, 0.05));
         blk[0..2].copy_from_slice(&d.to_le_bytes());
         for b in &mut blk[2..] {

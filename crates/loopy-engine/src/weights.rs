@@ -264,7 +264,7 @@ fn route_q6k_to_q4q(layers: &mut [MainLayerWeights]) {
     if !on {
         return;
     }
-    let ok = |w: &QuantWeight| w.qtype == QuantType::Q6K && w.packed_q4.is_none() && w.ne0 % 256 == 0;
+    let ok = |w: &QuantWeight| w.qtype == QuantType::Q6K && w.packed_q4.is_none() && w.ne0.is_multiple_of(256);
     for l in layers {
         let qkv = ok(&l.attn_q) && l.attn_k.as_ref().is_none_or(ok) && l.attn_v.as_ref().is_none_or(ok);
         if qkv {
@@ -1859,7 +1859,7 @@ fn repack_weight_q8_to_q4_0(
     let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_buf.contents_ptr(), q4_bytes) };
 
     if total_blocks < 4096 {
-        for (src_blk, dst_blk) in src_slice.chunks_exact(34).zip(dst_slice.chunks_exact_mut(18)) {
+        for (src_blk, dst_blk) in src_slice.as_chunks::<34>().0.iter().zip(dst_slice.as_chunks_mut::<18>().0.iter_mut()) {
             repack_q8_0_block_to_q4_0(src_blk, dst_blk);
         }
     } else {
@@ -1878,7 +1878,7 @@ fn repack_weight_q8_to_q4_0(
                 dst_rem = d_tail;
                 s.spawn(move || {
                     for (src_blk, dst_blk) in
-                        s_head.chunks_exact(34).zip(d_head.chunks_exact_mut(18))
+                        s_head.as_chunks::<34>().0.iter().zip(d_head.as_chunks_mut::<18>().0.iter_mut())
                     {
                         repack_q8_0_block_to_q4_0(src_blk, dst_blk);
                     }

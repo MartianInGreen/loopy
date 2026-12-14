@@ -788,7 +788,7 @@ impl Inkling2OpsKernels {
         if n_tok == 0 {
             return Ok(());
         }
-        if !Self::row_fused_fits(n_tok, conv.hist_rows, conv.conv_k) || dim % 4 != 0 {
+        if !Self::row_fused_fits(n_tok, conv.hist_rows, conv.conv_k) || !dim.is_multiple_of(4) {
             return Err(MetalError::InvalidParams(format!(
                 "ink2_row_fused: window {n_tok} does not fit hist_rows {} (conv_k {}) or dim {dim} % 4",
                 conv.hist_rows, conv.conv_k

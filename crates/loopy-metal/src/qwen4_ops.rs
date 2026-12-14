@@ -885,7 +885,7 @@ impl Qwen4OpsKernels {
         let conv_ch = 2 * key_dim + value_dim;
         let qkvz_stride = conv_ch + value_dim;
         let t = n_tok as usize;
-        if n_v_heads % n_k_heads != 0 {
+        if !n_v_heads.is_multiple_of(n_k_heads) {
             return Err(invalid(format!("gdn: n_v_heads={n_v_heads} % n_k_heads={n_k_heads} != 0")));
         }
         check_len("gdn", "qkvz", b.qkvz, t * qkvz_stride as usize * 4)?;
@@ -957,7 +957,7 @@ impl Qwen4OpsKernels {
         let conv_ch = 2 * key_dim + value_dim;
         let qkvz_stride = conv_ch + value_dim;
         let t = n_tok as usize;
-        if n_v_heads % n_k_heads != 0 {
+        if !n_v_heads.is_multiple_of(n_k_heads) {
             return Err(invalid(format!("gdn_chunk: n_v_heads={n_v_heads} % n_k_heads={n_k_heads} != 0")));
         }
         check_len("gdn_chunk", "qkvz", b.qkvz, t * qkvz_stride * 4)?;
@@ -1045,7 +1045,7 @@ impl Qwen4OpsKernels {
             let remaining = n_slices - si;
             let (dst_ssm, dst_conv) = if remaining == 1 {
                 (b.ssm_out, b.conv_out)
-            } else if remaining % 2 == 0 {
+            } else if remaining.is_multiple_of(2) {
                 (ssm_tmp.as_ref().unwrap(), conv_tmp.as_ref().unwrap())
             } else {
                 (b.ssm_out, b.conv_out)

@@ -30,18 +30,15 @@ const AUTO_SUFFIX_COOLDOWN_STEPS: usize = 32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SpecMode {
     Off,
     Suffix,
     Mtp { draft_len: usize },
+    #[default]
     Auto,
 }
 
-impl Default for SpecMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
 
 impl SpecMode {
     pub fn name(&self) -> &'static str {

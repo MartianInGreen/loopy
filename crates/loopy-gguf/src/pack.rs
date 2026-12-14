@@ -3162,7 +3162,7 @@ pub fn pack_inkling2_moe_down_iq4nl_expert(
 pub fn f32_slice_is_lossless_bf16(bytes: &[u8]) -> bool {
     bytes.len().is_multiple_of(4)
         && bytes
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .all(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFFFF) == 0)
 }
 
@@ -3175,7 +3175,7 @@ pub fn pack_inkling2_bf16_mat(
     dst: &mut [u8],
 ) {
     if !transposed {
-        for (i, c) in src_f32_bytes.chunks_exact(4).enumerate() {
+        for (i, c) in src_f32_bytes.as_chunks::<4>().0.iter().enumerate() {
             dst[i * 2] = c[2];
             dst[i * 2 + 1] = c[3];
         }
@@ -3199,8 +3199,8 @@ fn dequantize_inkling2_bf16_mat(
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; n_rows * n_cols];
     if !transposed {
-        for (o, c) in out.iter_mut().zip(packed.chunks_exact(2)) {
-            let bits = (u32::from(u16::from_le_bytes([c[0], c[1]]))) << 16;
+        for (o, c) in out.iter_mut().zip(packed.as_chunks::<2>().0) {
+            let bits = (u32::from(u16::from_le_bytes(*c))) << 16;
             *o = f32::from_bits(bits);
         }
     } else {

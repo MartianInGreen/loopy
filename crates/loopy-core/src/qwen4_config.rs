@@ -221,7 +221,7 @@ impl Qwen4Config {
         }
 
         let rope_dim = arch_opt_usize(gguf, prefix, "rope.dimension_count").unwrap_or(head_dim);
-        if rope_dim > head_dim || rope_dim % 2 != 0 {
+        if rope_dim > head_dim || !rope_dim.is_multiple_of(2) {
             return Err(CoreError::InvalidConfig(format!(
                 "invalid rope.dimension_count={rope_dim} for head_dim={head_dim}"
             )));

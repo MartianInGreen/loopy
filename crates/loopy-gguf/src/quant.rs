@@ -221,7 +221,7 @@ impl GgmlType {
     /// Byte size of a row with `ne0` elements.
     pub fn row_byte_size(self, ne0: u64) -> Result<usize> {
         let bs = self.block_size() as u64;
-        if ne0 % bs != 0 {
+        if !ne0.is_multiple_of(bs) {
             return Err(GgufError::BufferSizeMismatch(format!(
                 "ne0={ne0} is not divisible by block_size={bs} for {self:?}"
             )));
@@ -265,7 +265,7 @@ pub fn e8m0_to_fp32_half(e: u8) -> f32 {
 fn validate_row_buffers(ty: GgmlType, src_len: usize, dst_len: usize) -> Result<usize> {
     let bs = ty.block_size();
     let ts = ty.type_size();
-    if dst_len % bs != 0 {
+    if !dst_len.is_multiple_of(bs) {
         return Err(GgufError::BufferSizeMismatch(format!(
             "dst len {dst_len} not divisible by block_size {bs} for {ty:?}"
         )));
@@ -1318,7 +1318,7 @@ pub fn quantize_row_bf16(src: &[f32]) -> Vec<u8> {
 }
 
 pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "Q4_0 quantize length must be a multiple of 32".into(),
         ));
@@ -1351,7 +1351,7 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_q4_1(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "Q4_1 quantize length must be a multiple of 32".into(),
         ));
@@ -1386,7 +1386,7 @@ pub fn quantize_row_q4_1(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_q5_0(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "Q5_0 quantize length must be a multiple of 32".into(),
         ));
@@ -1425,7 +1425,7 @@ pub fn quantize_row_q5_0(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "Q8_0 quantize length must be a multiple of 32".into(),
         ));
@@ -1447,7 +1447,7 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 256 != 0 {
+    if !src.len().is_multiple_of(256) {
         return Err(GgufError::BufferSizeMismatch(
             "Q4_K quantize length must be a multiple of 256".into(),
         ));
@@ -1528,7 +1528,7 @@ pub fn quantize_row_q4_k(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_q6_k(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 256 != 0 {
+    if !src.len().is_multiple_of(256) {
         return Err(GgufError::BufferSizeMismatch(
             "Q6_K quantize length must be a multiple of 256".into(),
         ));
@@ -1601,7 +1601,7 @@ pub fn quantize_row_q6_k(src: &[f32]) -> Result<Vec<u8>> {
 }
 
 pub fn quantize_row_mxfp4(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "MXFP4 quantize length must be a multiple of 32".into(),
         ));
@@ -1671,7 +1671,7 @@ pub fn fp32_to_ue4m3(x: f32) -> u8 {
 /// Reference NVFP4 quantizer for tests and synthetic GGUFs. Each 16-element sub-block gets
 /// the UE4M3 scale that maps its largest magnitude onto 12, then nearest-value nibbles.
 pub fn quantize_row_nvfp4(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % NVFP4_BLOCK != 0 {
+    if !src.len().is_multiple_of(NVFP4_BLOCK) {
         return Err(GgufError::BufferSizeMismatch(
             "NVFP4 quantize length must be a multiple of 64".into(),
         ));
@@ -1713,7 +1713,7 @@ pub fn quantize_row_nvfp4(src: &[f32]) -> Result<Vec<u8>> {
 
 /// Reference IQ4_NL quantizer for tests and synthetic GGUFs.
 pub fn quantize_row_iq4_nl(src: &[f32]) -> Result<Vec<u8>> {
-    if src.len() % 32 != 0 {
+    if !src.len().is_multiple_of(32) {
         return Err(GgufError::BufferSizeMismatch(
             "IQ4_NL quantize length must be a multiple of 32".into(),
         ));

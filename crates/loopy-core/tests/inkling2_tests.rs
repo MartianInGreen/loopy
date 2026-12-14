@@ -450,7 +450,7 @@ fn layer_seq(
     }
     let attn_out = conv_seq(&attn_proj, &dn.get(&format!("{p}.attn_post_conv.weight")), hp.nc, None);
 
-    let stream: Seq = if il % hp.block == 0 {
+    let stream: Seq = if il.is_multiple_of(hp.block) {
         blocks.push(cur.clone());
         attn_out
     } else {

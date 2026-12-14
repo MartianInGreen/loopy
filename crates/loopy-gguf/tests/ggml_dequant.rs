@@ -16,7 +16,7 @@ fn fixture(name: &str) -> (Vec<u8>, Vec<f32>) {
     let blocks = std::fs::read(dir.join(format!("{name}.blocks"))).expect("blocks fixture");
     let raw = std::fs::read(dir.join(format!("{name}.f32"))).expect("f32 fixture");
     let floats = raw
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     (blocks, floats)

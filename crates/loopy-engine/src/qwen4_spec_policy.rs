@@ -233,8 +233,8 @@ impl CondLoopBurstPlan {
                     next_change = next_change.min(cutoff);
                 }
             }
-            if kpool > 0 {
-                let sparse_start = (indexer_top_k / kpool + 1) * kpool - 1;
+            if let Some(blocks) = indexer_top_k.checked_div(kpool) {
+                let sparse_start = (blocks + 1) * kpool - 1;
                 if sparse_start > start_pos {
                     next_change = next_change.min(sparse_start);
                 }

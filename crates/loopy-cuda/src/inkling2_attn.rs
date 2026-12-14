@@ -28,7 +28,7 @@ pub fn n_splits(window: u32) -> u32 {
 pub fn split_supported(head_dim: usize, n_heads: usize, n_kv_heads: usize, rel_dim: usize) -> bool {
     matches!(head_dim, 8 | 16 | 32 | 64 | 128)
         && n_kv_heads > 0
-        && n_heads % n_kv_heads == 0
+        && n_heads.is_multiple_of(n_kv_heads)
         && n_heads / n_kv_heads <= 4
         && rel_dim <= 16
 }

@@ -1012,9 +1012,9 @@ impl MiniQwen4Spec {
 }
 
 fn select_quant_for_ne0(preferred: GgmlType, ne0: usize) -> GgmlType {
-    if ne0 % preferred.block_size() == 0 {
+    if ne0.is_multiple_of(preferred.block_size()) {
         preferred
-    } else if ne0 % 32 == 0 {
+    } else if ne0.is_multiple_of(32) {
         GgmlType::Q8_0
     } else {
         GgmlType::F32
@@ -1042,7 +1042,7 @@ fn synthetic_qwen4_vocab(vocab_size: usize) -> (Vec<String>, Vec<i32>, Vec<Strin
                 *slot = format!("<unused{i}>");
             }
             let mut cursor = 0usize;
-            for b in [b'\t', b'\n', b'\r', b' '] {
+            for b in *b"\t\n\r " {
                 tokens[cursor] = gpt2_byte_to_char(b).to_string();
                 cursor += 1;
             }
@@ -1116,14 +1116,14 @@ pub fn build_mini_qwen4_gguf(spec: &MiniQwen4Spec) -> Vec<u8> {
     let n_nextn = spec.nextn_predict_layers;
     let block_count = n_trunk + n_nextn;
     assert!(block_count > 0);
-    assert!(spec.rope_dim <= spec.head_dim && spec.rope_dim % 2 == 0);
+    assert!(spec.rope_dim <= spec.head_dim && spec.rope_dim.is_multiple_of(2));
     assert!(spec.rope_dim <= spec.indexer_head_dim);
     assert!(spec.ple_ngram_size >= 2);
 
     let mut is_recurrent = spec.is_recurrent.clone();
     while is_recurrent.len() < block_count {
         let idx = is_recurrent.len();
-        is_recurrent.push(idx < n_trunk && (idx + 1) % spec.full_attention_interval != 0);
+        is_recurrent.push(idx < n_trunk && !(idx + 1).is_multiple_of(spec.full_attention_interval));
     }
     is_recurrent.truncate(block_count);
 
@@ -1740,7 +1740,7 @@ pub fn build_mini_inkling2_gguf(spec: &MiniInkling2Spec) -> Vec<u8> {
     let n_exp = spec.n_experts;
     assert_eq!(spec.layer_is_swa.len(), spec.n_layers);
     assert!(spec.vocab_size_unpadded >= 256 && spec.vocab_size_unpadded <= spec.vocab_size);
-    assert!(nh % n_kv == 0);
+    assert!(nh.is_multiple_of(n_kv));
 
     let (tokens, ttypes, merges, eos_id, pad_id, _) = synthetic_qwen4_vocab(spec.vocab_size_unpadded);
 
@@ -2146,7 +2146,7 @@ pub fn build_mini_dspark_gguf(spec: &MiniDSparkSpec) -> Vec<u8> {
     let v = spec.vocab_size;
     let nf = spec.target_layers.len();
     assert_eq!(spec.layer_is_swa.len(), spec.n_layers);
-    assert!(spec.n_heads % spec.n_kv_heads == 0);
+    assert!(spec.n_heads.is_multiple_of(spec.n_kv_heads));
 
     let key = |s: &str| format!("dflash.{s}");
     let mut b = GgufBuilder::new()

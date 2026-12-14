@@ -387,14 +387,14 @@ fn invalid(msg: String) -> MetalError {
 }
 
 fn check_cols(op: &str, cols: u32) -> Result<(), MetalError> {
-    if cols == 0 || cols % 256 != 0 {
+    if cols == 0 || !cols.is_multiple_of(256) {
         return Err(invalid(format!("{op}: cols={cols} must be a positive multiple of 256")));
     }
     Ok(())
 }
 
 fn check_x(op: &str, x: &BufferView, x_stride: u32) -> Result<(), MetalError> {
-    if x.offset % 16 != 0 || x_stride % 4 != 0 {
+    if !x.offset.is_multiple_of(16) || !x_stride.is_multiple_of(4) {
         return Err(invalid(format!(
             "{op}: activation view offset {} must be 16-byte aligned and stride {x_stride} a multiple of 4",
             x.offset
@@ -410,7 +410,7 @@ fn check_w(op: &str, w: &BufferView, ty: QuantType) -> Result<(), MetalError> {
         QuantType::BF16 => 8,
         _ => 2,
     };
-    if w.offset % align != 0 {
+    if !w.offset.is_multiple_of(align) {
         return Err(invalid(format!("{op}: weight view offset {} not {align}-byte aligned", w.offset)));
     }
     Ok(())
@@ -941,7 +941,7 @@ impl Qwen4QuantKernels {
     /// columns. Q8_0 has 32-weight blocks, so its columns only have to fill whole steps. The
     /// other types have 256-weight blocks.
     pub fn mmh_cols_ok(ty: QuantType, cols: u32, ks: u32) -> bool {
-        cols != 0 && if ty == QuantType::Q8_0 { cols % (16 * ks) == 0 } else { cols % 256 == 0 }
+        cols != 0 && if ty == QuantType::Q8_0 { cols.is_multiple_of(16 * ks) } else { cols.is_multiple_of(256) }
     }
 
     /// Halves the copy of the activations of an `n_tok`-token `mmh_multi` holds.
@@ -953,7 +953,7 @@ impl Qwen4QuantKernels {
     /// `mmh_multi` reads: one block per 64 tokens, column-major inside the block. `y` holds
     /// `mmh_halves(x_stride, n_tok)` halves.
     pub fn to_half(&self, cmd: &CommandBatch<'_>, x: &BufferView, y: &BufferView, x_stride: u32, n_tok: u32) -> Result<(), MetalError> {
-        if x_stride % 4 != 0 || x.offset % 16 != 0 || y.offset % 16 != 0 || n_tok == 0 {
+        if !x_stride.is_multiple_of(4) || !x.offset.is_multiple_of(16) || !y.offset.is_multiple_of(16) || n_tok == 0 {
             return Err(invalid(format!("to_half: stride {x_stride} must be a multiple of 4 and the views aligned")));
         }
         self.bind(cmd, "q4q_to_half", QuantType::F32, QuantType::F32, 0)?;
@@ -1008,7 +1008,7 @@ impl Qwen4QuantKernels {
         if mats.is_empty() || mats.len() > 4 || n_tok == 0 {
             return Err(invalid(format!("mmh_multi: {} matrices (1..=4), n_tok={n_tok}", mats.len())));
         }
-        if xh.offset % 16 != 0 || x_stride % 8 != 0 {
+        if !xh.offset.is_multiple_of(16) || !x_stride.is_multiple_of(8) {
             return Err(invalid(format!("mmh_multi: activation offset {} / stride {x_stride}", xh.offset)));
         }
         let qt = mats[0].ty;
@@ -1071,7 +1071,7 @@ impl Qwen4QuantKernels {
     /// Whether `mmh_multi` can cut the columns of `m` into `nk` chunks: whole 256-column blocks
     /// per chunk, and rows the adding kernel can take 4 at a time.
     pub fn mmh_can_split(m: &Q4Mat, nk: u32) -> bool {
-        matches!(nk, 2 | 4 | 8) && m.cols % (256 * nk) == 0 && m.rows % 4 == 0 && m.out_stride % 4 == 0 && m.out.offset % 16 == 0
+        matches!(nk, 2 | 4 | 8) && m.cols.is_multiple_of(256 * nk) && m.rows.is_multiple_of(4) && m.out_stride.is_multiple_of(4) && m.out.offset.is_multiple_of(16)
     }
 
     /// Bytes of the scratch a split `mmh_multi` needs.
@@ -1087,8 +1087,8 @@ impl Qwen4QuantKernels {
     /// `ty` with `cols` columns.
     pub fn xmoe_type_ok(ty: QuantType, cols: u32) -> bool {
         match ty {
-            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols % 256 == 0,
-            QuantType::IQ4NL | QuantType::Q8_0 => cols % 64 == 0,
+            QuantType::IQ2XS | QuantType::IQ2S | QuantType::IQ3XXS | QuantType::IQ3S | QuantType::IQ4XS => cols.is_multiple_of(256),
+            QuantType::IQ4NL | QuantType::Q8_0 => cols.is_multiple_of(64),
             _ => false,
         }
     }
@@ -1168,7 +1168,7 @@ impl Qwen4QuantKernels {
         top_k: u32,
     ) -> Result<(), MetalError> {
         check_x("xmoe_gather", x, x_stride)?;
-        if d % 4 != 0 || xg.offset % 16 != 0 || xg.len < dims.half_bytes(d) {
+        if !d.is_multiple_of(4) || !xg.offset.is_multiple_of(16) || xg.len < dims.half_bytes(d) {
             return Err(invalid(format!("xmoe_gather: d={d}, {} bytes of halves", xg.len)));
         }
         let p = [d, 0, top_k, 0, 0, 0, dims.slot_off(), x_stride];
@@ -1200,7 +1200,7 @@ impl Qwen4QuantKernels {
         top_k: u32,
     ) -> Result<(), MetalError> {
         check_w("xmoe_gate_up", gu_exps, ty)?;
-        if !Self::xmoe_type_ok(ty, d) || ff == 0 || xg.offset % 16 != 0 || ih.offset % 16 != 0 || ih.len < dims.half_bytes(ff) {
+        if !Self::xmoe_type_ok(ty, d) || ff == 0 || !xg.offset.is_multiple_of(16) || !ih.offset.is_multiple_of(16) || ih.len < dims.half_bytes(ff) {
             return Err(invalid(format!("xmoe_gate_up: {ty:?} experts of 2 x {ff} x {d}")));
         }
         let rb = row_bytes(ty, d);
@@ -1236,7 +1236,7 @@ impl Qwen4QuantKernels {
         top_k: u32,
     ) -> Result<(), MetalError> {
         check_w("xmoe_down", down_exps, ty)?;
-        if !Self::xmoe_type_ok(ty, ff) || d == 0 || ih.offset % 16 != 0 || out.offset % 4 != 0 {
+        if !Self::xmoe_type_ok(ty, ff) || d == 0 || !ih.offset.is_multiple_of(16) || !out.offset.is_multiple_of(4) {
             return Err(invalid(format!("xmoe_down: {ty:?} experts of {d} x {ff}")));
         }
         let rb = row_bytes(ty, ff);
@@ -1269,7 +1269,7 @@ impl Qwen4QuantKernels {
         top_k: u32,
         out_stride: u32,
     ) -> Result<(), MetalError> {
-        if d % 4 != 0 || out_stride % 4 != 0 || partial.offset % 16 != 0 || out.offset % 16 != 0 || n_tok == 0 {
+        if !d.is_multiple_of(4) || !out_stride.is_multiple_of(4) || !partial.offset.is_multiple_of(16) || !out.offset.is_multiple_of(16) || n_tok == 0 {
             return Err(invalid(format!("xmoe_combine: d={d} out_stride={out_stride} must be multiples of 4 and the views aligned")));
         }
         self.bind(cmd, "q4q_xcombine", QuantType::F32, QuantType::F32, 0)?;
@@ -1289,10 +1289,10 @@ impl Qwen4QuantKernels {
         if shape.n_streams != 4 {
             return Err(invalid(format!("hc: n_streams={} (kernels need 4)", shape.n_streams)));
         }
-        if !shape.d.is_power_of_two() || shape.d % 256 != 0 {
+        if !shape.d.is_power_of_two() || !shape.d.is_multiple_of(256) {
             return Err(invalid(format!("hc: d={} must be a power of two >= 256", shape.d)));
         }
-        if shape.n_lr == 0 || shape.n_lr > 256 || shape.n_lr % 256 != 0 {
+        if shape.n_lr == 0 || shape.n_lr > 256 || !shape.n_lr.is_multiple_of(256) {
             return Err(invalid(format!("hc: n_lr={} must be 256", shape.n_lr)));
         }
         Ok(Q4qHcParams {
@@ -1424,7 +1424,7 @@ impl Qwen4QuantKernels {
         Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
         p.ks = 1;
-        if shape.d % HC_UP_COLS_PER_TG != 0 {
+        if !shape.d.is_multiple_of(HC_UP_COLS_PER_TG) {
             return Err(invalid("hc_up_collapse: d must be a multiple of 8".into()));
         }
         self.bind(cmd, "q4q_hc_up_collapse", w_up.ty, w_up.ty, n_tok_key(n_tok))?;
@@ -1528,7 +1528,7 @@ impl Qwen4QuantKernels {
         check_ty("hc_up_xn", w_up.ty)?;
         check_w("hc_up_xn", &w_up.view, w_up.ty)?;
         check_x("hc_up_xn", lo, 4)?;
-        if n_tok == 0 || shape.d % HC_UP_COLS_PER_TG != 0 {
+        if n_tok == 0 || !shape.d.is_multiple_of(HC_UP_COLS_PER_TG) {
             return Err(invalid(format!("hc_up_xn: n_tok={n_tok} d={}", shape.d)));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
@@ -1640,7 +1640,7 @@ impl Qwen4QuantKernels {
         if part.len < (n_tok * 4 * shape.hc_li_stride) as usize * 4 || inv.len < n_tok as usize * 16 || sync.len < (slot as usize + 1) * 16 {
             return Err(invalid("hcs_fused: short part/inv/sync buffers".into()));
         }
-        if shape.d % (4 * HC_UP_COLS_PER_TG) != 0 || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
+        if !shape.d.is_multiple_of(4 * HC_UP_COLS_PER_TG) || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
             return Err(invalid(format!("hcs_fused: d={} n_out={n_out}", shape.d)));
         }
         let mut p = Self::hc_params(shape, n_tok)?;
@@ -1757,7 +1757,7 @@ impl Qwen4QuantKernels {
         check_ty("hcs_up_lo", w_up.ty)?;
         check_w("hcs_up_lo", &w_up.view, w_up.ty)?;
         check_x("hcs_up_lo", res_hc, 4)?;
-        if n_tok == 0 || shape.d % (4 * HC_UP_COLS_PER_TG) != 0 {
+        if n_tok == 0 || !shape.d.is_multiple_of(4 * HC_UP_COLS_PER_TG) {
             return Err(invalid(format!("hcs_up_lo: n_tok={n_tok} d={}", shape.d)));
         }
         Self::check_up_cols("hcs_up_lo", up_cols, n_tok)?;
@@ -1801,7 +1801,7 @@ impl Qwen4QuantKernels {
         check_ty("hcs_up", w_up.ty)?;
         check_w("hcs_up", &w_up.view, w_up.ty)?;
         check_x("hcs_up", res_hc, 4)?;
-        if n_tok == 0 || shape.d % (4 * HC_UP_COLS_PER_TG) != 0 || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
+        if n_tok == 0 || !shape.d.is_multiple_of(4 * HC_UP_COLS_PER_TG) || n_out < shape.n_lr || n_out > shape.hc_li_stride || n_out - shape.n_lr > 128 {
             return Err(invalid(format!("hcs_up: n_tok={n_tok} d={} n_out={n_out}", shape.d)));
         }
         Self::check_up_cols("hcs_up", up_cols, n_tok)?;
@@ -1956,7 +1956,7 @@ impl Qwen4QuantKernels {
         if w.top_k != 8 || w.n_experts > 256 {
             return Err(invalid(format!("moe: top_k={} n_experts={}", w.top_k, w.n_experts)));
         }
-        if w.d % 128 != 0 || w.ff % 32 != 0 {
+        if !w.d.is_multiple_of(128) || !w.ff.is_multiple_of(32) {
             return Err(invalid("moe: d % 128 and ff % 32 must be 0".into()));
         }
         check_w("moe gate_exps", &w.gate_exps, w.gu_ty)?;
@@ -1968,7 +1968,7 @@ impl Qwen4QuantKernels {
         let gu_rb = row_bytes(w.gu_ty, w.d);
         let dn_rb = row_bytes(w.down_ty, w.ff);
         let gu_expert_stride = if w.gu_packed {
-            if w.gate_exps.offset % 16 != 0 {
+            if !w.gate_exps.offset.is_multiple_of(16) {
                 return Err(invalid("moe packed gate_exps must be 16-byte aligned".into()));
             }
             let ggml_ty = Self::packed_ggml_ty(w.gu_ty)?;
@@ -1979,7 +1979,7 @@ impl Qwen4QuantKernels {
             gu_rb * w.ff
         };
         let down_expert_stride = if w.down_packed {
-            if w.down_exps.offset % 16 != 0 {
+            if !w.down_exps.offset.is_multiple_of(16) {
                 return Err(invalid("moe packed down_exps must be 16-byte aligned".into()));
             }
             let ggml_ty = Self::packed_ggml_ty(w.down_ty)?;
@@ -2449,7 +2449,7 @@ impl Qwen4QuantKernels {
         check_ty("gemm_prefill", mat.ty)?;
         check_w("gemm_prefill", &mat.w, mat.ty)?;
         check_x("gemm_prefill", x, x_stride)?;
-        if mat.cols == 0 || mat.cols % 32 != 0 || n_tok == 0 {
+        if mat.cols == 0 || !mat.cols.is_multiple_of(32) || n_tok == 0 {
             return Err(invalid(format!("gemm_prefill: cols={} n_tok={n_tok}", mat.cols)));
         }
         let mut p = Q4qGemmParams {
@@ -2644,7 +2644,7 @@ impl Qwen4QuantKernels {
         let mut p = Self::hc_params(shape, n_tok)?;
         Self::set_hc_up_layout(&mut p, w_up, shape);
         p.out_stride = cur_stride;
-        if shape.d % 8 != 0 {
+        if !shape.d.is_multiple_of(8) {
             return Err(invalid("hc_up_collapse_prefill: d % 8 != 0".into()));
         }
         self.bind(cmd, "q4q_hc_up_collapse_prefill", w_up.ty, w_up.ty, 1)?;
@@ -2769,7 +2769,7 @@ impl Qwen4QuantKernels {
         if n_tok == 0 || w.top_k > 8 {
             return Err(invalid(format!("moe2_plan: n_tok={n_tok} top_k={}", w.top_k)));
         }
-        if plan.len < Self::moe2_plan_words(n_tok, w.top_k) * 4 || plan.offset % 16 != 0 {
+        if plan.len < Self::moe2_plan_words(n_tok, w.top_k) * 4 || !plan.offset.is_multiple_of(16) {
             return Err(invalid("moe2_plan: plan buffer too small or not 16-byte aligned".into()));
         }
         let p = Q4qPlan2Params {

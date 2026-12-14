@@ -206,13 +206,13 @@ impl DSparkConfig {
         if self.n_layers == 0 || self.hidden_size == 0 || self.ff_dim == 0 {
             return Err(bad("DSpark: zero layers or width"));
         }
-        if self.n_heads == 0 || self.n_kv_heads == 0 || self.n_heads % self.n_kv_heads != 0 {
+        if self.n_heads == 0 || self.n_kv_heads == 0 || !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return Err(bad(format!(
                 "DSpark: {} heads are not a multiple of {} KV heads",
                 self.n_heads, self.n_kv_heads
             )));
         }
-        if self.rope_dim > self.head_dim || self.rope_dim % 2 != 0 {
+        if self.rope_dim > self.head_dim || !self.rope_dim.is_multiple_of(2) {
             return Err(bad(format!(
                 "DSpark: rope dim {} must be even and at most head dim {}",
                 self.rope_dim, self.head_dim
