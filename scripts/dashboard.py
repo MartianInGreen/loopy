@@ -4,6 +4,10 @@
 Never creates, starts, or wakes paused sandboxes. Uses `instabox metrics` (which never
 wakes a sandbox) and only queries `ps` / `disk` on sandboxes already in `running` state.
 Exposes a single optional `Stop` kill-switch for running boxes.
+
+The server has no login. It binds 127.0.0.1 by default, checks the Host header on
+every request, and accepts the Stop request only from its own page. Secrets in
+command lines are redacted before they leave the process.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import ipaddress
 import json
 import os
 import platform
@@ -26,12 +31,169 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = REPO_ROOT / "bench" / "results"
 SAFE_TARGET_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 LOCAL_PROC_KEYWORDS = ("loopy", "llama-server", "llama-bench", "llama-cli")
+
+REDACTED = "[redacted]"
+# Words that mark a flag, an environment variable, or a JSON key as a secret.
+# "token" skips "tokens" and "tokenizer", so --max-tokens 512 stays readable.
+_SECRET_WORD = (
+    r"(?:api[-_]?key|access[-_]?key|auth[-_]?key|private[-_]?key|token(?!s|iz)"
+    r"|secret|passw(?:or)?d|credential|authorization)"
+)
+# One value: a quoted string, or everything up to the next space.
+_SECRET_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"']+)"""
+# --api-key VALUE, --api-key=VALUE, and other flags with a secret word in the name.
+_SECRET_FLAG_RE = re.compile(
+    rf"(?i)(?<![\w-])(--?[a-z0-9][\w-]*{_SECRET_WORD}[\w-]*|--?{_SECRET_WORD}[\w-]*)(=|\s+){_SECRET_VALUE}"
+)
+# LOOPY_API_KEY=VALUE, HF_TOKEN=VALUE, and other assignments with a secret word in the name.
+_SECRET_ENV_RE = re.compile(rf"(?i)(?<![\w-])(\w*{_SECRET_WORD}\w*=){_SECRET_VALUE}")
+# Authorization: Bearer VALUE, as in a curl command.
+_AUTH_HEADER_RE = re.compile(r"""(?i)\b(authorization:\s*\w+\s+)[^\s"']+""")
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[\w.~+/=-]+")
+# Hugging Face tokens that appear on their own.
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{16,}\b")
+_SECRET_JSON_KEY_RE = re.compile(rf"(?i){_SECRET_WORD}")
+
+
+def redact_cmdline(text: str) -> str:
+    """Replace secret values in a command line with a marker."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = _SECRET_FLAG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
+    text = _SECRET_ENV_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
+    text = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
+    text = _BEARER_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
+    text = _HF_TOKEN_RE.sub(REDACTED, text)
+    return text
+
+
+def scrub_secrets(obj: Any) -> Any:
+    """Redact secrets anywhere in a JSON-like value before it is sent to a browser.
+
+    A string, list, or object stored under a key with a secret word in its name
+    is replaced whole. Numbers and booleans pass through, so counts stay visible.
+    Every other string goes through redact_cmdline.
+    """
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if _SECRET_JSON_KEY_RE.search(str(k)) and isinstance(v, (str, dict, list)) and v:
+                out[k] = REDACTED
+            else:
+                out[k] = scrub_secrets(v)
+        return out
+    if isinstance(obj, list):
+        return [scrub_secrets(v) for v in obj]
+    if isinstance(obj, str):
+        return redact_cmdline(obj)
+    return obj
+
+
+LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+# A host name, IPv4 address, or bracketed IPv6 address, with an optional port.
+_HOST_HEADER_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?$")
+
+
+def _norm_host(name: str) -> str:
+    """Lowercase a host name, drop brackets and a trailing dot, and normalize IP text."""
+    name = name.strip().lower().rstrip(".")
+    if name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    try:
+        return str(ipaddress.ip_address(name))
+    except ValueError:
+        return name
+
+
+def _is_ip(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+class HostPolicy:
+    """Which Host header values the server accepts.
+
+    A page on another site can point its own DNS name at this machine and then
+    read the dashboard from a browser here (DNS rebinding). Such a request still
+    carries the other site's name in Host, so refusing unknown names stops it.
+    The port is not checked, so an SSH port forward on another port still works.
+    """
+
+    def __init__(self, bind_host: str = "127.0.0.1", extra: tuple[str, ...] | list[str] = ()) -> None:
+        bind = _norm_host(bind_host)
+        names: set[str] = set()
+        self.any_ip = False
+        try:
+            ip = ipaddress.ip_address(bind)
+        except ValueError:
+            ip = None
+        if bind in ("", "*") or (ip is not None and ip.is_unspecified):
+            # Bound to every interface. The address is not known ahead of time, so
+            # accept any IP literal. A rebinding attack needs a DNS name.
+            self.any_ip = True
+            names |= LOOPBACK_NAMES
+            for local in (socket.gethostname(), platform.node()):
+                if local:
+                    names.add(_norm_host(local))
+        elif bind == "localhost" or (ip is not None and ip.is_loopback):
+            names |= LOOPBACK_NAMES
+            names.add(bind)
+        else:
+            names.add(bind)
+        for name in extra:
+            if name and name.strip():
+                names.add(_norm_host(name))
+        self.names = frozenset(names)
+
+    def allows(self, host_header: str | None) -> bool:
+        if not host_header or not _HOST_HEADER_RE.match(host_header.strip()):
+            return False
+        try:
+            hostname = urlsplit("//" + host_header.strip()).hostname
+        except ValueError:
+            return False
+        if not hostname:
+            return False
+        name = _norm_host(hostname)
+        if name in self.names:
+            return True
+        return self.any_ip and _is_ip(name)
+
+
+def origin_allowed(origin: str | None, host_header: str | None) -> bool:
+    """True when a request comes from the dashboard's own page.
+
+    Browsers send Origin on cross-site POSTs. A missing Origin is allowed, since
+    older browsers and command line clients do not send it. When it is present
+    it must name the same host and port as the request's own Host header.
+    """
+    if origin is None:
+        return True
+    if not host_header:
+        return False
+    try:
+        parts = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return False
+    return parts.netloc.lower() == host_header.strip().lower()
+
+
+def is_json_content_type(value: str | None) -> bool:
+    """True for application/json, with or without parameters such as charset."""
+    if not value:
+        return False
+    return value.split(";", 1)[0].strip().lower() == "application/json"
 
 
 def run_cmd(cmd: list[str], timeout_s: float = 12.0) -> tuple[int, str, str]:
@@ -230,7 +392,8 @@ def collect_local_machine() -> dict[str, Any]:
                         "cpu_pct": parts[1],
                         "mem_pct": parts[2],
                         "elapsed": parts[3],
-                        "command": cmdline[:220],
+                        # Redact first, then cut, so a cut cannot hide a flag from the redactor.
+                        "command": redact_cmdline(cmdline)[:220],
                     }
                 )
 
@@ -359,16 +522,17 @@ def collect_instabox_state(since: str) -> dict[str, Any]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(raw_boxes))) as pool:
             boxes = list(pool.map(inspect_box, [b for b in raw_boxes if isinstance(b, dict)]))
 
+    # Remote process lists and raw machine JSON can carry tokens too.
     return {
         "installed": True,
         "binary": instabox_bin,
         "version": version,
         "authenticated": True,
         "auth_error": None,
-        "user": who["data"],
-        "usage": usage_res["data"] if usage_res["ok"] else None,
-        "queue": queue_items,
-        "boxes": boxes,
+        "user": scrub_secrets(who["data"]),
+        "usage": scrub_secrets(usage_res["data"]) if usage_res["ok"] else None,
+        "queue": scrub_secrets(queue_items),
+        "boxes": scrub_secrets(boxes),
     }
 
 
@@ -399,6 +563,23 @@ class StateCache:
     def invalidate(self) -> None:
         with self._lock:
             self._ts = 0.0
+
+    def known_targets(self) -> set[str]:
+        """Ids and names of the boxes in the last state the dashboard served."""
+        with self._lock:
+            payload = self._payload
+        targets: set[str] = set()
+        if not payload:
+            return targets
+        boxes = (payload.get("instabox") or {}).get("boxes") or []
+        for box in boxes:
+            if not isinstance(box, dict):
+                continue
+            for key in ("id", "name"):
+                val = box.get(key)
+                if isinstance(val, str) and val and val != "unknown":
+                    targets.add(val)
+        return targets
 
 
 DASHBOARD_HTML = r"""<!doctype html>
@@ -737,7 +918,7 @@ DASHBOARD_HTML = r"""<!doctype html>
                 ${b.gpu ? `<span class="pill" style="margin-left:6px"><span class="dot purple"></span>${esc(b.gpu)}</span>` : ""}
               </div>
               <div>
-                ${b.state === "running" ? `<button class="danger" onclick="stopBox('${esc(b.id)}','${esc(b.name)}')">Stop box</button>` : ""}
+                ${b.state === "running" ? `<button class="danger" data-stop-id="${esc(b.id)}" data-stop-name="${esc(b.name)}">Stop box</button>` : ""}
               </div>
             </div>
             <div class="meta-row">
@@ -820,6 +1001,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
 
     document.getElementById("refresh-btn").addEventListener("click", () => loadState(true));
+    // Box ids and names are read from data attributes, so they never run as script.
+    document.getElementById("boxes-container").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-stop-id]");
+      if (btn) stopBox(btn.dataset.stopId, btn.dataset.stopName);
+    });
     document.getElementById("interval-sel").addEventListener("change", scheduleRefresh);
 
     loadState(false);
@@ -830,7 +1016,10 @@ DASHBOARD_HTML = r"""<!doctype html>
 """
 
 
-def make_handler(cache: StateCache) -> type[BaseHTTPRequestHandler]:
+def make_handler(cache: StateCache, host_policy: HostPolicy | None = None) -> type[BaseHTTPRequestHandler]:
+    policy = host_policy or HostPolicy("127.0.0.1")
+    json_type = "application/json; charset=utf-8"
+
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -840,10 +1029,28 @@ def make_handler(cache: StateCache) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_error_json(self, status: int, message: str) -> None:
+            self._send(status, json_type, json.dumps({"ok": False, "error": message}).encode("utf-8"))
+
+        def _host_ok(self) -> bool:
+            """Refuse requests whose Host header is not one of this server's names."""
+            if policy.allows(self.headers.get("Host")):
+                return True
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "host not allowed; open the dashboard by the address it was started on, or pass --allowed-host",
+            )
+            return False
 
         def do_HEAD(self) -> None:
+            if not self._host_ok():
+                return
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
                 self.send_response(HTTPStatus.OK)
@@ -852,7 +1059,7 @@ def make_handler(cache: StateCache) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
             elif parsed.path == "/api/state":
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", json_type)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
             else:
@@ -860,6 +1067,8 @@ def make_handler(cache: StateCache) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
 
         def do_GET(self) -> None:
+            if not self._host_ok():
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/" or parsed.path == "/index.html":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", DASHBOARD_HTML.encode("utf-8"))
@@ -870,32 +1079,71 @@ def make_handler(cache: StateCache) -> type[BaseHTTPRequestHandler]:
                 state = cache.get(force=force)
                 self._send(
                     HTTPStatus.OK,
-                    "application/json; charset=utf-8",
+                    json_type,
                     json.dumps(state).encode("utf-8"),
                 )
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not Found")
 
         def do_POST(self) -> None:
+            # Stop is the only request that changes anything, so every check
+            # below must pass before the command runs.
+            if not self._host_ok():
+                return
             parsed = urlparse(self.path)
             if parsed.path != "/api/stop":
-                self._send(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b'{"ok":false,"error":"not found"}')
+                self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(min(length, 4096))
+            # Only the dashboard's own page may ask for a stop.
+            if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+                self._send_error_json(HTTPStatus.FORBIDDEN, "cross-origin request refused")
+                return
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                self._send_error_json(HTTPStatus.FORBIDDEN, "cross-origin request refused")
+                return
+            # A plain HTML form cannot send this content type, and a script on
+            # another site needs a CORS preflight for it, which this server never answers.
+            if not is_json_content_type(self.headers.get("Content-Type")):
+                self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "content type must be application/json")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid content length")
+                return
+            if length < 0 or length > 4096:
+                self._send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
+                return
+            raw = self.rfile.read(length)
             try:
                 body = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid json"}')
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid json")
                 return
-            target = str(body.get("target", "")).strip()
-            if not SAFE_TARGET_RE.match(target):
-                self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid target"}')
+            target = body.get("target") if isinstance(body, dict) else None
+            if not isinstance(target, str):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid target")
                 return
+            target = target.strip()
+            # A leading dash would be read as an option by the CLI.
+            if not SAFE_TARGET_RE.match(target) or target.startswith("-"):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid target")
+                return
+            # Only stop boxes this dashboard listed in its last state.
+            if target not in cache.known_targets():
+                self._send_error_json(HTTPStatus.NOT_FOUND, "unknown target; refresh the dashboard and try again")
+                return
+            # run_cmd passes an argument list and never uses a shell.
             rc, out, err = run_cmd(["instabox", "stop", target], timeout_s=30.0)
             cache.invalidate()
-            resp = {"ok": rc == 0, "rc": rc, "stdout": out.strip(), "stderr": err.strip()}
-            self._send(HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(resp).encode("utf-8"))
+            resp = {
+                "ok": rc == 0,
+                "rc": rc,
+                "stdout": redact_cmdline(out.strip()),
+                "stderr": redact_cmdline(err.strip()),
+            }
+            self._send(HTTPStatus.OK, json_type, json.dumps(resp).encode("utf-8"))
 
     return DashboardHandler
 
@@ -908,9 +1156,46 @@ class DualStackHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+def is_loopback_bind(host: str) -> bool:
+    name = _norm_host(host)
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def dashboard_url(host: str, port: int) -> str:
+    """The URL to open for a given bind address."""
+    name = _norm_host(host)
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return f"http://{name}:{port}"
+    if ip.is_unspecified:
+        return f"http://127.0.0.1:{port}"
+    if ip.version == 6:
+        return f"http://[{ip}]:{port}"
+    return f"http://{ip}:{port}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local dashboard for tracking Instabox GPUs and loopy runs.")
-    parser.add_argument("--host", default="::", help="Bind address (default: :: dual-stack IPv4+IPv6)")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind address (default: 127.0.0.1, this machine only). The dashboard has no login, "
+        "so bind another address such as 0.0.0.0 or :: only on a network you trust.",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Extra host name the server accepts in the Host header, for example a DNS name "
+        "that points at this machine. Repeat for more names.",
+    )
     parser.add_argument("--port", type=int, default=8787, help="Port to listen on (default: 8787)")
     parser.add_argument("--since", default="1h", help="Metrics history window for instabox metrics (default: 1h)")
     parser.add_argument("--open", action="store_true", help="Open the dashboard in the default browser")
@@ -922,13 +1207,21 @@ def main() -> int:
         print(json.dumps(cache.get(force=True), indent=2))
         return 0
 
-    handler = make_handler(cache)
+    policy = HostPolicy(args.host, args.allowed_host)
+    handler = make_handler(cache, policy)
     if ":" in args.host:
         server: ThreadingHTTPServer = DualStackHTTPServer((args.host, args.port), handler)
     else:
         server = ThreadingHTTPServer((args.host, args.port), handler)
-    url = f"http://localhost:{args.port}"
+    url = dashboard_url(args.host, args.port)
     print(f"loopy tracker dashboard listening on {url} (bind {args.host}:{args.port}, Ctrl-C to stop)", flush=True)
+    if not is_loopback_bind(args.host):
+        print(
+            "warning: the dashboard has no login. Anyone who can reach this port can see "
+            "process lists and stop running boxes.",
+            file=sys.stderr,
+            flush=True,
+        )
     if args.open:
         webbrowser.open(url)
     try:

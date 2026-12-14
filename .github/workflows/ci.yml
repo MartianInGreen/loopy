@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+# The token can only read the repo. No job here needs to write.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,18 +17,21 @@ jobs:
   linux-core-and-web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Pinned to a commit on master. A commit pin does not name a toolchain
+      # the way the @stable ref did, so the toolchain input sets it.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - name: Run platform-independent crate tests
-        run: cargo test -p loopy-core -p loopy-gguf
+        run: cargo test --locked -p loopy-core -p loopy-gguf
       - name: Run clippy on core crates
-        run: cargo clippy -p loopy-core -p loopy-gguf --all-targets -- -D warnings
+        run: cargo clippy --locked -p loopy-core -p loopy-gguf --all-targets -- -D warnings
       - name: Check and test embedded Web UI scripts
         run: |
           node --check crates/loopy-cli/web/markdown.js crates/loopy-cli/web/app.js
@@ -33,12 +40,15 @@ jobs:
   macos-workspace:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Pinned to a commit on master. A commit pin does not name a toolchain
+      # the way the @stable ref did, so the toolchain input sets it.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run workspace unit and HTTP server tests
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
       - name: Run workspace clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings

@@ -18,7 +18,7 @@ ENV LOOPY_CUDA_ARCHS=${LOOPY_CUDA_ARCHS}
 
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p loopy-cli
+RUN cargo build --release --locked -p loopy-cli
 
 FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
 
@@ -49,4 +49,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/ready || exit 1
 
 ENTRYPOINT ["/usr/local/bin/loopy"]
+# The default command binds all interfaces inside the container, which port
+# publishing needs. The server has no authentication unless LOOPY_API_KEY is
+# set. Set it whenever you publish the port beyond localhost.
 CMD ["serve", "qwen4-35b", "--host", "0.0.0.0", "--port", "8080"]
