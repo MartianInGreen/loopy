@@ -506,10 +506,10 @@ fn features_come_from_the_right_visits() {
             .features_from_taps(&tcfg, &sched, taps, tok)
             .unwrap();
         assert_eq!(f.len(), 4);
-        assert_eq!(f[0], taps[2 * 0 + 1], "visit 1 reads the output of visit 0");
+        assert_eq!(f[0], taps[1], "visit 1 reads the output of visit 0");
         assert_eq!(
             f[1],
-            taps[2 * 1 + 1],
+            taps[3],
             "visit 6 restarts from the prelude output (visit 1)"
         );
         assert_eq!(

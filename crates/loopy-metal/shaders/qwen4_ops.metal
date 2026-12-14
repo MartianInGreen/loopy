@@ -491,11 +491,12 @@ kernel void q4o_mtp_prep(
 
 // ---------------------------------------------------------------------------
 // PLE fusion (layer 1), after the ple_key / ple_value projections. CPU: run_ple_fusion.
-// Grid (4 streams), 1024 threads; thread i owns channels s*2048 + i and s*2048 + 1024 + i.
+// Grid (4 streams), 256 threads; thread tid owns channels s*2048 + tid + 256*k.
+// Keeping 256 threads and streaming the 9-slot conv history from conv_in / normed_save keeps
+// register pressure low so every Apple Silicon GPU meets the pipeline threadgroup limit.
 // Everything in a stream (norms, gate, conv) depends only on that stream, so one threadgroup
-// per stream runs the tokens in order and keeps the 9-slot conv history in registers.
-// Reads conv_in, writes conv_out (never its input). replay: rebuild the conv state from the
-// saved normed rows without touching res_hc.
+// per stream runs the tokens in order. Reads conv_in, writes conv_out (never its input).
+// replay: rebuild the conv state from the saved normed rows without touching res_hc.
 // ---------------------------------------------------------------------------
 
 #define Q4O_PLE_D 2048u
@@ -536,78 +537,91 @@ kernel void q4o_ple_fusion(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float scratch[32];
-    threadgroup float2 scratch2[32];
-    const uint i0 = tid, i1 = tid + 1024u;
-    const uint c0 = s * Q4O_PLE_D + i0, c1 = s * Q4O_PLE_D + i1;
+    threadgroup float scratch[8];
+    threadgroup float2 scratch2[8];
+    const uint base_c = s * Q4O_PLE_D;
 
-    float h0[Q4O_PLE_HIST], h1[Q4O_PLE_HIST];
-    for (uint k = 0u; k < Q4O_PLE_HIST; ++k) {
-        h0[k] = conv_in[k * Q4O_PLE_HCD + c0];
-        h1[k] = conv_in[k * Q4O_PLE_HCD + c1];
-    }
-    float w0[Q4O_PLE_KERN], w1[Q4O_PLE_KERN];
-    for (uint k = 0u; k < Q4O_PLE_KERN; ++k) {
-        w0[k] = bf16_to_float(conv_w[c0 * Q4O_PLE_KERN + k]);
-        w1[k] = bf16_to_float(conv_w[c1 * Q4O_PLE_KERN + k]);
-    }
-    const float nk0 = norm_key[c0], nk1 = norm_key[c1];
-    const float nq0 = norm_query[c0], nq1 = norm_query[c1];
-    const float nc0 = norm_conv[c0], nc1 = norm_conv[c1];
+    if (p.replay == 0u) {
+        for (uint t = 0u; t < p.n_tok; ++t) {
+            device const float* kr = key + t * p.key_stride + base_c;
+            device const float* vr = val + t * p.val_stride;
+            device float* rr = res + t * p.res_stride + base_c;
 
-    for (uint t = 0u; t < p.n_tok; ++t) {
-        float nv0, nv1;
-        if (p.replay != 0u) {
-            nv0 = normed_save[t * p.normed_stride + c0];
-            nv1 = normed_save[t * p.normed_stride + c1];
-        } else {
-            device float* rr = res + t * p.res_stride;
-            float k0 = key[t * p.key_stride + c0], k1 = key[t * p.key_stride + c1];
-            float r0 = rr[c0], r1 = rr[c1];
-            float2 ss = float2(k0 * k0 + k1 * k1, r0 * r0 + r1 * r1);
-            ss = q4o_tg_sum2(ss, sgid, lane, 32u, scratch2);
+            // Pass 1: RMS norms for key and query (residual).
+            float ss_k = 0.0f, ss_r = 0.0f;
+            for (uint i = tid; i < Q4O_PLE_D; i += 256u) {
+                float k = kr[i];
+                float r = rr[i];
+                ss_k += k * k;
+                ss_r += r * r;
+            }
+            float2 ss = q4o_tg_sum2(float2(ss_k, ss_r), sgid, lane, 8u, scratch2);
             float inv_k = 1.0f / sqrt(ss.x / float(Q4O_PLE_D) + p.eps);
             float inv_q = 1.0f / sqrt(ss.y / float(Q4O_PLE_D) + p.eps);
-            float kn0 = (k0 * inv_k) * nk0, kn1 = (k1 * inv_k) * nk1;
-            float qn0 = (r0 * inv_q) * nq0, qn1 = (r1 * inv_q) * nq1;
-            float dot = kn0 * qn0;
-            dot += kn1 * qn1;
-            dot = q4o_tg_sum(dot, sgid, lane, 32u, scratch);
+
+            // Pass 2: normalized key/query dot product and signed-sqrt gate.
+            float dot = 0.0f;
+            for (uint i = tid; i < Q4O_PLE_D; i += 256u) {
+                uint c = base_c + i;
+                float kn = (kr[i] * inv_k) * norm_key[c];
+                float qn = (rr[i] * inv_q) * norm_query[c];
+                dot += kn * qn;
+            }
+            dot = q4o_tg_sum(dot, sgid, lane, 8u, scratch);
             dot = dot * p.inv_sqrt_d;
             float sgn = dot > 0.0f ? 1.0f : (dot < 0.0f ? -1.0f : 0.0f);
             float gate = q4o_sigmoid(sgn * sqrt(max(fabs(dot), p.gate_eps)));
-            float g0 = val[t * p.val_stride + i0] * gate;
-            float g1 = val[t * p.val_stride + i1] * gate;
-            float ssg = g0 * g0 + g1 * g1;
-            ssg = q4o_tg_sum(ssg, sgid, lane, 32u, scratch);
+
+            // Pass 3: gated value RMS norm.
+            float ssg = 0.0f;
+            for (uint i = tid; i < Q4O_PLE_D; i += 256u) {
+                float g = vr[i] * gate;
+                ssg += g * g;
+            }
+            ssg = q4o_tg_sum(ssg, sgid, lane, 8u, scratch);
             float inv_g = 1.0f / sqrt(ssg / float(Q4O_PLE_D) + p.eps);
-            nv0 = (g0 * inv_g) * nc0;
-            nv1 = (g1 * inv_g) * nc1;
-            normed_save[t * p.normed_stride + c0] = nv0;
-            normed_save[t * p.normed_stride + c1] = nv1;
-            // Taps k*dil = 0, 3, 6 read history slots, tap 9 reads the current token.
-            float a0 = 0.0f, a1 = 0.0f;
-            a0 += w0[0] * h0[0];
-            a0 += w0[1] * h0[3];
-            a0 += w0[2] * h0[6];
-            a0 += w0[3] * nv0;
-            a1 += w1[0] * h1[0];
-            a1 += w1[1] * h1[3];
-            a1 += w1[2] * h1[6];
-            a1 += w1[3] * nv1;
-            rr[c0] = (r0 + g0) + q4o_silu(a0);
-            rr[c1] = (r1 + g1) + q4o_silu(a1);
+
+            // Pass 4: normalized gated value, causal depthwise conv (dilation 3), and residual update.
+            for (uint i = tid; i < Q4O_PLE_D; i += 256u) {
+                uint c = base_c + i;
+                float r = rr[i];
+                float g = vr[i] * gate;
+                float nv = (g * inv_g) * norm_conv[c];
+                normed_save[t * p.normed_stride + c] = nv;
+
+                // Taps k*dil = 0, 3, 6 read virtual window indices t, t+3, t+6; tap 9 reads nv.
+                uint idx0 = t;
+                uint idx3 = t + Q4O_PLE_DIL;
+                uint idx6 = t + 2u * Q4O_PLE_DIL;
+                float h0 = idx0 < Q4O_PLE_HIST
+                    ? conv_in[idx0 * Q4O_PLE_HCD + c]
+                    : normed_save[(idx0 - Q4O_PLE_HIST) * p.normed_stride + c];
+                float h3 = idx3 < Q4O_PLE_HIST
+                    ? conv_in[idx3 * Q4O_PLE_HCD + c]
+                    : normed_save[(idx3 - Q4O_PLE_HIST) * p.normed_stride + c];
+                float h6 = idx6 < Q4O_PLE_HIST
+                    ? conv_in[idx6 * Q4O_PLE_HCD + c]
+                    : normed_save[(idx6 - Q4O_PLE_HIST) * p.normed_stride + c];
+
+                float a = 0.0f;
+                a += bf16_to_float(conv_w[c * Q4O_PLE_KERN + 0u]) * h0;
+                a += bf16_to_float(conv_w[c * Q4O_PLE_KERN + 1u]) * h3;
+                a += bf16_to_float(conv_w[c * Q4O_PLE_KERN + 2u]) * h6;
+                a += bf16_to_float(conv_w[c * Q4O_PLE_KERN + 3u]) * nv;
+                rr[i] = (r + g) + q4o_silu(a);
+            }
         }
-        for (uint k = 0u; k + 1u < Q4O_PLE_HIST; ++k) {
-            h0[k] = h0[k + 1u];
-            h1[k] = h1[k + 1u];
-        }
-        h0[Q4O_PLE_HIST - 1u] = nv0;
-        h1[Q4O_PLE_HIST - 1u] = nv1;
     }
+
+    // Write final 9-slot conv state for both normal and replay modes.
     for (uint k = 0u; k < Q4O_PLE_HIST; ++k) {
-        conv_out[k * Q4O_PLE_HCD + c0] = h0[k];
-        conv_out[k * Q4O_PLE_HCD + c1] = h1[k];
+        uint idx = p.n_tok + k;
+        for (uint i = tid; i < Q4O_PLE_D; i += 256u) {
+            uint c = base_c + i;
+            conv_out[k * Q4O_PLE_HCD + c] = idx < Q4O_PLE_HIST
+                ? conv_in[idx * Q4O_PLE_HCD + c]
+                : normed_save[(idx - Q4O_PLE_HIST) * p.normed_stride + c];
+        }
     }
 }
 

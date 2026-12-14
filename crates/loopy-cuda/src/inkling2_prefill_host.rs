@@ -83,7 +83,7 @@ pub fn e2m1_val(c: u8) -> f32 {
 
 /// Smallest UE4M3 code whose value is at least `s`, capped at 448 (code 0x7E). 0 for `s <= 0`.
 pub fn ue4m3_up(s: f32) -> u8 {
-    if !(s > 0.0) {
+    if s <= 0.0 || s.is_nan() {
         return 0;
     }
     if s >= UE4M3_MAX {
@@ -488,9 +488,9 @@ mod tests {
     fn e2m1_ref(a: f64) -> usize {
         let a = a.min(6.0);
         let mut best = 0usize;
-        for i in 1..8 {
+        for (i, &val) in E2M1.iter().enumerate().skip(1) {
             let db = (a - E2M1[best]).abs();
-            let di = (a - E2M1[i]).abs();
+            let di = (a - val).abs();
             if di < db || (di == db && i % 2 == 0) {
                 best = i;
             }
@@ -782,8 +782,8 @@ mod tests {
                 if t.class > 0 && t.n != 128 {
                     assert!(t.n > MOE_CLASS_PAIRS[t.class - 1], "rest tile {t:?} in a class too large");
                 }
-                for p in t.p0..t.p0 + t.n {
-                    covered[p] += 1;
+                for slot in covered.iter_mut().skip(t.p0).take(t.n) {
+                    *slot += 1;
                 }
             }
             assert!(covered.iter().all(|&c| c == 1), "every pair exactly once");

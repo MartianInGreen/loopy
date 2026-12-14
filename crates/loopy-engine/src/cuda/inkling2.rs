@@ -36,6 +36,7 @@
 //!   `LOOPY_INKLING2_PDL_MAX_TOK` (default 4), `LOOPY_INKLING2_PREFETCH`, `LOOPY_INKLING2_LPR`,
 //!   `LOOPY_INKLING2_TANH_GUARD`, `LOOPY_INKLING2_GEMV_RPW`, `LOOPY_INKLING2_GEMV_WAVES`,
 //!   `LOOPY_INKLING2_GATE_UP_RPW`, `LOOPY_INKLING2_DOWN_RPW`, `LOOPY_INKLING2_SMEM_KB`.
+//!
 //! All fused and unfused forms give the same bits (the fused kernels run the same arithmetic).
 //!
 //! Greedy decode takes the argmax of the soft-capped logits and the lower token id wins a tie,
@@ -936,11 +937,11 @@ impl CudaInkling2Engine {
                 rank,
                 ..Ink2CtrlArgs::default()
             };
-            for j in 0..3 {
+            for (j, &cur_ptr) in inp.iter().enumerate() {
                 a.w_down[j] = lp.down[j];
                 a.w_gain[j] = lp.gain_t[j];
                 a.w_forget[j] = lp.forget_t[j];
-                a.cur[j] = inp[j];
+                a.cur[j] = cur_ptr;
                 a.msg[j] = b.msg[j];
                 a.g[j] = b.ctrl_g[j];
                 a.out[j] = b.u_in[j];
@@ -1684,6 +1685,7 @@ impl CudaInkling2Engine {
     /// its reads on that stream. The cache state, and so every later token, is the same as
     /// after `prefill`. Returns `None`, with no sink calls, when the prompt does not take the
     /// fast path; the caller then runs the exact windows.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn prefill_fast_with_taps(
         &mut self,
         tokens: &[u32],
@@ -2217,7 +2219,7 @@ impl CudaInkling2Engine {
         };
         let active_bytes = self.weights.active_bytes_per_token() as f64;
 
-        let mut sampler = Sampler::new(cfg.sampling.clone());
+        let mut sampler = Sampler::new(cfg.sampling);
         let mut generated: Vec<u32> = Vec::with_capacity(cfg.max_tokens);
         let mut spec_stats = SpecStats::default();
         let mut stop_reason = StopReason::Length;

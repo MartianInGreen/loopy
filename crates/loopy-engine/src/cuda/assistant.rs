@@ -773,6 +773,7 @@ impl Gemma4Assistant {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_k(
         &mut self,
         main_weights: &ModelWeights,
@@ -1035,7 +1036,7 @@ impl Gemma4Assistant {
                 .upload_pod_async(stream, &host_tokens)?;
         }
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if let Some(prof) = profile.as_deref_mut() {
+        if let Some(prof) = profile {
             if prof.enabled {
                 prof.record_stage_timing(
                     "MTP Draft",

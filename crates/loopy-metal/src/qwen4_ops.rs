@@ -561,7 +561,7 @@ impl Qwen4OpsKernels {
             self.pso_threads(name, 256)?;
         }
         self.pso_threads("q4o_qsa_attn_prefill_mma", 512)?;
-        self.pso_threads("q4o_ple_fusion", 1024)?;
+        self.pso_threads("q4o_ple_fusion", 256)?;
         self.pso_threads("q4o_gdn", Q4O_GDN_THREADS)?;
         self.pso_threads("q4o_indexer_select", 1024)?;
         Ok(())
@@ -845,7 +845,7 @@ impl Qwen4OpsKernels {
             gate_eps: 1e-6,
             _pad: [0; 3],
         };
-        let pso = self.pso_threads("q4o_ple_fusion", 1024)?;
+        let pso = self.pso_threads("q4o_ple_fusion", 256)?;
         cmd.set_pipeline(&pso);
         cmd.set_view(0, b.ple_key);
         cmd.set_view(1, b.ple_val);
@@ -858,7 +858,7 @@ impl Qwen4OpsKernels {
         cmd.set_view(8, b.conv_out);
         cmd.set_view(9, b.normed_save);
         cmd.set_bytes(10, &p);
-        cmd.dispatch_threadgroups([4, 1, 1], [1024, 1, 1]);
+        cmd.dispatch_threadgroups([4, 1, 1], [256, 1, 1]);
         Ok(())
     }
 
@@ -1055,7 +1055,7 @@ impl Qwen4OpsKernels {
                 n_tok: sub_n as u32,
                 n_chunks: sub_c,
                 qkvz_stride: qkvz_stride as u32,
-                ba_stride: (2 * n_v_heads) as u32,
+                ba_stride: (2 * n_v_heads),
                 out_stride: value_dim as u32,
                 n_k_heads,
                 n_v_heads,
@@ -1147,6 +1147,7 @@ impl Qwen4OpsKernels {
         self.qsa_prep_mode(cmd, b, shape, start_pos, n_tok, has_indexer, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn qsa_prep_mode(
         &self,
         cmd: &CommandBatch<'_>,

@@ -1271,7 +1271,7 @@ fn test_inkling2_pack_layouts_roundtrip_bit_exact() {
     for (layer, ty, stem) in gu_types {
         let n_bytes = (d_gu / ty.block_size()) * ty.type_size() * (2 * ff_gu) * ne_gu;
         b.add_raw_tensor(
-            &format!("blk.{layer}.ffn_gate_up_exps.weight"),
+            format!("blk.{layer}.ffn_gate_up_exps.weight"),
             &[d_gu as u64, (2 * ff_gu) as u64, ne_gu as u64],
             ty,
             tile_fixture_blocks(stem, n_bytes),

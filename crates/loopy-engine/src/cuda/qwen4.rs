@@ -311,7 +311,7 @@ fn qwen4_pipe_enabled() -> bool {
 
 fn ple_fork_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_PLE_FORK").map_or(false, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LOOPY_QWEN4_PLE_FORK").is_ok_and(|v| v.trim() != "0"))
 }
 
 /// Prompts up to this many tokens prefill in windows of `MAX_VERIFY_TOKENS` through the same
@@ -1571,6 +1571,7 @@ pub struct CudaQwen4Engine {
     verify_tree3_graphs: [[Option<CudaGraphExec>; 2]; 3],
     mtp_cond_k1_graphs: HashMap<(usize, bool), CudaGraphExec>,
     mtp_cond_adaptive_graphs: HashMap<usize, CudaGraphExec>,
+    #[allow(clippy::type_complexity)]
     mtp_cond_k2_graphs: HashMap<(usize, usize, usize, bool, bool, u8, bool), CudaGraphExec>,
     cond_loop_state: Option<(Arc<CudaBuffer>, PinnedHostBuffer)>,
     cond_adaptive_state: Option<(Arc<CudaBuffer>, PinnedHostBuffer)>,
@@ -1614,6 +1615,17 @@ impl CudaQwen4Engine {
         let ple_join_event = CudaEvent::new()?;
         let kernels = CudaKernels::new();
         let cfg = weights.config();
+        if cfg.n_experts == 0
+            || cfg.n_experts > 256
+            || cfg.n_experts_used == 0
+            || cfg.n_experts_used > 32
+            || cfg.n_experts_used > cfg.n_experts
+        {
+            return Err(EngineError::Unsupported(format!(
+                "qwen4 CUDA: {} experts with top {} exceeds kernel limits (256 and 32)",
+                cfg.n_experts, cfg.n_experts_used
+            )));
+        }
 
         let ple_hasher = if cfg.has_ple() {
             Some(PleHasher::from_config(cfg)?)
@@ -6618,6 +6630,7 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_mtp_refresh_draft_body_mode_batch(
         &self,
         n_batch: u32,
@@ -7896,6 +7909,7 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_mtp_cond_k2_graph(
         &mut self,
         b0: usize,
@@ -8491,7 +8505,7 @@ impl CudaQwen4Engine {
             self.seq_len = start_pos + 1;
             if decode_timing_enabled() {
                 let wall_us = wall_start.elapsed().as_secs_f64() * 1e6;
-                decode_timing_record(ple_us, gpu_ms as f64 * 1000.0, wall_us);
+                decode_timing_record(ple_us, gpu_ms * 1000.0, wall_us);
             }
             return Ok(ForwardWindowOutput {
                 token_ids: vec![next_tok],
@@ -9754,7 +9768,7 @@ impl CudaQwen4Engine {
         Ok((drafts, probs, verify_tokens))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn mtp_adaptive_k2_cond(
         &mut self,
         cur_tok: u32,
@@ -9779,7 +9793,7 @@ impl CudaQwen4Engine {
             return Ok(None);
         }
         let key = (b0, b1, parity, sparse_k1, sparse_k2, refresh_kind, use_k2_pp);
-        if self.mtp_cond_k2_graphs.get(&key).is_none()
+        if !self.mtp_cond_k2_graphs.contains_key(&key)
             && self
                 .ensure_mtp_cond_k2_graph(
                     b0,
@@ -10445,6 +10459,7 @@ impl CudaQwen4Engine {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn run_mtp_cond_k1_burst(
         &mut self,
         cur_tok: u32,
@@ -10601,7 +10616,7 @@ impl CudaQwen4Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_mtp_cond_adaptive_burst(
         &mut self,
         cur_tok: u32,
@@ -11061,7 +11076,7 @@ impl CudaQwen4Engine {
         let ttft_ms = prefill_ms;
         let prefill_gpu_ms = prefill_out.gpu_ms;
 
-        let mut sampler = Sampler::new(cfg.sampling.clone());
+        let mut sampler = Sampler::new(cfg.sampling);
         let mut generated: Vec<u32> = Vec::with_capacity(cfg.max_tokens);
         let mut spec_stats = SpecStats::default();
         let mut stop_reason = StopReason::Length;

@@ -157,9 +157,9 @@ fn test_cuda_inkling2_window_matches_single_step_bitwise() {
         // One window, logits path.
         engine.prefill(&base, SamplingMode::Greedy).expect("prefill");
         let out = engine.forward_window(&window, SamplingMode::Logits).expect("window");
-        for i in 0..t {
+        for (i, want_h) in ref_hidden.iter().enumerate().take(t) {
             let h = bits(&engine.read_final_hidden(i).expect("hidden"));
-            assert_eq!(h, ref_hidden[i], "T={t}: final hidden of window token {i} differs");
+            assert_eq!(h, *want_h, "T={t}: final hidden of window token {i} differs");
         }
         assert_eq!(out.token_ids, ref_tokens, "T={t}: window tokens (logits path)");
         assert_eq!(bits(out.logits.as_ref().expect("logits")), ref_logits, "T={t}: last logits");
@@ -424,8 +424,8 @@ mod kernels {
         // Every scale byte ggml accepts, including the 0x7F zero and bit 7 set.
         let mut raw2 = raw.clone();
         for (b, blk) in raw2.chunks_mut(NVFP4_RAW_BLOCK_BYTES).enumerate() {
-            for s in 0..4 {
-                blk[s] = ((b * 4 + s) * 37 % 255) as u8;
+            for (s, slot) in blk.iter_mut().enumerate().take(4) {
+                *slot = ((b * 4 + s) * 37 % 255) as u8;
             }
         }
         let mut want2 = vec![0.0f32; src.len()];
@@ -752,9 +752,9 @@ fn test_real_inkling2_mini_cuda() {
         engine.prefill(&prompt, SamplingMode::Greedy).expect("prefill");
         let out = engine.forward_window(&window, SamplingMode::Greedy).expect("window");
         assert_eq!(out.token_ids, ref_tokens, "T={t}: window tokens");
-        for i in 0..t {
+        for (i, want_h) in ref_hidden.iter().enumerate().take(t) {
             let h = bits(&engine.read_final_hidden(i).expect("hidden"));
-            assert_eq!(h, ref_hidden[i], "T={t}: final hidden of window token {i}");
+            assert_eq!(h, *want_h, "T={t}: final hidden of window token {i}");
         }
     }
 

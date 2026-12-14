@@ -577,7 +577,7 @@ impl Loader<'_> {
                     if dims[0] as usize != cols || n_el != cols * rows {
                         return Err(EngineError::TensorError {
                             name,
-                            reason: format!("expected [{cols}, {rows}], got {:?}", dims),
+                            reason: format!("expected [{cols}, {rows}], got {dims:?}"),
                         });
                     }
                     if ggml_type == GgmlType::F8_E4M3 {

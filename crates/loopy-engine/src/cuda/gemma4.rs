@@ -771,8 +771,7 @@ impl Gemma4Engine {
             });
         }
         if sampling_mode == SamplingMode::Greedy
-            && n_tok >= 2
-            && n_tok <= MAX_VERIFY_TOKENS
+            && (2..=MAX_VERIFY_TOKENS).contains(&n_tok)
             && self.supports_indirect_decode()
         {
             self.kv.ensure_capacity(start_pos + n_tok)?;

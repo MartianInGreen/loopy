@@ -421,12 +421,12 @@ fn layer_seq(
             let rh: Vec<f64> = clip(&rh, hp.rel_clip).iter().map(|v| v * ts).collect();
             let kv_h = h / (nh / n_kv);
             let mut ls = Vec::new();
-            for j in 0..=t {
+            for (j, key_j) in keys.iter().enumerate().take(t + 1) {
                 let dist = t - j;
                 if is_swa && dist >= hp.n_swa {
                     continue;
                 }
-                let qk: f64 = keys[j][kv_h].iter().zip(&qh).map(|(a, b)| a * b).sum();
+                let qk: f64 = key_j[kv_h].iter().zip(&qh).map(|(a, b)| a * b).sum();
                 let bias: f64 = if dist < ext {
                     (0..rd).map(|r| rel_bias[dist * rd + r] * rh[r]).sum()
                 } else {
@@ -664,7 +664,7 @@ fn real_model_config_and_schedule() {
         assert_eq!(cfg.layer_phys(v.slot), v.phys);
     }
     // Every slot is visited exactly once.
-    let mut seen = vec![false; 48];
+    let mut seen = [false; 48];
     for v in &sched {
         assert!(!seen[v.slot]);
         seen[v.slot] = true;

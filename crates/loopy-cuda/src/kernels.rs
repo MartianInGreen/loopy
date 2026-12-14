@@ -136,6 +136,7 @@ impl CudaKernels {
         Self
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn repack_q4_0(
         &self,
         stream: &CudaStream,
@@ -334,6 +335,7 @@ impl CudaKernels {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn rms_norm(
         &self,
         stream: &CudaStream,
@@ -1268,11 +1270,11 @@ impl CudaKernels {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn prefill_warmup(&self, stream: &CudaStream) -> Result<()> {
         ffi::check_cuda(unsafe { ffi::loopy_cuda_prefill_warmup(stream.raw()) })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn lm_head_final_norm(
         &self,
         stream: &CudaStream,
@@ -1693,6 +1695,7 @@ impl CudaKernels {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn qwen4_split_q8_0_bitplane4(
         &self,
         stream: &CudaStream,
@@ -4636,6 +4639,7 @@ impl CudaKernels {
     }
 
     /// Repack unpacked CUDA Q8_0 rows (`q8_qs`/`q8_scales`) into linear-nibble Q4_0 (`q4_qs`/`q4_scales`).
+    #[allow(clippy::too_many_arguments)]
     pub fn qwen4_repack_q8_0_to_q4_0(
         &self,
         stream: &CudaStream,

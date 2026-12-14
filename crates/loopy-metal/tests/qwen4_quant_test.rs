@@ -869,10 +869,12 @@ struct MoeOut {
     res: Vec<f32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_moe(c: &Ctx, w: &Q4MoeWeights, cur: &[f32], ids: &[u32], tw: &[f32], res0: &[f32], hc_li: &[f32], n_tok: usize, grouped: bool) -> MoeOut {
     run_moe_k(c, &c.k, w, cur, ids, tw, res0, hc_li, n_tok, grouped)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_moe_k(c: &Ctx, k: &Qwen4QuantKernels, w: &Q4MoeWeights, cur: &[f32], ids: &[u32], tw: &[f32], res0: &[f32], hc_li: &[f32], n_tok: usize, grouped: bool) -> MoeOut {
     let (d, ff) = (w.d as usize, w.ff as usize);
     let shape = Q4HcShape::qwen4(d as u32, 4, 256, 1e-6);
@@ -972,7 +974,8 @@ fn check_moe(case: &MoeCase, seed: u64) {
     let one = run_moe(&c, &w, &cur[t * d..(t + 1) * d], &ids[t * 8..t * 8 + 8], &tw[t * 8..t * 8 + 8], &res0[t * 4 * d..(t + 1) * 4 * d], &hc_li[t * 260..(t + 1) * 260], 1, false);
     assert_bits_eq(&one.res, &per_tok.res[t * 4 * d..(t + 1) * 4 * d], &format!("{name} T1 vs T16"));
     // The experimental kernel variants (LOOPY_Q4_EXP bits) of the per-token form: same bits.
-    for exp in [7u32] {
+    {
+        let exp = 7u32;
         let mut k = c.k.clone();
         k.exp = exp;
         let v = run_moe_k(&c, &k, &w, &cur, &ids, &tw, &res0, &hc_li, t_max, false);
@@ -1039,7 +1042,7 @@ fn moe_gate_up_route_matches_select() {
 
 /// Paired 2-token MoE (`moe_gate_up_route_pair` + `moe_down_combine_pair`) against `moe_gate_up_route`
 /// + `moe_down_combine(..., n_tok = 2)` across overlapping, all-identical, and disjoint expert sets:
-/// must produce bit-identical `topk_ids`, `topk_w`, `inter`, `sh_gate`, and `res`.
+///   must produce bit-identical `topk_ids`, `topk_w`, `inter`, `sh_gate`, and `res`.
 #[test]
 fn moe_pair_matches_per_token() {
     let c = ctx();
@@ -1070,7 +1073,8 @@ fn moe_pair_matches_per_token() {
             let lv = c.f32s(&lg);
             let hv = c.f32s(&hc_li);
 
-            let run = |pair: bool| -> (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            type MoePairOut = (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+            let run = |pair: bool| -> MoePairOut {
                 let ids = c.zeros(2 * 8 * 4);
                 let tw = c.zeros(2 * 8 * 4);
                 let inter = c.zeros(2 * 9 * ff * 4);
@@ -2344,7 +2348,8 @@ fn bench_gemma31() {
         (c.bytes(&w), n)
     };
     // (name, matrices of one dispatch, uses per token)
-    let groups: Vec<(&str, Vec<(QuantType, usize, usize)>, f64)> = vec![
+    type BenchGroup<'a> = (&'a str, Vec<(QuantType, usize, usize)>, f64);
+    let groups: Vec<BenchGroup<'_>> = vec![
         ("qkv IQ2S+IQ2S+IQ3XXS", vec![(QuantType::IQ2S, 8192, d), (QuantType::IQ2S, 4096, d), (QuantType::IQ3XXS, 4096, d)], 50.0),
         ("qk full IQ2S 16384+2048", vec![(QuantType::IQ2S, 16384, d), (QuantType::IQ2S, 2048, d)], 10.0),
         ("o IQ3S 5376x8192", vec![(QuantType::IQ3S, d, 8192)], 50.0),
@@ -2764,7 +2769,7 @@ fn bench_xmoe_26b() {
         let plan = |cmd: &CommandBatch<'_>| {
             c.k.xmoe_plan(cmd, &exp_ids, &iplan, &pair_tok, &pair_kslot, &xp, dims, nt, n_exp as u32, ku, gv_max, du, fu, gv_gu_y, gv_dn_y).unwrap();
         };
-        c.run(|cmd| plan(cmd));
+        c.run(plan);
         let st = read_u32(&xp, 40);
         let mut cnt = vec![0u32; n_exp];
         for &e in &ids {
@@ -2782,7 +2787,8 @@ fn bench_xmoe_26b() {
         let w_router = c.f32s(&Rng::new(21).vec(n_exp * d, 0.05));
         let (gi_scale, dn_scale) = (c.f32s(&vec![1.0f32; d]), c.f32s(&vec![1.0f32; n_exp]));
         let (r_ids, r_wts) = (c.zeros(pairs * 4), c.zeros(pairs * 4));
-        let steps: Vec<(&str, Box<dyn Fn(&CommandBatch<'_>) + '_>)> = vec![
+        type BenchStep<'a> = (&'a str, Box<dyn Fn(&CommandBatch<'_>) + 'a>);
+        let steps: Vec<BenchStep<'_>> = vec![
             ("route", Box::new(|cmd| {
                 gk.moe_prefill_route(
                     cmd, QuantType::F32, &x, &w_router, &gi_scale, &dn_scale, &r_ids.buffer, &r_wts.buffer, &inter.buffer, &partial.buffer,
@@ -2790,7 +2796,7 @@ fn bench_xmoe_26b() {
                 )
                 .unwrap()
             })),
-            ("plan", Box::new(|cmd| plan(cmd))),
+            ("plan", Box::new(plan)),
             ("gather", Box::new(|cmd| c.k.xmoe_gather(cmd, &x, &xp, &xg, dims, du, du, ku).unwrap())),
             ("gv gate_up", Box::new(|cmd| ik.moe_prefill_gv_gate_up(cmd, gu_ty, &w_gu, &x, &iplan, &pair_tok, &pair_kslot, &inter, nt, du, fu, ku, du).unwrap())),
             ("tile gate_up", Box::new(|cmd| c.k.xmoe_gate_up(cmd, gu_ty, &w_gu, &xg, &xp, &ih, dims, du, fu, ku).unwrap())),

@@ -947,6 +947,7 @@ impl GdnFixture {
     }
 
     /// One `gdn` call; returns (out, conv_state, ssm_state).
+    #[allow(clippy::too_many_arguments)]
     fn call(&self, c: &Ctx, qkvz: &[f32], ba: &[f32], conv: &[f32], ssm: &[f32], t: usize, replay: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let (qb, bb) = (c.up(&qkvz[..t * QKVZ]), c.up(&ba[..t * 64]));
         let (ci, co) = (c.up(conv), c.zeros(3 * CONV_CH * 4));
@@ -1764,7 +1765,8 @@ fn qsa_fused_matches_unfused_bits() {
             let max_splits = q4o_attn_max_splits(start_pos as u32, n_tok as u32, Q4O_ATTN_SPLIT_KEYS) as usize;
             let part = c.zeros(q4o_attn_partial_floats(n_tok, max_splits, 16) * 4);
 
-            let run_mode = |fuse_prep: bool, fuse_merge: bool| -> (Vec<f32>, Vec<u16>, Vec<u16>, Vec<f32>, Vec<f32>, Vec<u32>) {
+            type QsaFuseOut = (Vec<f32>, Vec<u16>, Vec<u16>, Vec<f32>, Vec<f32>, Vec<u32>);
+            let run_mode = |fuse_prep: bool, fuse_merge: bool| -> QsaFuseOut {
                 let kc = c.up(&kc_init_read);
                 let vc = c.up(&vc_init_read);
                 let k_raw = c.up(&k_raw_init);

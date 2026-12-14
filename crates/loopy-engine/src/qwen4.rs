@@ -247,6 +247,7 @@ struct MtpScratch {
 }
 
 impl Scratch {
+    #[allow(clippy::too_many_arguments)]
     fn alloc(
         dev: &MetalDevice,
         cfg: &Qwen4Config,
@@ -1137,7 +1138,7 @@ impl MetalQwen4Engine {
         }
         if self.profiling {
             cmd.end_stage(stage)?;
-        } else if !self.no_barrier && !(!self.nb_stages.is_empty() && self.nb_stages.iter().any(|x| x == stage)) {
+        } else if !self.no_barrier && (self.nb_stages.is_empty() || !self.nb_stages.iter().any(|x| x == stage)) {
             cmd.memory_barrier_buffers();
         }
         Ok(())
@@ -1366,6 +1367,7 @@ impl MetalQwen4Engine {
     }
 
     /// `res_hc += 2 sigmoid(inject) * (W @ x)` (output projection with the HC epilogue).
+    #[allow(clippy::too_many_arguments)]
     fn enc_out_combine(&self, cmd: &CommandBatch<'_>, w: &Qwen4Tensor, x: &BufferView, x_stride: usize, t0: usize, n: usize, mode: Mode) -> Result<()> {
         let s = &self.s;
         let hcd = self.cfg().hc_dim();
@@ -1374,7 +1376,7 @@ impl MetalQwen4Engine {
         let epi = Q4Epilogue::HcCombine { hc_li: rows(&s.hc_li, t0, n, li), shape: self.hc_shape };
         let m = Self::mat(w, &res, hcd);
         match self.op_mode(mode, "proj") {
-            Mode::Seq if self.batch_mma && n >= 5 && n <= QWEN4_METAL_MAX_WINDOW => {
+            Mode::Seq if self.batch_mma && (5..=QWEN4_METAL_MAX_WINDOW).contains(&n) => {
                 self.q.gemm_batch(cmd, &m, x, x_stride as u32, n as u32, &epi)?
             }
             Mode::Seq => self.q.gemv_multi(cmd, std::slice::from_ref(&m), x, x_stride as u32, n as u32, &epi)?,
@@ -3381,7 +3383,7 @@ impl MetalQwen4Engine {
             eprintln!("[qwen4-profile] prefill\n{}", self.profile_table());
             self.reset_profile();
         }
-        let mut sampler = Sampler::new(cfg.sampling.clone());
+        let mut sampler = Sampler::new(cfg.sampling);
         let mut generated: Vec<u32> = Vec::with_capacity(cfg.max_tokens);
         let mut stop_reason = StopReason::Length;
         let mut stats = SpecStats::default();

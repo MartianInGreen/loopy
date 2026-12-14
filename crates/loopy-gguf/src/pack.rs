@@ -2373,6 +2373,7 @@ pub fn pack_qwen4_hc_up_col_major(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_moe_gate_up_pair_slab(
     ggml_type: GgmlType,
     body_bb: usize,

@@ -369,6 +369,7 @@ pub struct Qwen4QsaWeights {
     pub indexer: Option<Qwen4IndexerWeights>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum Qwen4AttentionWeights {
     Gdn(Qwen4GdnWeights),

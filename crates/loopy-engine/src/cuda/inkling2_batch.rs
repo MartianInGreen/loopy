@@ -1721,6 +1721,7 @@ impl BatchInkling2Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_dense_group(
         &self,
         x: u64,

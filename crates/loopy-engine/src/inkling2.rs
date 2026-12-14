@@ -460,10 +460,16 @@ impl MetalInkling2Engine {
                 cfg.conv_kernel
             )));
         }
-        if cfg.n_experts > INK2_MOE_PLAN_SLOTS {
+        if cfg.n_experts == 0 || cfg.n_experts > INK2_MOE_PLAN_SLOTS {
             return Err(EngineError::Unsupported(format!(
-                "inkling2: n_experts {} > {INK2_MOE_PLAN_SLOTS}",
+                "inkling2: n_experts {} must be in 1..={INK2_MOE_PLAN_SLOTS}",
                 cfg.n_experts
+            )));
+        }
+        if cfg.n_experts_used == 0 || cfg.n_experts_used > 16 || cfg.n_experts_used > cfg.n_experts {
+            return Err(EngineError::Unsupported(format!(
+                "inkling2: n_experts_used {} with n_experts {} exceeds Metal kernel limit 16",
+                cfg.n_experts_used, cfg.n_experts
             )));
         }
         if cfg.has_loop() && cfg.loop_gate_rank > 256 {
@@ -1021,6 +1027,7 @@ impl MetalInkling2Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enc_controllers(
         &self,
         cmd: &mut CommandBatch<'_>,
@@ -2272,6 +2279,7 @@ impl MetalInkling2Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enc_head(
         &self,
         cmd: &mut CommandBatch<'_>,
@@ -2697,7 +2705,7 @@ impl MetalInkling2Engine {
             self.reset_profile();
         }
 
-        let mut sampler = Sampler::new(cfg.sampling.clone());
+        let mut sampler = Sampler::new(cfg.sampling);
         let mut generated = Vec::with_capacity(cfg.max_tokens);
         let mut stop_reason = StopReason::Length;
         let mut spec_stats = SpecStats::default();
@@ -2809,10 +2817,10 @@ impl MetalInkling2Engine {
                 let mut n_commit = 0usize;
                 let mut next_anchor = anchor;
                 let mut emitted = Vec::with_capacity(1 + v);
-                for j in 0..=v {
-                    let g = ver.token_ids[j];
+                for (j, &g) in ver.token_ids.iter().enumerate().take(v + 1) {
                     n_commit = j + 1;
-                    if j < v && g == draft_toks[j] {
+                    let draft_match = j < v && draft_toks[j] == g;
+                    if draft_match {
                         accepted += 1;
                     }
                     if let Some(r) = is_stop(g) {
@@ -2822,7 +2830,7 @@ impl MetalInkling2Engine {
                     generated.push(g);
                     emitted.push(g);
                     let budget_hit = generated.len() >= cfg.max_tokens;
-                    if j == v || g != draft_toks[j] || budget_hit {
+                    if j == v || !draft_match || budget_hit {
                         next_anchor = g;
                         break;
                     }

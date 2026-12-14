@@ -650,7 +650,7 @@ impl CpuDSparkDrafter {
             }
             let base = self.base_logits(h)?;
             for (c, &bv) in col.iter_mut().zip(base.iter()) {
-                *c = bv + *c;
+                *c += bv;
             }
             let cap = cfg.final_logit_softcap;
             if cap > 0.0 {

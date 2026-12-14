@@ -1642,7 +1642,7 @@ pub fn quantize_row_mxfp4(src: &[f32]) -> Result<Vec<u8>> {
 
 /// Encodes a positive scale as UE4M3, matching `ggml_fp32_to_ue4m3`.
 pub fn fp32_to_ue4m3(x: f32) -> u8 {
-    if !(x > 0.0) {
+    if x <= 0.0 || x.is_nan() {
         return 0;
     }
     let x = x.min(448.0);

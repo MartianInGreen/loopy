@@ -1253,6 +1253,7 @@ fn prefill_tail_on() -> bool {
     *ON.get_or_init(|| std::env::var("LOOPY_GEMMA4_PREFILL_TAIL").map_or(true, |v| v.trim() != "0"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_prefill(
     device: &MetalDevice,
     kernels: &LoopyKernels,

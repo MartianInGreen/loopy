@@ -1451,7 +1451,8 @@ pub(crate) fn for_each_gpt4o_chunk<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
 
         // Alternatives 1 and 2: optional prefix character, a cased word, optional contraction.
         // The prefix is greedy, so each alternative tries with it first and then without.
-        let word_matchers: [fn(&[Gpt4oClass], usize) -> Option<usize>; 2] =
+        type WordMatcher = fn(&[Gpt4oClass], usize) -> Option<usize>;
+        let word_matchers: [WordMatcher; 2] =
             [gpt4o_word_lower_tail, gpt4o_word_upper_head];
         for matcher in word_matchers {
             let mut end = None;

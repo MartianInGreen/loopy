@@ -22,6 +22,7 @@ struct LayerKv {
 }
 
 impl LayerKv {
+    #[allow(clippy::too_many_arguments)]
     fn alloc(
         device: &CudaDevice,
         n_kv_heads: usize,
@@ -209,11 +210,9 @@ impl KvCache {
             new_cap *= 2;
         }
         let stream = self.device.default_stream();
-        for layer_opt in &mut self.layers {
-            if let Some(lkv) = layer_opt {
-                if !lkv.is_swa {
-                    lkv.grow_single(&self.device, stream, new_cap, self.seq_len)?;
-                }
+        for lkv in self.layers.iter_mut().flatten() {
+            if !lkv.is_swa {
+                lkv.grow_single(&self.device, stream, new_cap, self.seq_len)?;
             }
         }
         self.full_capacity = new_cap;
@@ -496,17 +495,15 @@ impl BatchedKvCache {
             new_cap *= 2;
         }
         let stream = self.device.default_stream();
-        for layer_opt in &mut self.layers {
-            if let Some(lkv) = layer_opt {
-                if !lkv.is_swa {
-                    lkv.grow_batched(
-                        &self.device,
-                        stream,
-                        self.max_batch,
-                        new_cap,
-                        &self.slot_lens,
-                    )?;
-                }
+        for lkv in self.layers.iter_mut().flatten() {
+            if !lkv.is_swa {
+                lkv.grow_batched(
+                    &self.device,
+                    stream,
+                    self.max_batch,
+                    new_cap,
+                    &self.slot_lens,
+                )?;
             }
         }
         self.full_slot_capacity = new_cap;

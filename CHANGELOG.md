@@ -25,7 +25,9 @@ All notable changes to loopy live in this file.
 - The GGUF parser stops array nesting at depth 16, so a crafted file cannot overflow the stack.
 - The tokenizer finds special tokens in one pass. A 256 KiB request used to take 82 s to tokenize. Token output is unchanged.
 - Gemma 4 files fail to load when `expert_used_count` is 0, above `expert_count`, or above the kernel's slot count.
+- `loopy pull` pins built-in aliases to immutable Hugging Face commit revisions and verifies SHA-256 digests after download, with `--sha256` for custom URLs and `--no-verify` to opt out.
 - `loopy pull` sends `HF_TOKEN` only to `https://huggingface.co` and its subdomains, and passes it to `curl` on stdin.
+- Inkling 2 Metal and Qwen4 CUDA engines enforce MoE expert count and top-k bounds against kernel array limits alongside Gemma 4.
 - The pack cache fingerprint samples 64 places across the tensor data. Packs are rebuilt once on the next load, and old files in `~/.cache/loopy/packs` can be deleted.
 - A streaming client that disconnects frees its slot at once.
 - Requests with more than 16 stop sequences, or a stop sequence over 256 bytes, get a 400.

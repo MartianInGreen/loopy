@@ -775,7 +775,7 @@ fn test_cuda_router_fused_matches_unfused() {
     let stream = CudaStream::new().expect("stream");
     let kernels = CudaKernels::new();
 
-    let mut seed = 0x0DDB_A11u64;
+    let mut seed = 0x00DD_BA11_u64;
     let mut rnd = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as u32
@@ -1806,18 +1806,20 @@ fn test_cuda_qwen4_cond_k2_matches_off() {
 
 #[test]
 fn test_cuda_qwen4_tree3_matches_off() {
-    let mut spec = MiniQwen4Spec::default();
-    spec.hidden_size = 512;
-    spec.n_heads = 8;
-    spec.n_kv_heads = 1;
-    spec.head_dim = 256;
-    spec.rope_dim = 64;
-    spec.ssm_state_size = 128;
-    spec.ssm_group_count = 2;
-    spec.ssm_time_step_rank = 4;
-    spec.indexer_n_heads = 2;
-    spec.indexer_head_dim = 64;
-    spec.indexer_top_k = 64;
+    let spec = MiniQwen4Spec {
+        hidden_size: 512,
+        n_heads: 8,
+        n_kv_heads: 1,
+        head_dim: 256,
+        rope_dim: 64,
+        ssm_state_size: 128,
+        ssm_group_count: 2,
+        ssm_time_step_rank: 4,
+        indexer_n_heads: 2,
+        indexer_head_dim: 64,
+        indexer_top_k: 64,
+        ..Default::default()
+    };
 
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
@@ -1878,18 +1880,20 @@ fn test_cuda_qwen4_tree3_matches_off() {
 #[test]
 fn test_cuda_qwen4_unified_tree3_matches_off() {
     for (top_k, prompt_len, max_tokens) in [(64usize, 16usize, 24usize), (16usize, 32usize, 36usize)] {
-        let mut spec = MiniQwen4Spec::default();
-        spec.hidden_size = 512;
-        spec.n_heads = 8;
-        spec.n_kv_heads = 1;
-        spec.head_dim = 256;
-        spec.rope_dim = 64;
-        spec.ssm_state_size = 128;
-        spec.ssm_group_count = 2;
-        spec.ssm_time_step_rank = 4;
-        spec.indexer_n_heads = 2;
-        spec.indexer_head_dim = 64;
-        spec.indexer_top_k = top_k;
+        let spec = MiniQwen4Spec {
+            hidden_size: 512,
+            n_heads: 8,
+            n_kv_heads: 1,
+            head_dim: 256,
+            rope_dim: 64,
+            ssm_state_size: 128,
+            ssm_group_count: 2,
+            ssm_time_step_rank: 4,
+            indexer_n_heads: 2,
+            indexer_head_dim: 64,
+            indexer_top_k: top_k,
+            ..Default::default()
+        };
 
         let bytes = build_mini_qwen4_gguf(&spec);
         let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
@@ -1988,18 +1992,20 @@ fn test_cuda_qwen4_unified_tree3_matches_off() {
 
 #[test]
 fn test_cuda_qwen4_adaptive_k2_matches_off() {
-    let mut spec = MiniQwen4Spec::default();
-    spec.hidden_size = 512;
-    spec.n_heads = 8;
-    spec.n_kv_heads = 1;
-    spec.head_dim = 256;
-    spec.rope_dim = 64;
-    spec.ssm_state_size = 128;
-    spec.ssm_group_count = 2;
-    spec.ssm_time_step_rank = 4;
-    spec.indexer_n_heads = 2;
-    spec.indexer_head_dim = 64;
-    spec.indexer_top_k = 64;
+    let spec = MiniQwen4Spec {
+        hidden_size: 512,
+        n_heads: 8,
+        n_kv_heads: 1,
+        head_dim: 256,
+        rope_dim: 64,
+        ssm_state_size: 128,
+        ssm_group_count: 2,
+        ssm_time_step_rank: 4,
+        indexer_n_heads: 2,
+        indexer_head_dim: 64,
+        indexer_top_k: 64,
+        ..Default::default()
+    };
 
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
@@ -2052,18 +2058,20 @@ fn test_cuda_qwen4_adaptive_k2_matches_off() {
 
 #[test]
 fn test_cuda_qwen4_k2_pingpong_matches_off() {
-    let mut spec = MiniQwen4Spec::default();
-    spec.hidden_size = 512;
-    spec.n_heads = 8;
-    spec.n_kv_heads = 1;
-    spec.head_dim = 256;
-    spec.rope_dim = 64;
-    spec.ssm_state_size = 128;
-    spec.ssm_group_count = 2;
-    spec.ssm_time_step_rank = 4;
-    spec.indexer_n_heads = 2;
-    spec.indexer_head_dim = 64;
-    spec.indexer_top_k = 64;
+    let spec = MiniQwen4Spec {
+        hidden_size: 512,
+        n_heads: 8,
+        n_kv_heads: 1,
+        head_dim: 256,
+        rope_dim: 64,
+        ssm_state_size: 128,
+        ssm_group_count: 2,
+        ssm_time_step_rank: 4,
+        indexer_n_heads: 2,
+        indexer_head_dim: 64,
+        indexer_top_k: 64,
+        ..Default::default()
+    };
 
     let bytes = build_mini_qwen4_gguf(&spec);
     let gguf = Arc::new(GgufFile::from_bytes(bytes).expect("parse synthetic qwen4 gguf"));
@@ -2234,7 +2242,7 @@ fn debug_real_qwen4_long_sparse_margin() {
         }
         ref_rows.push(row);
     }
-    eprintln!("[1tok] off tokens {:?}", off);
+    eprintln!("[1tok] off tokens {off:?}");
 
     for w in [2usize, 4] {
         engine.reset().expect("reset");
@@ -2328,7 +2336,7 @@ fn debug_real_qwen4_oracle_verify() {
         .expect("off")
         .token_ids;
 
-    eprintln!("[generate] Off tokens {:?}", off);
+    eprintln!("[generate] Off tokens {off:?}");
     for mode in [SpecMode::Suffix, SpecMode::Mtp { draft_len: 3 }, SpecMode::Auto] {
         let cfg_m = GenerateConfig {
             spec_mode: mode,
@@ -3039,9 +3047,9 @@ fn bench_cuda_qwen4_d1_kernels() {
         ];
         let mut exp_ids = Vec::with_capacity(max_tok * top_k);
         let mut exp_ws = Vec::with_capacity(max_tok * top_k);
-        for t in 0..max_tok {
-            for k in 0..top_k {
-                exp_ids.push(topk_lists[t][k]);
+        for list in topk_lists.iter().take(max_tok) {
+            for (k, &eid) in list.iter().enumerate().take(top_k) {
+                exp_ids.push(eid);
                 exp_ws.push((16 - k) as f32 / 100.0);
             }
         }
@@ -5101,9 +5109,9 @@ fn test_cuda_flash_attention_prefill_br64_parity() {
                     }
                 }
                 let mut denom = 0.0f64;
-                for ti in 0..=qi {
-                    let p = (scores[ti] - m).exp();
-                    scores[ti] = p;
+                for score in scores.iter_mut().take(qi + 1) {
+                    let p = (*score - m).exp();
+                    *score = p;
                     denom += p;
                 }
                 let dst = &mut cpu_out[(qi * n_heads + h) * hd..(qi * n_heads + h + 1) * hd];

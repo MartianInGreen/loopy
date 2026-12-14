@@ -547,6 +547,17 @@ impl BatchQwen4Engine {
         let stream = CudaStream::new()?;
         let kernels = CudaKernels::new();
         let cfg = weights.config();
+        if cfg.n_experts == 0
+            || cfg.n_experts > 256
+            || cfg.n_experts_used == 0
+            || cfg.n_experts_used > 32
+            || cfg.n_experts_used > cfg.n_experts
+        {
+            return Err(EngineError::Unsupported(format!(
+                "qwen4 batched CUDA: {} experts with top {} exceeds kernel limits (256 and 32)",
+                cfg.n_experts, cfg.n_experts_used
+            )));
+        }
 
         let max_batch = config.max_batch.clamp(1, MAX_BATCH_SEQS);
         let init_cap = config.initial_full_kv_capacity.max(256);
@@ -2847,6 +2858,7 @@ impl BatchQwen4Engine {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_batch_step(
         &mut self,
         active: &[(usize, u32)],
@@ -3104,6 +3116,7 @@ impl BatchQwen4Engine {
     }
 
     /// Runs one batched decode step across `active` slots and returns `(slot, logits)` for host sampling.
+    #[allow(clippy::type_complexity)]
     pub fn step_batch_logits(
         &mut self,
         active: &[(usize, u32)],

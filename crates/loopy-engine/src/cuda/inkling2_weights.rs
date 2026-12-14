@@ -567,7 +567,7 @@ impl Inkling2Weights {
         let output_res_query = up.vec("output_res_query.weight", d)?;
 
         let mut layers = Vec::with_capacity(config.n_phys_layers);
-        for il in 0..config.n_phys_layers {
+        for (il, &visits) in visits_per_layer.iter().enumerate().take(config.n_phys_layers) {
             let p = format!("blk.{il}");
             let is_swa = config.layer_is_swa[il];
             let rel_extent = config.layer_rel_extent(il);
@@ -576,7 +576,6 @@ impl Inkling2Weights {
                 rel_extent: rel_extent as u32,
                 ..Inkling2LayerWeights::default()
             };
-            let visits = visits_per_layer[il];
             let (wq, wq_rep) = up.mat_repack(&format!("{p}.attn_q"), d, q_dim, repack_attn_moe)?;
             lw.wq = wq;
             let (wk, wk_rep) = up.mat_repack(&format!("{p}.attn_k"), d, kv_dim, repack_attn_moe)?;

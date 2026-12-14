@@ -195,7 +195,7 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
 /// is `>= s`, or `0` for `s <= 0`. Matches `ink2_ue4m3_up` / `pf_ue4m3_up`.
 #[inline]
 pub fn ue4m3_up(s: f32) -> u8 {
-    if !(s > 0.0) {
+    if s <= 0.0 || s.is_nan() {
         return 0;
     }
     if s >= 448.0 {

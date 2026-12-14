@@ -126,7 +126,9 @@ fn test_e2e_synthetic_moe_cpu_ref_and_all_spec_modes() {
 
     let main_weights = ModelWeights::from_gguf(dev.clone(), Arc::clone(&moe_gguf)).unwrap();
     assert!(main_weights.is_zero_copy_mmap());
-    assert!(main_weights.pinned_bytes() > 0);
+    if main_weights.residency_set().raw().is_some() {
+        assert!(main_weights.pinned_bytes() > 0);
+    }
 
     let asst_weights = AssistantWeights::from_gguf(dev.clone(), Arc::clone(&asst_gguf)).unwrap();
     assert!(asst_weights.is_zero_copy_mmap());

@@ -625,7 +625,7 @@ fn route_counts(gpu: &mut Gpu, counts: &[usize]) -> Routed {
     assert!(counts.iter().all(|&c| c <= n_tok), "an expert cannot take a token twice");
     // Expert list sorted by expert. Token t takes entries t and t + n_tok, which differ because
     // no expert run is longer than n_tok.
-    let list: Vec<usize> = counts.iter().enumerate().flat_map(|(e, &c)| std::iter::repeat(e).take(c)).collect();
+    let list: Vec<usize> = counts.iter().enumerate().flat_map(|(e, &c)| std::iter::repeat_n(e, c)).collect();
     let mut logits = vec![0.0f32; n_tok * n_exp];
     for t in 0..n_tok {
         logits[t * n_exp + list[t]] = 5.0;
@@ -649,9 +649,9 @@ fn route_counts(gpu: &mut Gpu, counts: &[usize]) -> Routed {
     pf::route(&gpu.stream, &r).expect("route");
     let hdr = gpu.get_u32(r.plan, 16);
     let tiles = host::moe_plan_tiles(counts);
-    for c in 0..4 {
+    for (c, &got_tiles) in hdr.iter().enumerate().take(4) {
         let want = tiles.iter().filter(|t| t.class == c).count() as u32;
-        assert_eq!(hdr[c], want, "plan class {c}: {} tiles, host mirror {want}", hdr[c]);
+        assert_eq!(got_tiles, want, "plan class {c}: {got_tiles} tiles, host mirror {want}");
     }
     Routed {
         plan: r.plan,
@@ -1307,8 +1307,8 @@ fn test_kernel_track1_persistent_ctrl_batch_combine_conv_and_fa_v2() {
                 z[d + i] = msgs[c][t * d + i] as f64 * im;
             }
             let mut g_vec = vec![0.0f64; rank];
-            for r in 0..rank {
-                g_vec[r] = (0..2 * d).map(|k| dw[c][r * 2 * d + k] * z[k]).sum();
+            for (r, dst_r) in g_vec.iter_mut().enumerate() {
+                *dst_r = (0..2 * d).map(|k| dw[c][r * 2 * d + k] * z[k]).sum();
             }
             for i in 0..d {
                 let ag: f64 = (0..rank).map(|r| gw[c][r * d + i] * g_vec[r]).sum();

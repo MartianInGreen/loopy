@@ -100,7 +100,7 @@ fn test_mmap_nocopy_and_residency_set() {
         .view_range(offset, byte_slice.len())
         .expect("view_range");
 
-    let rs = dev.new_residency_set(8, Some("test_rs")).expect("residency set");
+    let rs = dev.new_residency_set_or_null(8, Some("test_rs"));
     for buf in backing.buffers() {
         rs.add_buffer(&buf);
     }

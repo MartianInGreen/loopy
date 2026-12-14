@@ -623,6 +623,7 @@ impl MetalDSparkDrafter {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn alloc_kv(
         dev: &MetalDevice,
         cfg: &DSparkConfig,
@@ -856,6 +857,7 @@ impl MetalDSparkDrafter {
 
     /// Encodes context K/V and Markov `f_rnn` injection for `n_tok` committed positions starting
     /// at `pos0 == self.n_ctx` reading from `tap_buf` (`[n_feats, tap_feat_stride]`) at row `tok_off`.
+    #[allow(clippy::too_many_arguments)]
     pub fn enc_inject<S>(
         &mut self,
         cmd: &mut CommandBatch<'_>,

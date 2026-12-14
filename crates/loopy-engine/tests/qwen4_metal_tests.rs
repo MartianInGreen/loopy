@@ -178,7 +178,7 @@ fn spec_block_timing() {
     for n in [1usize, 2, 3, 4, 8, 16, 1] {
         let mut ms = Vec::new();
         for _ in 0..6 {
-            let win: Vec<u32> = std::iter::once(cur).chain(std::iter::repeat(cur).take(n - 1)).collect();
+            let win: Vec<u32> = std::iter::once(cur).chain(std::iter::repeat_n(cur, n - 1)).collect();
             let t = std::time::Instant::now();
             let out = e.forward_window(&win, SamplingMode::Greedy).unwrap();
             ms.push((t.elapsed().as_secs_f64() * 1000.0, out.gpu_ms));
@@ -398,7 +398,7 @@ fn decode_bench() {
             );
         }
         if let Some(rt) = &ref_toks {
-            println!("DBTOK {pid} {:?}", rt);
+            println!("DBTOK {pid} {rt:?}");
         }
     }
     // Window and draft timing at the end of the short_qa prompt.

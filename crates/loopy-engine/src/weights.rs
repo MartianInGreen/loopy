@@ -266,7 +266,7 @@ fn route_q6k_to_q4q(layers: &mut [MainLayerWeights]) {
     }
     let ok = |w: &QuantWeight| w.qtype == QuantType::Q6K && w.packed_q4.is_none() && w.ne0 % 256 == 0;
     for l in layers {
-        let qkv = ok(&l.attn_q) && l.attn_k.as_ref().is_none_or(&ok) && l.attn_v.as_ref().is_none_or(&ok);
+        let qkv = ok(&l.attn_q) && l.attn_k.as_ref().is_none_or(ok) && l.attn_v.as_ref().is_none_or(ok);
         if qkv {
             l.attn_q.q4q = Q4qRoute::Windows;
             for w in [l.attn_k.as_mut(), l.attn_v.as_mut()].into_iter().flatten() {

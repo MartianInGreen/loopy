@@ -793,6 +793,7 @@ struct DenseSeg {
 /// Launches the GEMMs of segments that share one input. Quantized matrices with the same
 /// format and row length go into one multi-segment launch (up to eight). F32 and BF16 matrices
 /// run one by one on the BF16 tensor cores.
+#[allow(clippy::too_many_arguments)]
 fn dense_gemms(
     stream: &CudaStream,
     ctx: GemmCtx,
@@ -1302,6 +1303,7 @@ impl Inkling2FastPrefill {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_chunk(
         &mut self,
         stream: &CudaStream,
@@ -1362,6 +1364,7 @@ impl Inkling2FastPrefill {
         self.run_chunk_ops(stream, weights, slots, hist_rows, tokens.len(), pos0, taps)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_chunk_ops(
         &mut self,
         stream: &CudaStream,
@@ -1519,8 +1522,8 @@ impl Inkling2FastPrefill {
                     };
                     stage(profile, stream, S_CTRL, || pf::ctrl_batch(stream, &batch))?;
                 } else {
-                    for j in 0..3 {
-                        let (cur, msg, out) = (inp[j], b.msg[j], b.u_in[j]);
+                    for (j, &cur) in inp.iter().enumerate() {
+                        let (msg, out) = (b.msg[j], b.u_in[j]);
                         stage(profile, stream, S_CTRL, || controller(stream, ctx, b, lp, j, cur, msg, out, n, d))?;
                     }
                 }
