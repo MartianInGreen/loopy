@@ -167,10 +167,18 @@ fn resolve_pack(gguf: &GgufFile) -> Option<Arc<LoopyPack>> {
     {
         return None;
     }
-    let pack_path: PathBuf = std::env::var_os("LOOPY_PACK_PATH")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| LoopyPack::default_cache_path(gguf));
+    let pack_path: PathBuf = match std::env::var_os("LOOPY_PACK_PATH").filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => match LoopyPack::default_cache_path(gguf) {
+            Ok(path) => path,
+            Err(e) => {
+                if std::env::var_os("LOOPY_VERBOSE").is_some() {
+                    eprintln!("[loopy] qwen4: {e}; using raw GGUF");
+                }
+                return None;
+            }
+        },
+    };
     let expected_fp = LoopyPack::fingerprint_gguf(gguf);
 
     if pack_path.exists() {

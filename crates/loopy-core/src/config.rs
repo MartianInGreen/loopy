@@ -139,6 +139,11 @@ impl GemmaConfig {
         let context_length = arch_opt_usize(gguf, prefix, "context_length").unwrap_or(8192);
         let feed_forward_length = arch_usize(gguf, prefix, "feed_forward_length")?;
         let n_heads = arch_usize(gguf, prefix, "attention.head_count")?;
+        if n_heads == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "{prefix}.attention.head_count cannot be 0"
+            )));
+        }
 
         let vocab_size = gguf
             .tensor("token_embd.weight")
@@ -152,6 +157,7 @@ impl GemmaConfig {
 
         let n_experts = arch_opt_usize(gguf, prefix, "expert_count").unwrap_or(0);
         let n_experts_used = arch_opt_usize(gguf, prefix, "expert_used_count").unwrap_or(0);
+        check_expert_counts(n_experts, n_experts_used)?;
         let expert_feed_forward_length =
             arch_opt_usize(gguf, prefix, "expert_feed_forward_length").unwrap_or(0);
 
@@ -366,6 +372,36 @@ impl GemmaConfig {
         self.n_experts > 0 && self.n_experts_used > 0
     }
 
+    /// Checks the MoE shape against the fixed array sizes in a backend's kernels.
+    ///
+    /// The kernels write one entry per selected expert into arrays of `max_experts_used`
+    /// slots and index per-expert arrays of `max_experts` slots. A model past either
+    /// limit must not reach them. Models without experts always pass.
+    pub fn check_moe_limits(
+        &self,
+        backend: &str,
+        max_experts: usize,
+        max_experts_used: usize,
+    ) -> Result<()> {
+        if self.n_experts == 0 {
+            return Ok(());
+        }
+        check_expert_counts(self.n_experts, self.n_experts_used)?;
+        if self.n_experts > max_experts {
+            return Err(CoreError::InvalidConfig(format!(
+                "expert_count={} exceeds {backend} limit {max_experts}",
+                self.n_experts
+            )));
+        }
+        if self.n_experts_used > max_experts_used {
+            return Err(CoreError::InvalidConfig(format!(
+                "expert_used_count={} exceeds {backend} limit {max_experts_used}",
+                self.n_experts_used
+            )));
+        }
+        Ok(())
+    }
+
     pub fn is_assistant(&self) -> bool {
         self.variant == GemmaVariant::Gemma4Assistant
     }
@@ -421,6 +457,17 @@ impl GemmaConfig {
     }
 }
 
+/// A model with experts must use at least one of them per token and no more than it has.
+/// The routers pick `n_experts_used` distinct experts.
+fn check_expert_counts(n_experts: usize, n_experts_used: usize) -> Result<()> {
+    if n_experts > 0 && (n_experts_used == 0 || n_experts_used > n_experts) {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid MoE expert counts: expert_count={n_experts}, expert_used_count={n_experts_used}"
+        )));
+    }
+    Ok(())
+}
+
 fn arch_usize(gguf: &GgufFile, prefix: &str, suffix: &str) -> Result<usize> {
     let key = format!("{prefix}.{suffix}");
     gguf.get_metadata(&key)
@@ -436,4 +483,99 @@ fn arch_opt_usize(gguf: &GgufFile, prefix: &str, suffix: &str) -> Option<usize> 
 fn arch_opt_f32(gguf: &GgufFile, prefix: &str, suffix: &str) -> Option<f32> {
     let key = format!("{prefix}.{suffix}");
     gguf.get_f32(&key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopy_gguf::{GgufArray, GgufBuilder};
+
+    /// Smallest metadata set `GemmaConfig::from_gguf` accepts. No tensors.
+    fn gemma4_gguf(n_heads: u32, experts: Option<(u32, u32)>) -> GgufFile {
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "gemma4")
+            .kv_u32("gemma4.block_count", 2)
+            .kv_u32("gemma4.embedding_length", 64)
+            .kv_u32("gemma4.feed_forward_length", 128)
+            .kv_u32("gemma4.attention.head_count", n_heads)
+            .kv_array(
+                "tokenizer.ggml.tokens",
+                GgufArray::String(vec!["a".to_string(), "b".to_string()]),
+            );
+        if let Some((count, used)) = experts {
+            b = b
+                .kv_u32("gemma4.expert_count", count)
+                .kv_u32("gemma4.expert_used_count", used)
+                .kv_u32("gemma4.expert_feed_forward_length", 32);
+        }
+        GgufFile::from_bytes(b.build()).unwrap()
+    }
+
+    fn config_err(n_heads: u32, experts: Option<(u32, u32)>) -> String {
+        match GemmaConfig::from_gguf(&gemma4_gguf(n_heads, experts)) {
+            Ok(_) => panic!("config loaded with n_heads={n_heads} experts={experts:?}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn dense_and_moe_configs_load() {
+        let dense = GemmaConfig::from_gguf(&gemma4_gguf(4, None)).unwrap();
+        assert_eq!(dense.variant, GemmaVariant::Gemma4Dense);
+        assert!(!dense.is_moe());
+        assert_eq!(dense.head_dim_full, 16);
+
+        let moe = GemmaConfig::from_gguf(&gemma4_gguf(4, Some((8, 2)))).unwrap();
+        assert_eq!(moe.variant, GemmaVariant::Gemma4MoE);
+        assert!(moe.is_moe());
+        assert_eq!((moe.n_experts, moe.n_experts_used), (8, 2));
+
+        // Using every expert is allowed.
+        let all = GemmaConfig::from_gguf(&gemma4_gguf(4, Some((8, 8)))).unwrap();
+        assert_eq!(all.n_experts_used, 8);
+    }
+
+    #[test]
+    fn zero_head_count_is_an_error() {
+        let msg = config_err(0, None);
+        assert!(msg.contains("head_count cannot be 0"), "{msg}");
+    }
+
+    #[test]
+    fn moe_with_zero_experts_used_is_an_error() {
+        let msg = config_err(4, Some((8, 0)));
+        assert!(msg.contains("expert_count=8, expert_used_count=0"), "{msg}");
+    }
+
+    #[test]
+    fn more_experts_used_than_experts_is_an_error() {
+        let msg = config_err(4, Some((8, 9)));
+        assert!(msg.contains("expert_count=8, expert_used_count=9"), "{msg}");
+        let msg = config_err(4, Some((8, u32::MAX)));
+        assert!(msg.contains("invalid MoE expert counts"), "{msg}");
+    }
+
+    #[test]
+    fn backend_limits_reject_oversized_moe_shapes() {
+        let moe = GemmaConfig::from_gguf(&gemma4_gguf(4, Some((64, 8)))).unwrap();
+        // Exactly at both limits.
+        moe.check_moe_limits("test", 64, 8).unwrap();
+        moe.check_moe_limits("test", 128, 16).unwrap();
+
+        let msg = moe.check_moe_limits("test", 64, 7).unwrap_err().to_string();
+        assert!(msg.contains("expert_used_count=8 exceeds test limit 7"), "{msg}");
+        let msg = moe.check_moe_limits("test", 63, 8).unwrap_err().to_string();
+        assert!(msg.contains("expert_count=64 exceeds test limit 63"), "{msg}");
+
+        // A config built by hand can skip `from_gguf`, so the counts are checked again.
+        let mut bad = moe.clone();
+        bad.n_experts_used = 0;
+        assert!(bad.check_moe_limits("test", 128, 16).is_err());
+        bad.n_experts_used = 65;
+        assert!(bad.check_moe_limits("test", 128, 128).is_err());
+
+        // Dense models have nothing to check.
+        let dense = GemmaConfig::from_gguf(&gemma4_gguf(4, None)).unwrap();
+        dense.check_moe_limits("test", 0, 0).unwrap();
+    }
 }

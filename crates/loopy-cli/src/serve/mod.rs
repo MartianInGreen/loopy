@@ -5,7 +5,7 @@ pub mod parser;
 pub mod protocol;
 pub mod web;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -97,9 +97,12 @@ pub struct ServeArgs {
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Allowed CORS `Access-Control-Allow-Origin` header value.
-    #[arg(long, default_value = "*")]
-    pub cors_origin: String,
+    /// Send CORS headers with this `Access-Control-Allow-Origin` value, for example
+    /// `https://app.example.com` or `*`. Unset by default: no CORS headers are sent, so
+    /// pages on other origins cannot call the API from a browser. The built-in Web UI is
+    /// same-origin and does not need this.
+    #[arg(long, value_name = "ORIGIN")]
+    pub cors_origin: Option<String>,
 
     /// Maximum queued requests waiting for slots before returning HTTP 429.
     #[arg(long, default_value_t = 64)]
@@ -148,7 +151,10 @@ pub struct AppState {
     pub timeout_secs: u64,
     pub default_reasoning_effort: ReasoningEffort,
     pub api_key: Option<String>,
-    pub cors_origin: String,
+    /// `Access-Control-Allow-Origin` value. `None` sends no CORS headers.
+    pub cors_origin: Option<String>,
+    /// Most input bytes one token can cover, see `protocol::max_token_bytes`.
+    pub max_token_bytes: usize,
     pub no_ui: bool,
     pub created_unix: u64,
     pub req_counter: Arc<AtomicU64>,
@@ -185,24 +191,30 @@ fn extract_client_api_key(req: &Request) -> Option<String> {
     None
 }
 
-fn apply_cors_and_req_id(resp: &mut Response, cors_origin: &str, req_id: &str) {
+/// Adds the request id, and the CORS headers when `--cors-origin` is set. Without the
+/// flag the response carries no CORS header at all, and browsers block cross-origin reads.
+fn apply_cors_and_req_id(resp: &mut Response, cors_origin: Option<&str>, req_id: &str) {
     let headers = resp.headers_mut();
-    if let Ok(origin) = HeaderValue::from_str(cors_origin) {
+    let origin = cors_origin
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .and_then(|o| HeaderValue::from_str(o).ok());
+    if let Some(origin) = origin {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type, X-Api-Key, Anthropic-Version, X-Request-Id"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("X-Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S"),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, X-Api-Key, Anthropic-Version, X-Request-Id"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Request-Id, X-Loopy-TTFT-Ms, X-Loopy-Decode-Tok-S"),
-    );
-    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     if let Ok(val) = HeaderValue::from_str(req_id) {
         headers.insert(HeaderName::from_static("x-request-id"), val);
     }
@@ -225,9 +237,11 @@ async fn request_middleware(
             format!("req_loopy_{n}")
         });
 
+    // A preflight gets 204 either way. Without `--cors-origin` it has no allow-origin
+    // header, so the browser refuses the cross-origin request that would follow.
     if req.method() == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_and_req_id(&mut resp, &state.cors_origin, &req_id);
+        apply_cors_and_req_id(&mut resp, state.cors_origin.as_deref(), &req_id);
         return resp;
     }
 
@@ -254,7 +268,7 @@ async fn request_middleware(
                             "Invalid or missing Bearer token or x-api-key header.",
                         )
                     };
-                    apply_cors_and_req_id(&mut resp, &state.cors_origin, &req_id);
+                    apply_cors_and_req_id(&mut resp, state.cors_origin.as_deref(), &req_id);
                     return resp;
                 }
             }
@@ -262,7 +276,7 @@ async fn request_middleware(
     }
 
     let mut resp = next.run(req).await;
-    apply_cors_and_req_id(&mut resp, &state.cors_origin, &req_id);
+    apply_cors_and_req_id(&mut resp, state.cors_origin.as_deref(), &req_id);
     resp
 }
 
@@ -308,6 +322,17 @@ async fn shutdown_signal(metrics: Arc<ServerMetrics>) {
         let _ = tokio::signal::ctrl_c().await;
     }
     metrics.ready.store(false, Ordering::Relaxed);
+}
+
+/// Warning text for a server that other machines can reach without a key. `None` when
+/// the bind address is loopback or a key is set.
+fn open_network_warning(ip: IpAddr, auth_enabled: bool) -> Option<String> {
+    if auth_enabled || ip.is_loopback() {
+        return None;
+    }
+    Some(format!(
+        "warning: the server is bound to {ip}, so other machines on the network can reach it, and no API key is set. Anyone who can connect can use the model. Set a key with --api-key or LOOPY_API_KEY."
+    ))
 }
 
 fn build_model_ids(
@@ -628,7 +653,8 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         timeout_secs: args.timeout_secs.max(1),
         default_reasoning_effort: default_effort,
         api_key,
-        cors_origin: args.cors_origin,
+        cors_origin: args.cors_origin.filter(|o| !o.trim().is_empty()),
+        max_token_bytes: protocol::max_token_bytes(&tokenizer),
         no_ui: args.no_ui,
         created_unix: protocol::unix_timestamp(),
         req_counter: Arc::new(AtomicU64::new(1)),
@@ -651,6 +677,9 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         if auth_enabled { "Bearer / x-api-key enabled" } else { "open (set --api-key or LOOPY_API_KEY to lock)" },
         if args.no_ui { "disabled (--no-ui)" } else { "http://<host>:<port>/" }
     );
+    if let Some(warning) = open_network_warning(addr.ip(), auth_enabled) {
+        eprintln!("{warning}");
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(metrics))
@@ -695,7 +724,8 @@ mod tests {
             timeout_secs: 30,
             default_reasoning_effort: ReasoningEffort::Off,
             api_key: api_key.map(|s| s.to_string()),
-            cors_origin: "*".to_string(),
+            cors_origin: None,
+            max_token_bytes: protocol::max_token_bytes(&tokenizer),
             no_ui: false,
             created_unix: 1_700_000_000,
             req_counter: Arc::new(AtomicU64::new(1)),
@@ -743,7 +773,8 @@ mod tests {
             timeout_secs: 30,
             default_reasoning_effort: ReasoningEffort::Off,
             api_key: None,
-            cors_origin: "*".to_string(),
+            cors_origin: None,
+            max_token_bytes: protocol::max_token_bytes(&tokenizer),
             no_ui: false,
             created_unix: 1_700_000_000,
             req_counter: Arc::new(AtomicU64::new(1)),
@@ -799,9 +830,19 @@ mod tests {
         let asset = send_http(addr, "GET", "/assets/markdown.js", None).await;
         assert!(asset.contains("200 OK") && asset.contains("LoopyMarkdown"), "{asset}");
 
+        // No `--cors-origin`: a preflight and a normal response carry no CORS headers.
         let opt = send_http(addr, "OPTIONS", "/v1/chat/completions", None).await;
         assert!(opt.contains("204 No Content"), "{opt}");
-        assert!(opt.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(!opt.to_ascii_lowercase().contains("access-control-"), "{opt}");
+        assert!(opt.to_ascii_lowercase().contains("x-request-id:"), "{opt}");
+        let ui_from_other_origin =
+            send_http_with_headers(addr, "GET", "/health", &[("Origin", "https://evil.example")], None)
+                .await;
+        assert!(ui_from_other_origin.contains("200 OK"), "{ui_from_other_origin}");
+        assert!(
+            !ui_from_other_origin.to_ascii_lowercase().contains("access-control-"),
+            "{ui_from_other_origin}"
+        );
 
         let health = send_http(addr, "GET", "/health", None).await;
         assert!(health.contains("200 OK") && health.contains("gemma-4-mini"), "{health}");
@@ -930,6 +971,87 @@ mod tests {
             "{ctx_err}"
         );
 
+        // A prompt too large for the context in bytes is rejected before tokenizing.
+        let huge_text = "word ".repeat(40_000);
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "gemma-4-mini",
+                    "messages": [{"role": "user", "content": huge_text}],
+                    "max_tokens": 4
+                }),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({ "model": "gemma-4-mini", "prompt": huge_text, "max_tokens": 4 }),
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({
+                    "model": "gemma-4-mini",
+                    "messages": [{"role": "user", "content": huge_text}],
+                    "max_tokens": 4
+                }),
+            ),
+        ] {
+            let resp = send_http_with_headers(
+                addr,
+                "POST",
+                path,
+                &[("Authorization", "Bearer secret-token-123")],
+                Some(&body.to_string()),
+            )
+            .await;
+            assert!(resp.contains("400 Bad Request"), "{path}: {resp}");
+            assert!(resp.contains("bytes, which cannot fit in --ctx-size=64"), "{path}: {resp}");
+            if path != "/v1/messages" {
+                assert!(resp.contains("context_length_exceeded"), "{path}: {resp}");
+            }
+        }
+
+        // Stop lists are capped in count and in length per entry.
+        let many_stops: Vec<String> =
+            (0..parser::MAX_STOP_SEQUENCES + 1).map(|i| format!("stop{i}")).collect();
+        let ok_stops: Vec<String> =
+            (0..parser::MAX_STOP_SEQUENCES).map(|i| format!("stop{i}")).collect();
+        let long_stop = vec!["x".repeat(parser::MAX_STOP_SEQUENCE_BYTES + 1)];
+        for (path, key) in [
+            ("/v1/chat/completions", "stop"),
+            ("/v1/completions", "stop"),
+            ("/v1/messages", "stop_sequences"),
+        ] {
+            let body_with = |stops: &[String]| {
+                let mut body = if path == "/v1/completions" {
+                    serde_json::json!({ "model": "gemma-4-mini", "prompt": "hi", "max_tokens": 2 })
+                } else {
+                    serde_json::json!({
+                        "model": "gemma-4-mini",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 2
+                    })
+                };
+                body[key] = serde_json::json!(stops);
+                body.to_string()
+            };
+            let auth = [("Authorization", "Bearer secret-token-123")];
+            let too_many =
+                send_http_with_headers(addr, "POST", path, &auth, Some(&body_with(&many_stops))).await;
+            assert!(
+                too_many.contains("400 Bad Request") && too_many.contains("Too many stop sequences"),
+                "{path}: {too_many}"
+            );
+            let too_long =
+                send_http_with_headers(addr, "POST", path, &auth, Some(&body_with(&long_stop))).await;
+            assert!(
+                too_long.contains("400 Bad Request") && too_long.contains("Stop sequence too long"),
+                "{path}: {too_long}"
+            );
+            let at_limit =
+                send_http_with_headers(addr, "POST", path, &auth, Some(&body_with(&ok_stops))).await;
+            assert!(at_limit.contains("200 OK"), "{path}: {at_limit}");
+        }
+
         // Queue limit returns 429 rate_limit_exceeded.
         metrics.queued_requests.store(16, Ordering::Relaxed);
         let ok_body = r#"{"model":"gemma-4-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
@@ -944,6 +1066,55 @@ mod tests {
         assert!(busy.contains("429 Too Many Requests") && busy.contains("rate_limit_exceeded"), "{busy}");
 
         server.abort();
+    }
+
+    #[test]
+    fn cors_headers_need_the_flag() {
+        let header_names = |cors: Option<&str>| {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            apply_cors_and_req_id(&mut resp, cors, "req_1");
+            let mut names: Vec<String> =
+                resp.headers().keys().map(|k| k.as_str().to_string()).collect();
+            names.sort();
+            (names, resp)
+        };
+
+        // Unset, empty and blank all mean no CORS headers.
+        for cors in [None, Some(""), Some("  ")] {
+            let (names, _) = header_names(cors);
+            assert_eq!(names, vec!["x-request-id".to_string()], "{cors:?}");
+        }
+
+        for origin in ["*", "https://app.example"] {
+            let (names, resp) = header_names(Some(origin));
+            assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            assert_eq!(
+                names,
+                vec![
+                    "access-control-allow-headers".to_string(),
+                    "access-control-allow-methods".to_string(),
+                    "access-control-allow-origin".to_string(),
+                    "access-control-expose-headers".to_string(),
+                    "vary".to_string(),
+                    "x-request-id".to_string(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn open_network_warning_fires_only_without_a_key_off_loopback() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for addr in ["127.0.0.1", "127.8.9.10", "::1"] {
+            assert_eq!(open_network_warning(ip(addr), false), None, "{addr}");
+            assert_eq!(open_network_warning(ip(addr), true), None, "{addr}");
+        }
+        for addr in ["0.0.0.0", "192.168.1.20", "10.0.0.5", "::", "2001:db8::1"] {
+            assert_eq!(open_network_warning(ip(addr), true), None, "{addr}");
+            let msg = open_network_warning(ip(addr), false).unwrap();
+            assert!(msg.contains("--api-key") && msg.contains("LOOPY_API_KEY"), "{msg}");
+            assert!(msg.contains(addr), "{msg}");
+        }
     }
 
     #[tokio::test]

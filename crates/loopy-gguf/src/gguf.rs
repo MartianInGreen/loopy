@@ -10,6 +10,16 @@ use crate::quant::{dequantize_tensor_to_f32, GgmlType};
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 pub const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 
+/// Deepest allowed nesting of metadata arrays. An array stored directly in a key has depth 1.
+const MAX_ARRAY_DEPTH: usize = 16;
+/// Smallest metadata entry: key length (8), value type (4), one value byte.
+const MIN_KV_BYTES: usize = 13;
+/// Smallest tensor entry: name length (8), ndims (4), one dim (8), type (4), offset (8).
+const MIN_TENSOR_BYTES: usize = 32;
+/// Most entries reserved up front for containers whose in-memory entry is larger than its
+/// smallest encoding in the file. Larger containers grow as entries are read.
+const MAX_PREALLOC_ENTRIES: usize = 1 << 16;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GgufArray {
     U8(Vec<u8>),
@@ -268,18 +278,23 @@ impl GgufFile {
             return Err(GgufError::UnsupportedVersion(version));
         }
 
-        let tensor_count = usize::try_from(cursor.read_u64()?)
-            .map_err(|_| GgufError::UnexpectedEof { offset: cursor.pos, need: 0 })?;
-        let kv_count = usize::try_from(cursor.read_u64()?)
-            .map_err(|_| GgufError::UnexpectedEof { offset: cursor.pos, need: 0 })?;
+        // The counts come from the file. Check them against the bytes that are left
+        // before they size any allocation.
+        let raw_tensor_count = cursor.read_u64()?;
+        let raw_kv_count = cursor.read_u64()?;
+        let tensor_count =
+            cursor.check_count("tensor count", raw_tensor_count, MIN_TENSOR_BYTES)?;
+        let kv_count = cursor.check_count("metadata count", raw_kv_count, MIN_KV_BYTES)?;
 
-        let mut metadata = HashMap::with_capacity(kv_count);
+        let mut metadata = HashMap::with_capacity(kv_count.min(MAX_PREALLOC_ENTRIES));
         for _ in 0..kv_count {
             let key = cursor.read_string()?;
             let val_type = cursor.read_u32()?;
             let val = read_gguf_value(&mut cursor, val_type)?;
             metadata.insert(key, val);
         }
+        // The metadata is consumed, so the bound on the tensor table is tighter now.
+        cursor.check_count("tensor count", raw_tensor_count, MIN_TENSOR_BYTES)?;
 
         let alignment = match metadata.get("general.alignment") {
             Some(v) => {
@@ -295,8 +310,8 @@ impl GgufFile {
             None => GGUF_DEFAULT_ALIGNMENT,
         };
 
-        let mut tensors = Vec::with_capacity(tensor_count);
-        let mut tensor_index = HashMap::with_capacity(tensor_count);
+        let mut tensors = Vec::with_capacity(tensor_count.min(MAX_PREALLOC_ENTRIES));
+        let mut tensor_index = HashMap::with_capacity(tensor_count.min(MAX_PREALLOC_ENTRIES));
         for i in 0..tensor_count {
             let name = cursor.read_string()?;
             let ndims = cursor.read_u32()?;
@@ -541,6 +556,25 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    /// Returns `count` as `usize` if the rest of the file can hold that many elements of
+    /// at least `min_elem_bytes` each.
+    fn check_count(&self, what: &'static str, count: u64, min_elem_bytes: usize) -> Result<usize> {
+        let max = self.remaining() / min_elem_bytes;
+        match usize::try_from(count) {
+            Ok(n) if n <= max => Ok(n),
+            _ => Err(GgufError::CountTooLarge {
+                what,
+                count,
+                max,
+                offset: self.pos,
+            }),
+        }
+    }
+
     fn read_exact_array<const N: usize>(&mut self) -> Result<[u8; N]> {
         let s = self.read_slice(N)?;
         let mut arr = [0u8; N];
@@ -614,7 +648,7 @@ fn read_gguf_value(c: &mut Cursor<'_>, val_type: u32) -> Result<GgufValue> {
         6 => Ok(GgufValue::F32(c.read_f32()?)),
         7 => Ok(GgufValue::Bool(c.read_bool()?)),
         8 => Ok(GgufValue::String(c.read_string()?)),
-        9 => Ok(GgufValue::Array(read_gguf_array(c)?)),
+        9 => Ok(GgufValue::Array(read_gguf_array(c, 1)?)),
         10 => Ok(GgufValue::U64(c.read_u64()?)),
         11 => Ok(GgufValue::I64(c.read_i64()?)),
         12 => Ok(GgufValue::F64(c.read_f64()?)),
@@ -622,12 +656,33 @@ fn read_gguf_value(c: &mut Cursor<'_>, val_type: u32) -> Result<GgufValue> {
     }
 }
 
-fn read_gguf_array(c: &mut Cursor<'_>) -> Result<GgufArray> {
+/// Smallest encoding of one array element of GGUF type `elem_type`, in bytes.
+fn min_array_elem_bytes(elem_type: u32) -> Option<usize> {
+    match elem_type {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        // A string is at least its u64 length.
+        8 => Some(8),
+        // A nested array is at least its element type (4) and count (8).
+        9 => Some(12),
+        10..=12 => Some(8),
+        _ => None,
+    }
+}
+
+fn read_gguf_array(c: &mut Cursor<'_>, depth: usize) -> Result<GgufArray> {
+    if depth > MAX_ARRAY_DEPTH {
+        return Err(GgufError::ArrayTooDeep {
+            max: MAX_ARRAY_DEPTH,
+            offset: c.pos,
+        });
+    }
     let elem_type = c.read_u32()?;
-    let count = usize::try_from(c.read_u64()?).map_err(|_| GgufError::UnexpectedEof {
-        offset: c.pos,
-        need: 0,
-    })?;
+    let raw_count = c.read_u64()?;
+    let elem_bytes =
+        min_array_elem_bytes(elem_type).ok_or(GgufError::UnknownMetadataType(elem_type))?;
+    let count = c.check_count("array length", raw_count, elem_bytes)?;
     match elem_type {
         0 => {
             let mut v = Vec::with_capacity(count);
@@ -686,16 +741,16 @@ fn read_gguf_array(c: &mut Cursor<'_>) -> Result<GgufArray> {
             Ok(GgufArray::Bool(v))
         }
         8 => {
-            let mut v = Vec::with_capacity(count);
+            let mut v = Vec::with_capacity(count.min(MAX_PREALLOC_ENTRIES));
             for _ in 0..count {
                 v.push(c.read_string()?);
             }
             Ok(GgufArray::String(v))
         }
         9 => {
-            let mut v = Vec::with_capacity(count);
+            let mut v = Vec::with_capacity(count.min(MAX_PREALLOC_ENTRIES));
             for _ in 0..count {
-                v.push(read_gguf_array(c)?);
+                v.push(read_gguf_array(c, depth + 1)?);
             }
             Ok(GgufArray::Nested(v))
         }
@@ -721,5 +776,147 @@ fn read_gguf_array(c: &mut Cursor<'_>) -> Result<GgufArray> {
             Ok(GgufArray::F64(v))
         }
         _ => Err(GgufError::UnknownMetadataType(elem_type)),
+    }
+}
+
+#[cfg(test)]
+mod header_limit_tests {
+    use super::*;
+
+    fn header(tensor_count: u64, kv_count: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&tensor_count.to_le_bytes());
+        b.extend_from_slice(&kv_count.to_le_bytes());
+        b
+    }
+
+    fn push_key(b: &mut Vec<u8>, key: &str) {
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
+    }
+
+    /// One metadata entry holding arrays nested `depth` levels deep. The innermost array
+    /// is an empty `u8` array.
+    fn nested_array_file(depth: usize) -> Vec<u8> {
+        let mut b = header(0, 1);
+        push_key(&mut b, "k");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        for _ in 1..depth {
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b
+    }
+
+    fn open_err(bytes: Vec<u8>) -> GgufError {
+        match GgufFile::from_bytes(bytes) {
+            Ok(_) => panic!("file parsed"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn huge_header_counts_are_errors() {
+        for (tensors, kvs) in [
+            (u64::MAX, 0),
+            (0, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (1 << 40, 0),
+            (0, 1 << 40),
+            (1 << 62, 1 << 62),
+            (1, 0),
+            (0, 1),
+        ] {
+            let bytes = header(tensors, kvs);
+            assert_eq!(bytes.len(), 24);
+            let err = open_err(bytes);
+            assert!(
+                matches!(err, GgufError::CountTooLarge { .. }),
+                "tensors={tensors} kvs={kvs}: {err}"
+            );
+        }
+        assert!(GgufFile::from_bytes(header(0, 0)).is_ok());
+    }
+
+    #[test]
+    fn tensor_count_is_checked_again_after_metadata() {
+        // 64 bytes follow the header, so the first check allows two tensors. The metadata
+        // entry uses most of them and leaves room for one.
+        let mut b = header(2, 1);
+        push_key(&mut b, "k");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&7u64.to_le_bytes());
+        b.extend_from_slice(b"padding");
+        b.resize(24 + 64, 0);
+        let err = open_err(b);
+        assert!(
+            matches!(err, GgufError::CountTooLarge { what: "tensor count", count: 2, max: 1, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn huge_array_lengths_are_errors() {
+        for elem_type in 0u32..=12 {
+            for count in [u64::MAX, 1 << 40, 1 << 61, 3] {
+                let mut b = header(0, 1);
+                push_key(&mut b, "k");
+                b.extend_from_slice(&9u32.to_le_bytes());
+                b.extend_from_slice(&elem_type.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                // Two spare bytes. Three elements of any type need more.
+                b.extend_from_slice(&[0, 0]);
+                let err = open_err(b);
+                assert!(
+                    matches!(err, GgufError::CountTooLarge { what: "array length", .. }),
+                    "elem_type={elem_type} count={count}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn array_that_fills_the_file_exactly_still_parses() {
+        let mut b = header(0, 1);
+        push_key(&mut b, "k");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&3u64.to_le_bytes());
+        for v in [7u32, 8, 9] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let g = GgufFile::from_bytes(b).unwrap();
+        assert_eq!(
+            g.get_metadata("k"),
+            Some(&GgufValue::Array(GgufArray::U32(vec![7, 8, 9])))
+        );
+    }
+
+    #[test]
+    fn nested_arrays_parse_up_to_the_depth_limit() {
+        let g = GgufFile::from_bytes(nested_array_file(MAX_ARRAY_DEPTH)).unwrap();
+        let mut arr = g.get_metadata("k").and_then(GgufValue::as_array).unwrap();
+        let mut depth = 1;
+        while let GgufArray::Nested(inner) = arr {
+            assert_eq!(inner.len(), 1);
+            arr = &inner[0];
+            depth += 1;
+        }
+        assert_eq!(depth, MAX_ARRAY_DEPTH);
+        assert_eq!(arr, &GgufArray::U8(Vec::new()));
+
+        let err = open_err(nested_array_file(MAX_ARRAY_DEPTH + 1));
+        assert!(matches!(err, GgufError::ArrayTooDeep { max: MAX_ARRAY_DEPTH, .. }), "{err}");
+    }
+
+    #[test]
+    fn deeply_nested_array_is_an_error_not_a_stack_overflow() {
+        // Without the depth limit this recursed 200,000 frames deep and overflowed the stack.
+        let err = open_err(nested_array_file(200_000));
+        assert!(matches!(err, GgufError::ArrayTooDeep { .. }), "{err}");
     }
 }

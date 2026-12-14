@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use half::f16;
@@ -16,6 +17,10 @@ pub const LOOPY_PACK_VERSION: u32 = 1;
 pub const LOOPY_PACK_PAGE_ALIGN: usize = 16_384;
 pub const LOOPY_PACK_TENSOR_ALIGN: usize = 64;
 const HEADER_FIXED_BYTES: usize = 64;
+/// Tensor data samples mixed into the source fingerprint, spread evenly over the data.
+const FINGERPRINT_SAMPLES: usize = 64;
+/// Bytes per fingerprint sample.
+const FINGERPRINT_SAMPLE_BYTES: usize = 4096;
 
 #[inline]
 const fn align_up(val: usize, align: usize) -> usize {
@@ -287,6 +292,38 @@ pub struct PackedEntry {
     pub layout: PackedLayout,
 }
 
+/// Creates a new, empty temp file next to `out_path` and returns it with its path.
+///
+/// `create_new` fails if the name exists, and it does not follow a symlink left at that
+/// name. The name holds the process id, a timestamp and a counter, so a stale file from a
+/// crashed run or a second thread in this process does not collide with it.
+fn create_temp_file(out_path: &Path) -> Result<(File, PathBuf)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            out_path.with_extension(format!("lpack.tmp.{}.{nanos:x}.{n}", std::process::id()));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other("no free temp file name"))
+        .into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PackManifest {
     version: u32,
@@ -320,8 +357,10 @@ pub struct LoopyPack {
 }
 
 impl LoopyPack {
-    /// Computes a deterministic 128-bit fingerprint from GGUF headers + tensor table + data head
-    /// in < 1 ms without reading the full multi-GB body.
+    /// Computes a deterministic 128-bit fingerprint from the GGUF header, the tensor table,
+    /// the file length and `FINGERPRINT_SAMPLES` samples of `FINGERPRINT_SAMPLE_BYTES` spread
+    /// evenly over the tensor data. It reads at most 256 KiB of the body, so a file with the
+    /// same layout but different weights gets a different fingerprint without a full read.
     pub fn fingerprint_gguf(gguf: &GgufFile) -> [u8; 16] {
         let mut h0: u64 = 0xCBF2_9CE4_8422_2325;
         let mut h1: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -338,7 +377,9 @@ impl LoopyPack {
             mix_bytes(h0, h1, &v.to_le_bytes());
         };
 
-        mix_bytes(&mut h0, &mut h1, b"LPK1_FINGERPRINT_V1");
+        // V2 added the data samples. Packs built with a V1 fingerprint no longer match
+        // and are rebuilt.
+        mix_bytes(&mut h0, &mut h1, b"LPK1_FINGERPRINT_V2");
         mix_u64(&mut h0, &mut h1, gguf.file_len() as u64);
         mix_u64(&mut h0, &mut h1, gguf.version() as u64);
         mix_u64(&mut h0, &mut h1, gguf.alignment() as u64);
@@ -363,9 +404,19 @@ impl LoopyPack {
             mix_u64(&mut h0, &mut h1, t.byte_size as u64);
         }
 
-        let head = gguf.gguf_data_slice();
-        let sample_len = head.len().min(4096);
-        mix_bytes(&mut h0, &mut h1, &head[..sample_len]);
+        let data = gguf.gguf_data_slice();
+        if data.len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES {
+            mix_bytes(&mut h0, &mut h1, data);
+        } else {
+            // The first sample starts at the first data byte and the last one ends at the
+            // last data byte.
+            let span = (data.len() - FINGERPRINT_SAMPLE_BYTES) as u128;
+            for i in 0..FINGERPRINT_SAMPLES {
+                let off = (span * i as u128 / (FINGERPRINT_SAMPLES - 1) as u128) as usize;
+                mix_u64(&mut h0, &mut h1, off as u64);
+                mix_bytes(&mut h0, &mut h1, &data[off..off + FINGERPRINT_SAMPLE_BYTES]);
+            }
+        }
 
         let mut out = [0u8; 16];
         out[0..8].copy_from_slice(&h0.to_le_bytes());
@@ -382,22 +433,34 @@ impl LoopyPack {
         s
     }
 
-    pub fn default_cache_dir() -> PathBuf {
-        if let Some(dir) = std::env::var_os("LOOPY_PACK_DIR") {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".cache").join("loopy").join("packs");
-        }
-        std::env::temp_dir().join("loopy-packs")
+    /// Directory for cached packs: `$LOOPY_PACK_DIR`, else `~/.cache/loopy/packs`.
+    ///
+    /// Fails when neither is known. A shared temp directory is not used, because another
+    /// local user could plant a pack there.
+    pub fn default_cache_dir() -> Result<PathBuf> {
+        Self::cache_dir_from(
+            std::env::var_os("LOOPY_PACK_DIR"),
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        )
     }
 
-    pub fn default_cache_path(gguf: &GgufFile) -> PathBuf {
+    fn cache_dir_from(
+        pack_dir: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> Result<PathBuf> {
+        if let Some(dir) = pack_dir.filter(|d| !d.is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
+            return Ok(PathBuf::from(home).join(".cache").join("loopy").join("packs"));
+        }
+        Err(GgufError::NoPackCacheDir)
+    }
+
+    pub fn default_cache_path(gguf: &GgufFile) -> Result<PathBuf> {
         let fp = Self::fingerprint_gguf(gguf);
         let hex = Self::fingerprint_hex(&fp);
-        Self::default_cache_dir().join(format!("{hex}.lpack"))
+        Ok(Self::default_cache_dir()?.join(format!("{hex}.lpack")))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -418,9 +481,10 @@ impl LoopyPack {
         gguf: &GgufFile,
         custom_path: Option<&Path>,
     ) -> Result<(Self, PathBuf, bool)> {
-        let path = custom_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| Self::default_cache_path(gguf));
+        let path = match custom_path {
+            Some(p) => p.to_path_buf(),
+            None => Self::default_cache_path(gguf)?,
+        };
         let expected_fp = Self::fingerprint_gguf(gguf);
 
         if path.exists() {
@@ -453,25 +517,24 @@ impl LoopyPack {
 
         let plan = build_plan(gguf)?;
         let total = plan.data_offset + plan.data_len;
-        let tmp_path = out_path.with_extension(format!("lpack.tmp.{}", std::process::id()));
+        let (file, tmp_path) = create_temp_file(out_path)?;
 
-        {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+        let written = (|| -> Result<()> {
             file.set_len(total as u64)?;
-            // Safety: `tmp_path` is exclusively created and sized for this process.
+            // Safety: `create_temp_file` made this file, so no other process has it mapped.
             let mut mmap = unsafe { MmapMut::map_mut(&file)? };
             write_header_and_manifest(&mut mmap[..plan.data_offset], &plan)?;
             execute_pack_jobs(gguf, &plan, &mut mmap[plan.data_offset..]);
             mmap.flush()?;
-        }
+            Ok(())
+        })();
+        drop(file);
 
-        fs::rename(&tmp_path, out_path)?;
-        Ok(())
+        let renamed = written.and_then(|()| Ok(fs::rename(&tmp_path, out_path)?));
+        if renamed.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        renamed
     }
 
     fn parse(backing: PackBacking) -> Result<Self> {
@@ -502,7 +565,14 @@ impl LoopyPack {
         let data_offset = u64::from_le_bytes(data[40..48].try_into().unwrap()) as usize;
         let data_len = u64::from_le_bytes(data[48..56].try_into().unwrap()) as usize;
 
-        if HEADER_FIXED_BYTES + meta_len > data_offset || data_offset + data_len > data.len() {
+        // The header fields come from the file, so the sums are checked for overflow.
+        let meta_end = HEADER_FIXED_BYTES.checked_add(meta_len);
+        let data_end = data_offset.checked_add(data_len);
+        let in_bounds = matches!(
+            (meta_end, data_end),
+            (Some(m), Some(d)) if m <= data_offset && d <= data.len()
+        );
+        if !in_bounds {
             return Err(GgufError::UnexpectedEof {
                 offset: HEADER_FIXED_BYTES,
                 need: meta_len,
@@ -3401,4 +3471,162 @@ fn build_inkling2_plan(gguf: &GgufFile) -> Result<PackPlan> {
         data_len,
         jobs,
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::synthetic::{build_mini_gemma4_moe_gguf, GgufBuilder, MiniGemma4MoeSpec};
+
+    /// A GGUF with one F32 tensor of `n` values. `fill(i)` gives value `i`.
+    fn one_tensor_gguf(n: usize, fill: impl Fn(usize) -> f32) -> GgufFile {
+        let values: Vec<f32> = (0..n).map(fill).collect();
+        let mut b = GgufBuilder::new().kv_str("general.architecture", "test");
+        b.add_f32_tensor("w", &[n as u64], &values);
+        GgufFile::from_bytes(b.build()).unwrap()
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("loopy_pack_{tag}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fingerprint_sees_weights_past_the_first_4k() {
+        // 1 MiB of tensor data, so the sampled path runs.
+        let n = 262_144;
+        let base = one_tensor_gguf(n, |i| i as f32);
+        assert!(base.gguf_data_slice().len() > FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES);
+        let same = one_tensor_gguf(n, |i| i as f32);
+        assert_eq!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&same));
+
+        // Same layout and the same first 8 KiB, different weights after that. The old
+        // fingerprint, which read only the first 4 KiB of data, could not tell these apart.
+        let other = one_tensor_gguf(n, |i| if i < 2048 { i as f32 } else { -(i as f32) });
+        assert_eq!(base.file_len(), other.file_len());
+        assert_eq!(base.tensors(), other.tensors());
+        assert_eq!(base.gguf_data_slice()[..8192], other.gguf_data_slice()[..8192]);
+        assert_ne!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&other));
+
+        // A change in only the last value is covered by the last sample.
+        let tail = one_tensor_gguf(n, |i| if i == n - 1 { 0.5 } else { i as f32 });
+        assert_ne!(LoopyPack::fingerprint_gguf(&base), LoopyPack::fingerprint_gguf(&tail));
+    }
+
+    #[test]
+    fn fingerprint_reads_all_of_a_small_file() {
+        let n = 4096;
+        let base = one_tensor_gguf(n, |i| i as f32);
+        assert!(base.gguf_data_slice().len() <= FINGERPRINT_SAMPLES * FINGERPRINT_SAMPLE_BYTES);
+        for changed in [0, 1500, n / 2, n - 1] {
+            let other = one_tensor_gguf(n, |i| if i == changed { -1.0 } else { i as f32 });
+            assert_ne!(
+                LoopyPack::fingerprint_gguf(&base),
+                LoopyPack::fingerprint_gguf(&other),
+                "value {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_dir_needs_pack_dir_or_home() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            LoopyPack::cache_dir_from(os("/packs"), os("/home/u")).unwrap(),
+            PathBuf::from("/packs")
+        );
+        assert_eq!(
+            LoopyPack::cache_dir_from(None, os("/home/u")).unwrap(),
+            PathBuf::from("/home/u/.cache/loopy/packs")
+        );
+        assert_eq!(
+            LoopyPack::cache_dir_from(os(""), os("/home/u")).unwrap(),
+            PathBuf::from("/home/u/.cache/loopy/packs")
+        );
+        for (pack_dir, home) in [(None, None), (os(""), None), (None, os("")), (os(""), os(""))] {
+            let err = LoopyPack::cache_dir_from(pack_dir, home).unwrap_err();
+            assert!(matches!(err, GgufError::NoPackCacheDir), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("LOOPY_PACK_DIR") && !msg.contains("/tmp"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn temp_files_are_new_and_unique() {
+        let dir = unique_dir("tmpname");
+        let out = dir.join("x.lpack");
+        let (f1, p1) = create_temp_file(&out).unwrap();
+        let (f2, p2) = create_temp_file(&out).unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.exists() && p2.exists());
+        assert_eq!(p1.parent(), Some(dir.as_path()));
+        assert_eq!(f1.metadata().unwrap().len(), 0);
+        assert_eq!(f2.metadata().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_leaves_only_the_pack_behind() {
+        let gguf =
+            GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
+        let dir = unique_dir("build");
+        let out = dir.join("model.lpack");
+        // An old pack at the destination is replaced.
+        fs::write(&out, b"stale").unwrap();
+        LoopyPack::build_to_path(&gguf, &out).unwrap();
+
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["model.lpack".to_string()]);
+        let pack = LoopyPack::open(&out).unwrap();
+        assert_eq!(pack.source_fingerprint(), LoopyPack::fingerprint_gguf(&gguf));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_does_not_write_through_a_planted_symlink() {
+        let gguf =
+            GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
+        let dir = unique_dir("symlink");
+        let out = dir.join("model.lpack");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"do not touch").unwrap();
+        // The temp name the old code used. It opened this with truncate and followed the link.
+        let old_tmp = out.with_extension(format!("lpack.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &old_tmp).unwrap();
+        // The destination itself is a symlink too. The rename must replace the link.
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+
+        LoopyPack::build_to_path(&gguf, &out).unwrap();
+
+        assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+        assert!(!fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+        LoopyPack::open(&out).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_with_overflowing_lengths_is_an_error() {
+        let gguf =
+            GgufFile::from_bytes(build_mini_gemma4_moe_gguf(&MiniGemma4MoeSpec::default())).unwrap();
+        let good = LoopyPack::build_to_bytes(&gguf).unwrap();
+        LoopyPack::from_bytes(good.clone()).unwrap();
+        // meta_len at 32..40, data_offset at 40..48, data_len at 48..56.
+        for field in [32usize, 40, 48] {
+            for value in [u64::MAX, u64::MAX - 8, 1 << 63] {
+                let mut bad = good.clone();
+                bad[field..field + 8].copy_from_slice(&value.to_le_bytes());
+                assert!(LoopyPack::from_bytes(bad).is_err(), "field {field} value {value}");
+            }
+        }
+    }
 }

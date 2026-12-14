@@ -31,6 +31,6 @@ pub use kernels::{
     PackedMoeQ4_0View, PackedQ4_0View, PackedQ6KView, PackedQkvParams, PrefillGemmParams,
     QkNormRopeParams, QkvProjParams, QuantGemvParams, RmsNormAddResScaleParams, RmsNormParams,
     ScaleAddResParams, LM_ARGMAX_ROWS_PER_TG, LM_PACKED_ROWS_PER_TG, MOE_MAX_EXPERTS,
-    MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
+    MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
 };
 pub use pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};

@@ -12,7 +12,33 @@ fn next_tool_call_id() -> String {
     format!("call_loopy_{n:08x}")
 }
 
+/// Most stop sequences one request may carry. `StopBuffer` searches the pending text for
+/// every stop on each token, so the list has to stay short.
+pub const MAX_STOP_SEQUENCES: usize = 16;
+/// Longest stop sequence in bytes.
+pub const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+
+/// Checks a request's stop list against the limits above. The error text is for the client.
+pub fn check_stop_sequences(stops: &[String]) -> Result<(), String> {
+    if stops.len() > MAX_STOP_SEQUENCES {
+        return Err(format!(
+            "Too many stop sequences: {} given, at most {MAX_STOP_SEQUENCES} allowed.",
+            stops.len()
+        ));
+    }
+    if let Some(long) = stops.iter().find(|s| s.len() > MAX_STOP_SEQUENCE_BYTES) {
+        return Err(format!(
+            "Stop sequence too long: {} bytes, at most {MAX_STOP_SEQUENCE_BYTES} allowed.",
+            long.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Buffers streaming text across chunk boundaries to strip stop sequences cleanly.
+///
+/// Callers check the list with `check_stop_sequences` first, so the duplicate scan in
+/// `new` and the per-token searches in `push` work on at most `MAX_STOP_SEQUENCES` entries.
 #[derive(Debug, Clone)]
 pub struct StopBuffer {
     stops: Vec<String>,

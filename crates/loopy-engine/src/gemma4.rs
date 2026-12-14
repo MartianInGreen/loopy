@@ -7,7 +7,8 @@ use loopy_metal::{
     LoopyKernels, MetalBuffer, MetalDevice, MoePlan, MoePrefillPlan, MoeRoute, PipelineCache,
     PipelineKey,
     QkNormRopeParams, QuantType, ResidencySet, ShaderSuite, LM_ARGMAX_ROWS_PER_TG,
-    MOE_MAX_EXPERTS, MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS, MOE_PREFILL_MAX_PAIRS,
+    MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_MAX_VERIFY_TOKENS, MOE_PLAN_MAX_TOKENS,
+    MOE_PREFILL_MAX_PAIRS,
 };
 
 use crate::error::{EngineError, Result};
@@ -517,12 +518,8 @@ impl Gemma4Engine {
                     .into(),
             ));
         }
-        if gcfg.is_moe() && gcfg.n_experts > MOE_MAX_EXPERTS {
-            return Err(EngineError::InvalidConfig(format!(
-                "n_experts={} exceeds Metal limit {MOE_MAX_EXPERTS}",
-                gcfg.n_experts
-            )));
-        }
+        // The MoE shaders index fixed arrays by expert id and by top-k slot.
+        gcfg.check_moe_limits("Metal", MOE_MAX_EXPERTS, MOE_MAX_TOP_K)?;
         let max_hd = gcfg.head_dim_swa.max(gcfg.head_dim_full);
         if max_hd < 32 || !max_hd.is_multiple_of(32) || max_hd > 512 {
             return Err(EngineError::InvalidConfig(format!(

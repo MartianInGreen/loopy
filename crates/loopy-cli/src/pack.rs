@@ -155,10 +155,10 @@ pub fn execute(mut args: PackArgs) -> anyhow::Result<()> {
         )
     } else {
         let gguf = GgufFile::open(&args.model)?;
-        let target_path = args
-            .output
-            .clone()
-            .unwrap_or_else(|| LoopyPack::default_cache_path(&gguf));
+        let target_path = match args.output.clone() {
+            Some(path) => path,
+            None => LoopyPack::default_cache_path(&gguf)?,
+        };
 
         let (pack, rebuilt) = if args.inspect {
             if !target_path.exists() {

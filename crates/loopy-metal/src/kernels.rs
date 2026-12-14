@@ -4,6 +4,11 @@ use crate::error::MetalError;
 use crate::pipeline::{PipelineCache, PipelineKey, QuantType, ShaderSuite};
 
 pub const MOE_MAX_EXPERTS: usize = 256;
+/// Most experts a token may select. The Gemma routers keep their picks in 16-slot arrays:
+/// `chosen_e[16]` and `chosen_p[16]` in moe.metal and prefill.metal, and the `t * 16u + k`
+/// rows of `s_chosen_e` and `s_chosen_w` in moe.metal. The shaders have no named constant
+/// for it.
+pub const MOE_MAX_TOP_K: usize = 16;
 pub const MOE_MAX_VERIFY_TOKENS: usize = 8;
 pub const MOE_PLAN_MAX_TOKENS: usize = 16;
 pub const MOE_PREFILL_MAX_PAIRS: usize = 4096;

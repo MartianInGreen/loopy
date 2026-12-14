@@ -938,6 +938,17 @@ impl ModelWeights {
         &self.param_stats
     }
 
+    /// The CUDA Gemma 4 path has no IQ dense kernels, so this is always false. The CLI asks
+    /// both backends the same question when it picks draft defaults.
+    pub fn iq_dense(&self) -> bool {
+        false
+    }
+
+    /// The CUDA Gemma 4 path has no IQ expert kernels, so this is always false.
+    pub fn iq_experts(&self) -> bool {
+        false
+    }
+
     pub fn is_packed(&self) -> bool {
         self.packed_mode
     }

@@ -67,6 +67,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:18080")
     ap.add_argument("--api-key", default="")
+    ap.add_argument(
+        "--cors-origin",
+        default="",
+        help="value the server was started with (`loopy serve --cors-origin ...`); "
+        "leave empty when the server runs without the flag",
+    )
     args = ap.parse_args()
 
     base = args.base_url.rstrip("/")
@@ -94,7 +100,13 @@ def main():
     st, hdrs, _ = http_request(base, "OPTIONS", "/v1/chat/completions")
     lower_hdrs = {k.lower(): v for k, v in hdrs.items()}
     check(st == 204, f"OPTIONS status={st}")
-    check("access-control-allow-origin" in lower_hdrs, f"missing CORS headers: {hdrs}")
+    if args.cors_origin:
+        got = lower_hdrs.get("access-control-allow-origin")
+        check(got == args.cors_origin, f"expected CORS origin {args.cors_origin!r}, got {got!r}")
+    else:
+        # The server sends CORS headers only when started with --cors-origin.
+        cors = [k for k in lower_hdrs if k.startswith("access-control-")]
+        check(not cors, f"unexpected CORS headers without --cors-origin: {cors}")
 
     print("[3/12] Auth enforcement & model discovery...")
     if args.api_key:

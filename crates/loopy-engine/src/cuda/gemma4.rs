@@ -7,7 +7,7 @@ use loopy_core::{GemmaConfig, GemmaVariant};
 use loopy_cuda::{
     CudaBuffer, CudaBufferView, CudaDevice, CudaEvent, CudaGraphExec, CudaKernels, CudaMoeVerifyPlan,
     DeviceStepState, GraphCapture, PinnedHostBuffer, MAX_ATTN_SPLITS, MAX_BATCH_SEQS,
-    MAX_VERIFY_TOKENS, MOE_MAX_EXPERTS, MOE_PREFILL_MAX_PAIRS,
+    MAX_VERIFY_TOKENS, MOE_MAX_EXPERTS, MOE_MAX_TOP_K, MOE_PREFILL_MAX_PAIRS,
 };
 
 use crate::cuda::assistant::Gemma4Assistant;
@@ -324,12 +324,9 @@ impl Gemma4Engine {
                 "Gemma4EdgePle is not yet implemented in CUDA Gemma4Engine".into(),
             ));
         }
-        if gcfg.is_moe() && gcfg.n_experts > MOE_MAX_EXPERTS {
-            return Err(EngineError::InvalidConfig(format!(
-                "n_experts={} exceeds CUDA limit {MOE_MAX_EXPERTS}",
-                gcfg.n_experts
-            )));
-        }
+        // The MoE kernels index fixed arrays by expert id (`LOOPY_MOE_MAX_EXPERTS`) and by
+        // top-k slot (`LOOPY_MOE_MAX_TOP_K`) in common.cuh.
+        gcfg.check_moe_limits("CUDA", MOE_MAX_EXPERTS, MOE_MAX_TOP_K)?;
         let max_hd = gcfg.head_dim_swa.max(gcfg.head_dim_full);
         if max_hd < 32 || !max_hd.is_multiple_of(32) || max_hd > 512 {
             return Err(EngineError::InvalidConfig(format!(

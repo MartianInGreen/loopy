@@ -37,7 +37,8 @@ use loopy_metal::qwen4_ops::{
     Qwen4PleGather, Q4oRouterParams, Q4O_ATTN_SPLIT_KEYS, Q4O_PLE_HIST,
 };
 use loopy_metal::qwen4_quant::{
-    Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_MOE_SLOTS, Q4Q_PLAN_WORDS,
+    Q4Epilogue, Q4HcShape, Q4Mat, Q4Weight, Qwen4QuantKernels, Q4Q_MOE_SLOTS, Q4Q_PLAN_SLOTS,
+    Q4Q_PLAN_WORDS,
 };
 use loopy_metal::{
     BufferView, CommandBatch, MetalBuffer, MetalDevice, PendingCommandBatch, PreparedCommandBatch,
@@ -803,6 +804,17 @@ impl MetalQwen4Engine {
         let cfg = weights.config().clone();
         if cfg.hc_count != 4 {
             return Err(EngineError::Unsupported(format!("hc_count {} (kernels need 4)", cfg.hc_count)));
+        }
+        // The MoE kernels use fixed layouts: a plan with one slot per expert plus the shared
+        // one (`Q4Q_PLAN_SLOTS`), and `Q4Q_MOE_SLOTS` rows per token for the routed experts
+        // plus the shared one.
+        let max_experts = Q4Q_PLAN_SLOTS as usize - 1;
+        let max_experts_used = Q4Q_MOE_SLOTS as usize - 1;
+        if cfg.n_experts > max_experts || cfg.n_experts_used > max_experts_used {
+            return Err(EngineError::Unsupported(format!(
+                "{} experts with top {} (kernels take at most {max_experts} and {max_experts_used})",
+                cfg.n_experts, cfg.n_experts_used
+            )));
         }
         if cfg.has_ple() && (cfg.ple_conv_history() != Q4O_PLE_HIST || cfg.ple_layers.len() != 1) {
             return Err(EngineError::Unsupported(format!(

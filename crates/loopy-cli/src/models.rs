@@ -1,6 +1,6 @@
 //! Built-in model registry, cache resolution, `loopy pull`, and `loopy models`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -280,6 +280,58 @@ pub struct PullArgs {
     pub dry_run: bool,
 }
 
+/// Returns the host of an `https://` URL in lowercase.
+///
+/// Returns `None` for any other scheme and for an authority with anything besides a plain
+/// host name and an optional `:443`. User info, other ports, IP literals, escapes and
+/// backslashes all give `None`. The caller only sends credentials on `Some`, so a URL this
+/// parser and curl could read differently never gets a token.
+fn https_host(url: &str) -> Option<String> {
+    const SCHEME: &str = "https://";
+    let scheme = url.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &url[SCHEME.len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.split_once(':') {
+        Some((host, "443")) => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    valid.then(|| host.to_ascii_lowercase())
+}
+
+/// True when `url` is an `https://` URL on `huggingface.co` or one of its subdomains.
+fn is_huggingface_url(url: &str) -> bool {
+    match https_host(url) {
+        Some(host) => host == "huggingface.co" || host.ends_with(".huggingface.co"),
+        None => false,
+    }
+}
+
+/// Builds the curl config text that adds the Hugging Face token header.
+///
+/// curl reads it from stdin (`--config -`), which keeps the token out of the process
+/// arguments where other local users could see it. Tokens with characters that would
+/// need escaping in a curl config file or an HTTP header are refused.
+fn curl_auth_config(token: &str) -> anyhow::Result<String> {
+    let ok = !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
+    if !ok {
+        anyhow::bail!(
+            "The Hugging Face token in `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` has characters that are not valid in a token."
+        );
+    }
+    Ok(format!("header = \"Authorization: Bearer {token}\"\n"))
+}
+
 fn check_gguf_magic(path: &Path) -> anyhow::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
@@ -337,20 +389,35 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
         .arg("--output")
         .arg(&part_path);
 
+    // The token goes only to Hugging Face over HTTPS. curl does not forward an
+    // `Authorization` header to another host when it follows a redirect.
+    let mut auth_config = None;
     if let Ok(token) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
     {
-        if !token.trim().is_empty() && resolved.url.contains("huggingface.co") {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {}", token.trim()));
+        if !token.trim().is_empty() && is_huggingface_url(&resolved.url) {
+            auth_config = Some(curl_auth_config(token.trim())?);
         }
     }
+    if auth_config.is_some() {
+        cmd.arg("--config").arg("-");
+    }
     cmd.arg(&resolved.url)
-        .stdin(Stdio::null())
+        .stdin(if auth_config.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .context("failed to spawn `curl` (install curl to use `loopy pull`)")?;
+    let mut token_sent = Ok(());
+    if let Some(config) = auth_config {
+        // Dropping the handle closes the pipe, which ends curl's config input.
+        if let Some(mut stdin) = child.stdin.take() {
+            token_sent = stdin.write_all(config.as_bytes());
+        }
+    }
+    let status = child.wait().context("failed to wait for `curl`")?;
+    token_sent.context("failed to pass the Hugging Face token to `curl`")?;
     if !status.success() {
         anyhow::bail!(
             "`curl` failed with exit status {status} while downloading {}",
@@ -593,6 +660,82 @@ mod tests {
 
         let https = parse_pull_source("https://example.com/path/model.gguf?download=1", None).unwrap();
         assert_eq!(https.filename, "model.gguf");
+    }
+
+    #[test]
+    fn token_host_check_accepts_only_huggingface_over_https() {
+        for url in [
+            "https://huggingface.co/x.gguf",
+            "https://huggingface.co",
+            "https://huggingface.co/",
+            "https://huggingface.co?download=1",
+            "https://huggingface.co:443/x.gguf",
+            "https://cdn-lfs.huggingface.co/x",
+            "https://a.b.huggingface.co/x",
+            "HTTPS://HuggingFace.CO/x.gguf",
+            "https://huggingface.co/owner/repo/resolve/main/a@b.gguf",
+            "https://huggingface.co/evil.tld/x.gguf",
+        ] {
+            assert!(is_huggingface_url(url), "{url} should get the token");
+        }
+        for url in [
+            "https://huggingface.co.evil.tld/x.gguf",
+            "https://evil.tld/huggingface.co/x.gguf",
+            "http://huggingface.co/x.gguf",
+            "https://evilhuggingface.co/x.gguf",
+            "https://evil-huggingface.co/x.gguf",
+            "https://huggingface.com/x.gguf",
+            "https://huggingface.co@evil.tld/x.gguf",
+            "https://user:pw@huggingface.co/x.gguf",
+            "https://evil.tld/x.gguf?next=https://huggingface.co/",
+            "https://evil.tld/x.gguf#huggingface.co",
+            "https://evil.tld?.huggingface.co/x.gguf",
+            "https://evil.tld#.huggingface.co/x.gguf",
+            "https://evil.tld\\.huggingface.co/x.gguf",
+            "https://evil.tld%2f.huggingface.co/x.gguf",
+            "https://huggingface.co:8443/x.gguf",
+            "https://huggingface.co:/x.gguf",
+            "https://huggingface.co./x.gguf.evil",
+            "https://{huggingface.co,evil.tld}/x.gguf",
+            "https://[::1]/huggingface.co",
+            "https:///huggingface.co/x.gguf",
+            "https://",
+            "https:/huggingface.co/x.gguf",
+            "ftp://huggingface.co/x.gguf",
+            "hf.co/x.gguf",
+            "https://hf.co/x.gguf",
+            " https://huggingface.co/x.gguf",
+            "https://hugging\tface.co/x.gguf",
+            "https://.huggingface.co.evil.tld/",
+            "",
+            "huggingface.co",
+        ] {
+            assert!(!is_huggingface_url(url), "{url} must not get the token");
+        }
+        assert_eq!(https_host("https://CDN.Example.com:443/a"), Some("cdn.example.com".into()));
+        assert_eq!(https_host("https://example.com:80/a"), None);
+    }
+
+    #[test]
+    fn builtin_and_hf_sources_resolve_to_huggingface_urls() {
+        for spec in BUILTIN_MODELS {
+            assert!(is_huggingface_url(spec.url), "{}", spec.url);
+        }
+        let hf = parse_pull_source("hf://owner/repo/file.gguf", None).unwrap();
+        assert!(is_huggingface_url(&hf.url));
+        let other = parse_pull_source("https://example.com/path/model.gguf", None).unwrap();
+        assert!(!is_huggingface_url(&other.url));
+    }
+
+    #[test]
+    fn curl_auth_config_quotes_the_token_and_rejects_unsafe_ones() {
+        assert_eq!(
+            curl_auth_config("hf_AbC123-._~").unwrap(),
+            "header = \"Authorization: Bearer hf_AbC123-._~\"\n"
+        );
+        for bad in ["", "a b", "a\"b", "a\\b", "a\nb", "a\rurl = \"https://evil.tld\"", "tok\u{e9}n"] {
+            assert!(curl_auth_config(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

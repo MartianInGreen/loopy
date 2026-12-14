@@ -19,6 +19,17 @@ pub enum GgufError {
     #[error("invalid UTF-8 string: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
 
+    #[error("GGUF {what} {count} at byte offset {offset} is larger than the file can hold (at most {max})")]
+    CountTooLarge {
+        what: &'static str,
+        count: u64,
+        max: usize,
+        offset: usize,
+    },
+
+    #[error("GGUF metadata arrays are nested deeper than {max} levels at byte offset {offset}")]
+    ArrayTooDeep { max: usize, offset: usize },
+
     #[error("unknown GGUF metadata value type: {0}")]
     UnknownMetadataType(u32),
 
@@ -54,4 +65,7 @@ pub enum GgufError {
 
     #[error("tokenizer error: {0}")]
     TokenizerError(String),
+
+    #[error("no pack cache directory: set LOOPY_PACK_DIR, or HOME for ~/.cache/loopy/packs")]
+    NoPackCacheDir,
 }

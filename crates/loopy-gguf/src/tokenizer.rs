@@ -111,6 +111,9 @@ pub struct Tokenizer {
     merge_ranks: HashMap<u64, (u32, u32)>,
     /// `(token_str, token_id)` sorted by descending byte length for longest-first matching.
     special_tokens: Vec<(String, u32)>,
+    /// Byte trie over `special_tokens`. It finds the special token at a text position
+    /// without scanning the whole list.
+    special_trie: SpecialTrie,
     bos_token_id: u32,
     eos_token_id: u32,
     unk_token_id: u32,
@@ -247,6 +250,7 @@ impl Tokenizer {
         }
 
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let special_trie = SpecialTrie::build(&special_tokens);
 
         let mut merge_ranks = HashMap::with_capacity(merges.len());
         for (rank, m) in merges.iter().enumerate() {
@@ -306,6 +310,7 @@ impl Tokenizer {
             byte_tokens,
             merge_ranks,
             special_tokens,
+            special_trie,
             bos_token_id,
             eos_token_id,
             unk_token_id,
@@ -431,8 +436,48 @@ impl Tokenizer {
             return Ok(out);
         }
 
+        self.split_special(text, |piece| match piece {
+            SpecialPiece::Special(sid) => out.push(sid),
+            SpecialPiece::Text { start, end } => {
+                self.encode_segment(&text[start..end], start == 0, &mut out);
+            }
+        });
+        Ok(out)
+    }
+
+    /// Splits `text` into special tokens and the plain text between them, left to right.
+    ///
+    /// At each position the longest special token that starts there wins. Two special
+    /// tokens with the same text resolve to the lower id. This is the order of
+    /// `special_tokens`. Every byte is visited once and each visit walks the trie for at
+    /// most the length of the longest special token.
+    fn split_special(&self, text: &str, mut emit: impl FnMut(SpecialPiece)) {
+        let bytes = text.as_bytes();
+        let mut seg_start = 0usize;
         let mut pos = 0usize;
-        let mut is_first_seg = true;
+        while pos < bytes.len() {
+            let Some(idx) = self.special_trie.match_at(bytes, pos) else {
+                pos += 1;
+                continue;
+            };
+            if seg_start < pos {
+                emit(SpecialPiece::Text { start: seg_start, end: pos });
+            }
+            let (sp, sid) = &self.special_tokens[idx];
+            emit(SpecialPiece::Special(*sid));
+            pos += sp.len();
+            seg_start = pos;
+        }
+        if seg_start < bytes.len() {
+            emit(SpecialPiece::Text { start: seg_start, end: bytes.len() });
+        }
+    }
+
+    /// The scan `split_special` replaced. It searches the rest of the text for every
+    /// special token at each segment, so it is quadratic. Tests use it as the reference.
+    #[cfg(test)]
+    fn split_special_reference(&self, text: &str, mut emit: impl FnMut(SpecialPiece)) {
+        let mut pos = 0usize;
         while pos < text.len() {
             let rest = &text[pos..];
             if let Some((_, sid)) = self
@@ -441,9 +486,8 @@ impl Tokenizer {
                 .find(|(sp, _)| rest.starts_with(sp.as_str()))
             {
                 let sp_len = self.tokens[*sid as usize].len();
-                out.push(*sid);
+                emit(SpecialPiece::Special(*sid));
                 pos += sp_len;
-                is_first_seg = false;
                 continue;
             }
 
@@ -456,11 +500,41 @@ impl Tokenizer {
                     }
                 }
             }
-            self.encode_segment(&text[pos..next_special], is_first_seg, &mut out);
+            emit(SpecialPiece::Text { start: pos, end: next_special });
             pos = next_special;
-            is_first_seg = false;
         }
-        Ok(out)
+    }
+
+    /// `encode_with_options` built on the reference scan, for tests.
+    #[cfg(test)]
+    fn encode_with_options_reference(
+        &self,
+        text: &str,
+        add_bos: bool,
+        parse_special: bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        if add_bos {
+            out.push(self.bos_token_id);
+        }
+        if text.is_empty() {
+            return out;
+        }
+        if !parse_special || self.special_tokens.is_empty() {
+            self.encode_segment(text, true, &mut out);
+            return out;
+        }
+        let mut is_first_seg = true;
+        self.split_special_reference(text, |piece| {
+            match piece {
+                SpecialPiece::Special(sid) => out.push(sid),
+                SpecialPiece::Text { start, end } => {
+                    self.encode_segment(&text[start..end], is_first_seg, &mut out);
+                }
+            }
+            is_first_seg = false;
+        });
+        out
     }
 
     fn encode_segment(&self, seg: &str, is_first: bool, out: &mut Vec<u32>) {
@@ -823,6 +897,109 @@ impl<'a> TokenStreamDecoder<'a> {
 enum Symbol {
     Tok(u32),
     FallbackChar(char),
+}
+
+/// One piece of text after splitting on special tokens.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SpecialPiece {
+    /// A special token id.
+    Special(u32),
+    /// Plain text at byte range `start..end`.
+    Text { start: usize, end: usize },
+}
+
+const SPECIAL_TRIE_NONE: u32 = u32::MAX;
+
+struct SpecialTrieNode {
+    /// `(byte, child node index)`, sorted by byte.
+    children: Vec<(u8, u32)>,
+    /// Index into `special_tokens` of the token that ends at this node.
+    token: u32,
+}
+
+/// Byte trie over the special tokens.
+struct SpecialTrie {
+    /// Node for each first byte. `SPECIAL_TRIE_NONE` when no special token starts with it.
+    first: [u32; 256],
+    nodes: Vec<SpecialTrieNode>,
+}
+
+impl SpecialTrie {
+    /// `specials` must be in match priority order. When two entries have the same text
+    /// the earlier one is kept.
+    fn build(specials: &[(String, u32)]) -> Self {
+        let mut trie = Self {
+            first: [SPECIAL_TRIE_NONE; 256],
+            nodes: Vec::new(),
+        };
+        for (idx, (text, _)) in specials.iter().enumerate() {
+            let bytes = text.as_bytes();
+            let Some((&b0, tail)) = bytes.split_first() else {
+                continue;
+            };
+            let mut node = trie.first[b0 as usize];
+            if node == SPECIAL_TRIE_NONE {
+                node = trie.push_node();
+                trie.first[b0 as usize] = node;
+            }
+            for &b in tail {
+                let found = trie.nodes[node as usize]
+                    .children
+                    .binary_search_by_key(&b, |&(cb, _)| cb);
+                node = match found {
+                    Ok(i) => trie.nodes[node as usize].children[i].1,
+                    Err(i) => {
+                        let child = trie.push_node();
+                        trie.nodes[node as usize].children.insert(i, (b, child));
+                        child
+                    }
+                };
+            }
+            let slot = &mut trie.nodes[node as usize].token;
+            if *slot == SPECIAL_TRIE_NONE {
+                *slot = idx as u32;
+            }
+        }
+        trie
+    }
+
+    fn push_node(&mut self) -> u32 {
+        self.nodes.push(SpecialTrieNode {
+            children: Vec::new(),
+            token: SPECIAL_TRIE_NONE,
+        });
+        (self.nodes.len() - 1) as u32
+    }
+
+    /// Returns the index of the longest special token that starts at `bytes[pos]`.
+    #[inline]
+    fn match_at(&self, bytes: &[u8], pos: usize) -> Option<usize> {
+        let mut node = self.first[bytes[pos] as usize];
+        if node == SPECIAL_TRIE_NONE {
+            return None;
+        }
+        let mut best = SPECIAL_TRIE_NONE;
+        let mut i = pos + 1;
+        loop {
+            let n = &self.nodes[node as usize];
+            if n.token != SPECIAL_TRIE_NONE {
+                best = n.token;
+            }
+            let Some(&b) = bytes.get(i) else {
+                break;
+            };
+            match n.children.binary_search_by_key(&b, |&(cb, _)| cb) {
+                Ok(c) => node = n.children[c].1,
+                Err(_) => break,
+            }
+            i += 1;
+        }
+        if best == SPECIAL_TRIE_NONE {
+            None
+        } else {
+            Some(best as usize)
+        }
+    }
 }
 
 fn parse_byte_token(tok: &str) -> Option<u8> {
@@ -1355,5 +1532,414 @@ pub(crate) fn for_each_gpt4o_chunk<'a>(s: &'a str, mut f: impl FnMut(&'a str)) {
         // Not reachable: the alternatives above cover every class.
         f(&s[offs[i]..offs[i + 1]]);
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod special_split_tests {
+    use super::*;
+    use crate::gguf::GgufArray;
+    use crate::synthetic::GgufBuilder;
+
+    /// Special tokens that are prefixes of each other, overlap, repeat, or hold
+    /// multi-byte characters. The two `<|a|>` entries have different ids.
+    const TRICKY_SPECIALS: &[&str] = &[
+        "<|a|>", "<|a", "|>", "<|ab|>", "<|a|>", "ab", "bc", "abcab", "<", "é<", "日本", "> ",
+        "<|a|><|a|>",
+    ];
+
+    const ALPHABET: &[&str] = &["a", "b", "c", "<", "|", ">", " ", "\n", "é", "日", "本", "😀"];
+
+    /// GPT-2 byte-level tokenizer: 256 byte tokens, then the special tokens.
+    fn gpt2_tokenizer(specials: &[&str]) -> Tokenizer {
+        let mut tokens = Vec::new();
+        let mut ttypes = Vec::new();
+        for b in 0u8..=255u8 {
+            tokens.push(gpt2_byte_to_char(b).to_string());
+            ttypes.push(1i32);
+        }
+        for (i, sp) in specials.iter().enumerate() {
+            tokens.push(sp.to_string());
+            ttypes.push(if i % 2 == 0 { 3 } else { 4 });
+        }
+        let bytes = GgufBuilder::new()
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_str("tokenizer.ggml.pre", "qwen4")
+            .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+            .kv_array("tokenizer.ggml.token_type", GgufArray::I32(ttypes))
+            .kv_u32("tokenizer.ggml.eos_token_id", 0)
+            .kv_u32("tokenizer.ggml.padding_token_id", 0)
+            .kv_bool("tokenizer.ggml.add_bos_token", false)
+            .build();
+        Tokenizer::from_gguf(&GgufFile::from_bytes(bytes).unwrap()).unwrap()
+    }
+
+    /// SentencePiece tokenizer with `add_space_prefix`, so the first-segment flag matters.
+    fn sentencepiece_tokenizer(specials: &[&str]) -> Tokenizer {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut ttypes = Vec::new();
+        let mut scores = Vec::new();
+        for (tok, ty) in [("<pad>", 3), ("<eos>", 3), ("<bos>", 3), ("<unk>", 2)] {
+            tokens.push(tok.to_string());
+            ttypes.push(ty);
+            scores.push(0.0f32);
+        }
+        for (i, tok) in ["▁", "a", "b", "c", "▁a", "ab", "<", "|", ">", "é", "\n"]
+            .iter()
+            .enumerate()
+        {
+            tokens.push(tok.to_string());
+            ttypes.push(1);
+            scores.push(-1.0 - i as f32 * 0.25);
+        }
+        for (i, sp) in specials.iter().enumerate() {
+            tokens.push(sp.to_string());
+            ttypes.push(if i % 2 == 0 { 3 } else { 4 });
+            scores.push(0.0);
+        }
+        let bytes = GgufBuilder::new()
+            .kv_str("tokenizer.ggml.model", "llama")
+            .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+            .kv_array("tokenizer.ggml.scores", GgufArray::F32(scores))
+            .kv_array("tokenizer.ggml.token_type", GgufArray::I32(ttypes))
+            .kv_u32("tokenizer.ggml.bos_token_id", 2)
+            .kv_u32("tokenizer.ggml.eos_token_id", 1)
+            .kv_u32("tokenizer.ggml.unknown_token_id", 3)
+            .kv_u32("tokenizer.ggml.padding_token_id", 0)
+            .kv_bool("tokenizer.ggml.add_space_prefix", true)
+            .build();
+        let tok = Tokenizer::from_gguf(&GgufFile::from_bytes(bytes).unwrap()).unwrap();
+        assert_eq!(tok.kind(), TokenizerKind::SentencePiece);
+        assert!(tok.add_space_prefix());
+        tok
+    }
+
+    fn pieces(tok: &Tokenizer, text: &str) -> Vec<SpecialPiece> {
+        let mut v = Vec::new();
+        tok.split_special(text, |p| v.push(p));
+        v
+    }
+
+    fn reference_pieces(tok: &Tokenizer, text: &str) -> Vec<SpecialPiece> {
+        let mut v = Vec::new();
+        tok.split_special_reference(text, |p| v.push(p));
+        v
+    }
+
+    /// Checks the split and the final token ids against the old scan.
+    fn assert_same_as_reference(tok: &Tokenizer, text: &str) {
+        let new = pieces(tok, text);
+        let old = reference_pieces(tok, text);
+        assert_eq!(new, old, "split differs for {text:?}");
+
+        // The pieces must cover the text in order with no gaps.
+        let mut pos = 0usize;
+        for p in &new {
+            match *p {
+                SpecialPiece::Text { start, end } => {
+                    assert_eq!(start, pos, "gap in {text:?}");
+                    assert!(start < end);
+                    pos = end;
+                }
+                SpecialPiece::Special(sid) => {
+                    let sp = tok.token_str(sid).unwrap();
+                    assert!(text[pos..].starts_with(sp), "bad special in {text:?}");
+                    pos += sp.len();
+                }
+            }
+        }
+        assert_eq!(pos, text.len(), "split does not cover {text:?}");
+
+        for add_bos in [false, true] {
+            for parse_special in [false, true] {
+                assert_eq!(
+                    tok.encode_with_options(text, add_bos, parse_special).unwrap(),
+                    tok.encode_with_options_reference(text, add_bos, parse_special),
+                    "token ids differ for {text:?} add_bos={add_bos} parse_special={parse_special}"
+                );
+            }
+        }
+    }
+
+    /// xorshift64. The tests need repeatable input, not good randomness.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn special_split_matches_reference_on_fixed_cases() {
+        let cases: &[&str] = &[
+            "",
+            "a",
+            "plain text with no special tokens at all",
+            "<|a|>",
+            "<|a|><|a|>",
+            "<|a|><|a|><|a|>",
+            "<|a|><|ab|><|a|>",
+            "<|a|>x<|ab|>",
+            "x<|a|>",
+            "<|a|>x",
+            "x<|a|>y<|ab|>z",
+            "<|a",
+            "<|a|",
+            "<|ab",
+            "<|ab|",
+            "<|abc|>",
+            "<<<<",
+            "<|<|a|>",
+            "|>|>",
+            "ab",
+            "abc",
+            "abcab",
+            "abcabc",
+            "abcabcab",
+            "xabcab",
+            "aab",
+            "abab",
+            "bcbc",
+            "cabcabx",
+            "é<",
+            "éé<|a|>é",
+            "é<|a|>",
+            "<|a|>é",
+            "日本",
+            "日本日本",
+            "日<|a|>本",
+            "日日本本",
+            "本日本",
+            "😀<|a|>😀",
+            "😀日本😀",
+            "> ",
+            ">  > ",
+            "a > b",
+            " leading space",
+            " <|a|> ",
+            "<|a|> a",
+            "a b<|a|>a b",
+            "\n<|a|>\n",
+        ];
+        for tok in [
+            gpt2_tokenizer(TRICKY_SPECIALS),
+            sentencepiece_tokenizer(TRICKY_SPECIALS),
+        ] {
+            for text in cases {
+                assert_same_as_reference(&tok, text);
+            }
+        }
+    }
+
+    #[test]
+    fn special_split_picks_longest_then_lowest_id() {
+        let tok = gpt2_tokenizer(TRICKY_SPECIALS);
+        let id = |i: usize| 256 + i as u32;
+
+        // `<|a|><|a|>` (index 12) beats `<|a|>` at position 0.
+        assert_eq!(pieces(&tok, "<|a|><|a|>"), vec![SpecialPiece::Special(id(12))]);
+        // Two tokens share the text `<|a|>` (index 0 and 4). The lower id wins.
+        assert_eq!(
+            pieces(&tok, "<|a|>x"),
+            vec![SpecialPiece::Special(id(0)), SpecialPiece::Text { start: 5, end: 6 }]
+        );
+        // `<|a` (index 1) matches when the longer tokens do not, then `|` is text.
+        assert_eq!(
+            pieces(&tok, "<|a|"),
+            vec![SpecialPiece::Special(id(1)), SpecialPiece::Text { start: 3, end: 4 }]
+        );
+        // `ab` at 0 wins over `bc` at 1 because the scan goes left to right.
+        assert_eq!(
+            pieces(&tok, "abc"),
+            vec![SpecialPiece::Special(id(5)), SpecialPiece::Text { start: 2, end: 3 }]
+        );
+        // Multi-byte text before a special token keeps its byte offsets.
+        assert_eq!(
+            pieces(&tok, "😀日本"),
+            vec![SpecialPiece::Text { start: 0, end: 4 }, SpecialPiece::Special(id(10))]
+        );
+    }
+
+    #[test]
+    fn special_split_matches_reference_on_random_strings() {
+        let toks = [
+            gpt2_tokenizer(TRICKY_SPECIALS),
+            sentencepiece_tokenizer(TRICKY_SPECIALS),
+        ];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut with_special = 0usize;
+        for _ in 0..4000 {
+            let n = rng.below(24);
+            let mut text = String::new();
+            for _ in 0..n {
+                match rng.below(10) {
+                    0..=5 => text.push_str(ALPHABET[rng.below(ALPHABET.len())]),
+                    6..=8 => text.push_str(TRICKY_SPECIALS[rng.below(TRICKY_SPECIALS.len())]),
+                    _ => {
+                        // A special token cut short at a character boundary.
+                        let sp = TRICKY_SPECIALS[rng.below(TRICKY_SPECIALS.len())];
+                        let keep = rng.below(sp.chars().count());
+                        text.extend(sp.chars().take(keep));
+                    }
+                }
+            }
+            for tok in &toks {
+                assert_same_as_reference(tok, &text);
+            }
+            if pieces(&toks[0], &text)
+                .iter()
+                .any(|p| matches!(p, SpecialPiece::Special(_)))
+            {
+                with_special += 1;
+            }
+        }
+        // Most random strings should exercise the special path.
+        assert!(with_special > 2000, "only {with_special} strings held a special token");
+    }
+
+    #[test]
+    fn special_split_matches_reference_with_real_style_tokens() {
+        let specials: Vec<String> = (0..25).map(|i| format!("<|special_{i}|>")).collect();
+        let refs: Vec<&str> = specials.iter().map(String::as_str).collect();
+        let tok = gpt2_tokenizer(&refs);
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let parts = ["a", " ", "<", "<|", "<|special_", "|>", "1", "2", "é", "\n"];
+        for _ in 0..1500 {
+            let n = rng.below(16);
+            let mut text = String::new();
+            for _ in 0..n {
+                if rng.below(3) == 0 {
+                    text.push_str(refs[rng.below(refs.len())]);
+                } else {
+                    text.push_str(parts[rng.below(parts.len())]);
+                }
+            }
+            assert_same_as_reference(&tok, &text);
+        }
+    }
+
+    /// GGUF files in the local model cache. Empty on a machine without downloaded models.
+    fn cached_ggufs() -> Vec<std::path::PathBuf> {
+        let base = ["LOOPY_MODELS_DIR", "LOOPY_MODEL_DIR"]
+            .into_iter()
+            .find_map(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| std::path::PathBuf::from(h).join(".cache").join("loopy").join("models"))
+            });
+        let Some(base) = base else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for dir in [base.clone(), base.join("MTP")] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "gguf") && path.is_file() {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Runs the old and new scans over text built from each cached model's own special
+    /// tokens. Skips itself when no model is cached.
+    #[test]
+    fn special_split_matches_reference_on_real_vocabs_if_present() {
+        let plain = [
+            "Hello, world!", " ", "\n", "\n\n", "<", "<|", "|>", ">", "</", "user", "model",
+            "1 + 1 = 2", "é", "日本語", "😀", "    indented", "\t",
+        ];
+        for path in cached_ggufs() {
+            let Ok(gguf) = GgufFile::open(&path) else {
+                continue;
+            };
+            let Ok(tok) = Tokenizer::from_gguf(&gguf) else {
+                continue;
+            };
+            let n = tok.special_tokens.len();
+            if n == 0 {
+                continue;
+            }
+            // The longest tokens, the shortest ones, and a spread in between.
+            let mut picks: Vec<&str> = Vec::new();
+            for i in (0..n.min(12)).chain(n.saturating_sub(12)..n) {
+                picks.push(tok.special_tokens[i].0.as_str());
+            }
+            for i in 0..24 {
+                picks.push(tok.special_tokens[i * n / 24].0.as_str());
+            }
+
+            let mut rng = Rng(0xA076_1D64_78BD_642F);
+            let mut checked = 0usize;
+            let mut with_special = 0usize;
+            for _ in 0..80 {
+                let mut text = String::new();
+                for _ in 0..rng.below(14) {
+                    match rng.below(8) {
+                        0..=3 => text.push_str(plain[rng.below(plain.len())]),
+                        4..=6 => text.push_str(picks[rng.below(picks.len())]),
+                        _ => {
+                            let sp = picks[rng.below(picks.len())];
+                            let keep = rng.below(sp.chars().count().max(1));
+                            text.extend(sp.chars().take(keep));
+                        }
+                    }
+                }
+                assert_same_as_reference(&tok, &text);
+                checked += 1;
+                if pieces(&tok, &text).iter().any(|p| matches!(p, SpecialPiece::Special(_))) {
+                    with_special += 1;
+                }
+            }
+            println!(
+                "{}: {n} special tokens, {checked} strings match the reference, {with_special} with a special token",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn special_split_is_linear_on_adversarial_input() {
+        let specials: Vec<String> = (0..25).map(|i| format!("<|special_{i}|>")).collect();
+        let refs: Vec<&str> = specials.iter().map(String::as_str).collect();
+        let tok = gpt2_tokenizer(&refs);
+
+        let unit = "a<|special_0|>";
+        let reps = (1usize << 20).div_ceil(unit.len());
+        let text = unit.repeat(reps);
+        assert!(text.len() >= 1 << 20);
+
+        let start = std::time::Instant::now();
+        let ids = tok.encode(&text, false).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(ids.len(), reps * 2);
+        let a_id = b'a' as u32;
+        let special_id = 256u32;
+        assert!(ids.chunks(2).all(|c| c == [a_id, special_id]));
+        // The old scan needed minutes for this input. A debug build of the new one takes
+        // well under a second, so 5 s leaves room for a slow or busy machine.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "1 MiB adversarial input took {elapsed:?}"
+        );
     }
 }
