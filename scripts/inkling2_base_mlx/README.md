@@ -178,7 +178,7 @@ The next step up is 4 bits for the down matrices, which costs 42.5 MB per layer 
 
 ## Fast MLX runner (`fast_model.py` and `fast_dspark.py`)
 
-Stock `mlx_lm` ran this checkpoint at 20.1 tok/s decode and 285 to 298 tok/s prefill on `loopy-macmini`. The biggest bottleneck was a dtype mismatch in `quant.py` and `calib.py`: expert scales and biases were stored as `float16` while activations were `bfloat16`, forcing MLX's `gather_qmm` off its fast Metal kernel (95.5 ms for 48 MoE visits vs 8.3 ms after converting scales/biases to `bfloat16`). Both scripts and all 24 expert shards on `loopy-macmini` now store `bfloat16` scales and biases.
+Stock `mlx_lm` ran this checkpoint at 19.8 to 20.6 tok/s decode and 285 to 298 tok/s prefill on `loopy-macmini`, per `results/verify.json`. The biggest bottleneck was a dtype mismatch in `quant.py` and `calib.py`: expert scales and biases were stored as `float16` while activations were `bfloat16`, forcing MLX's `gather_qmm` off its fast Metal kernel (95.5 ms for 48 MoE visits vs 8.3 ms after converting scales/biases to `bfloat16`). Both scripts and all 24 expert shards on `loopy-macmini` now store `bfloat16` scales and biases.
 
 On top of that fix, `fast_kernels.py`, `fast_model.py`, and `fast_dspark.py` redesign the runtime around Inkling 2 Mini's 48-visit looped architecture:
 
@@ -190,27 +190,29 @@ On top of that fix, `fast_kernels.py`, `fast_model.py`, and `fast_dspark.py` red
 
 ### Speed and fidelity on `loopy-macmini` (M4 Pro VM, 16 GB)
 
-All rows use the same `Inkling-2-Mini-Base-3bit-mlx` checkpoint on `loopy-macmini`, with 6-bit attention projections (`--attn-bits 6`) and 6-bit `lm_head` unless noted.
+Both columns start from the `Inkling-2-Mini-Base-3bit-mlx` build on `loopy-macmini`, but they do not run the same weights. The stock column is `mlx_lm` with 8-bit attention, measured before the expert scales and biases were re-stored as `bfloat16`. Its numbers come from `results/verify.json`. The fast column re-quantizes attention projections to 6 bits with `--attn-bits 6` and keeps the 6-bit `lm_head`. The fast-runner numbers were read off the box and typed in here. Their raw output is not in the repo.
 
-| Workload | Stock `mlx_lm` (before) | Fast MLX runner | Speedup | Peak wired |
+Stock `mlx_lm` has no drafter, so the speculative rows compare against its plain decode at the nearest context length. It has no batch run, so the two batch rows carry no ratio.
+
+| Workload | Stock `mlx_lm`, 8-bit attention | Fast MLX runner | Speedup | Peak wired |
 |---|---:|---:|---:|---:|
-| Plain decode, short | 20.1 tok/s | 58.1 tok/s | 2.89x | 11.89 GiB |
-| Plain decode, 512 ctx | 20.1 tok/s | 54.4 tok/s | 2.71x | 11.66 GiB |
-| Plain decode, 2048 ctx | 20.1 tok/s | 49.7 tok/s | 2.47x | 11.67 GiB |
-| Speculative decode, factual | 20.1 tok/s | 66.2 tok/s | 3.29x | 12.09 GiB |
-| Speculative decode, `eval_neutral` prose (512 ctx) | 20.1 tok/s | 60.2 tok/s | 2.99x | 11.92 GiB |
-| Speculative decode, Python code | 20.1 tok/s | 75.8 tok/s | 3.77x | 12.00 GiB |
-| Speculative decode, RAG copy | 20.1 tok/s | 102.8 tok/s | 5.11x | 11.93 GiB |
+| Plain decode, short | 20.55 tok/s | 58.1 tok/s | 2.83x | 11.89 GiB |
+| Plain decode, 512 ctx | 20.33 tok/s | 54.4 tok/s | 2.68x | 11.66 GiB |
+| Plain decode, 2048 ctx | 19.81 tok/s | 49.7 tok/s | 2.51x | 11.67 GiB |
+| Speculative decode, factual | 20.55 tok/s plain | 66.2 tok/s | 3.22x | 12.09 GiB |
+| Speculative decode, `eval_neutral` prose (512 ctx) | 20.33 tok/s plain | 60.2 tok/s | 2.96x | 11.92 GiB |
+| Speculative decode, Python code | 20.55 tok/s plain | 75.8 tok/s | 3.69x | 12.00 GiB |
+| Speculative decode, RAG copy | 20.55 tok/s plain | 102.8 tok/s | 5.00x | 11.93 GiB |
 | Prefill, 512 tokens (`step=256`) | 285 tok/s | 364 tok/s | 1.28x | 11.66 GiB |
 | Prefill, 2048 tokens (`step=256`) | 298 tok/s | 353 tok/s | 1.18x | 11.66 GiB |
-| 8 users at once (distinct prompts) | n/a | 136.6 agg tok/s | 6.80x | 12.07 GiB |
-| 16 users at once (distinct prompts) | n/a | 149.1 agg tok/s | 7.42x | 12.54 GiB |
+| 8 users at once (distinct prompts) | not run | 136.6 agg tok/s | n/a | 12.07 GiB |
+| 16 users at once (distinct prompts) | not run | 149.1 agg tok/s | n/a | 12.54 GiB |
 
-Fidelity on the same 4 `eval_neutral` chunks (8,188 tokens) against the original checkpoint (`PPL = 4.9170`):
+Fidelity on the same 4 `eval_neutral` chunks (8,188 tokens) against the original checkpoint (`PPL = 4.9175`). The stock row is `results/fidelity.json`. The `fast_model.py` rows have no raw output in the repo.
 
 | Configuration | KL | PPL | Top-1 |
 |---|---:|---:|---:|
-| Stock `mlx_lm` (8-bit attn) | 0.04070 | 5.0260 | 92.20% |
+| Stock `mlx_lm` (8-bit attn) | 0.04074 | 5.0259 | 92.24% |
 | `fast_model.py` (8-bit attn, int8 msg gates) | 0.04096 | 5.0307 | 92.01% |
 | `fast_model.py` (`--attn-bits 6`, int8 msg gates) | 0.04159 | 5.0312 | 91.98% |
 | Optional `--lm-head-bits 4` (`gs=64` on 8-bit attn) | 0.04370 | 5.0431 | 91.76% |

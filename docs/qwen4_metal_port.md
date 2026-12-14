@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B on Metal: design contract
 
-This is the contract for the Metal port of `qwen4exp` (Qwen4-35B-A3B IQ2_XS GGUF) on the instabox Mac VM. Two kernel agents (QUANT, OPS) work in parallel. An engine agent (ENGINE) wires their kernels into a decode/verify/prefill engine. The forward-pass math is in [qwen4_35b_a3b_spec.md](qwen4_35b_a3b_spec.md). The CPU reference `CpuQwen4Model` (`crates/loopy-core/src/qwen4_cpu_ref.rs`) is the executable definition of every formula below. When this document and the CPU reference disagree, the CPU reference wins.
+This is the contract for the Metal port of `qwen4exp` (Qwen4-35B-A3B IQ2_XS GGUF) on the instabox Mac VM. The kernel work is split into two parts, QUANT and OPS, that proceed in parallel. A third part, ENGINE, wires their kernels into a decode/verify/prefill engine. The forward-pass math is in [qwen4_35b_a3b_spec.md](qwen4_35b_a3b_spec.md). The CPU reference `CpuQwen4Model` (`crates/loopy-core/src/qwen4_cpu_ref.rs`) is the executable definition of every formula below. When this document and the CPU reference disagree, the CPU reference wins.
 
 ## 1. Ownership and registration
 
-The foundation commit already registered everything shared, so no agent edits a shared file.
+The foundation commit already registered everything shared, so no part edits a shared file.
 
 | Owner | Files it may edit |
 | --- | --- |
@@ -18,7 +18,7 @@ Already in place (foundation):
 - `QuantType` has `Q5K = 13`, `IQ2XS = 17`, `IQ3XXS = 18`, `IQ2S = 22` with block sizes.
 - `lib.rs` declares `pub mod qwen4_quant; pub mod qwen4_ops;`. Users import from `loopy_metal::qwen4_quant::*` and `loopy_metal::qwen4_ops::*`. Do not add re-exports to `lib.rs`.
 
-Rules for the kernel agents:
+Rules for QUANT and OPS:
 
 - Kernel function names start with `q4q_` (QUANT) or `q4o_` (OPS).
 - Each module exports one struct, `Qwen4QuantKernels` / `Qwen4OpsKernels`, built by `new(cache: Arc<PipelineCache>) -> Self`. Wrappers take `&self, cmd: &CommandBatch<'_>`, `&BufferView` arguments and a params struct. They only encode: no commit, no wait, no allocation, no readback. They return `Result<(), MetalError>`.
@@ -213,7 +213,7 @@ CPU work per token is the PLE gather only. The GPU writes `out_tok`. The CPU nee
 
 ## 9. Tests
 
-Each agent tests every kernel against CPU math before ENGINE uses it. Tests run on the box under the GPU lock. Build first without the lock:
+QUANT and OPS each test every kernel against CPU math before ENGINE uses it. Tests run on the box under the GPU lock. Build first without the lock:
 
 ```sh
 LOOPY_REMOTE_REPO=<dir> scripts/instabox_mac.sh exec 'source ~/.cargo/env; cd ~/<dir> && cargo test -p loopy-metal --release --no-run'

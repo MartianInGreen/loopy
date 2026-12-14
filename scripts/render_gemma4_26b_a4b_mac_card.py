@@ -2,7 +2,7 @@
 """Renders the Gemma 4 26B-A4B Mac mini summary image in the dark card style.
 
 Usage:
-    python3 scripts/render_gemma4_26b_a4b_mac_card.py [--png out.png] [--height 738]
+    python3 scripts/render_gemma4_26b_a4b_mac_card.py [--png out.png] [--height 772]
 
 Reads bench/results/mac/comparison_gemma4_26b_a4b_mac.json (bench/mac/jobs/gemma4_26b_a4b_compare.sh)
 and the stored llama.cpp run bench/results/mac/llama_gemma4_26b_a4b_mac_baseline.json, then captures
@@ -20,7 +20,7 @@ from render_qwen4_card import screenshot
 
 ROOT = Path(__file__).resolve().parent.parent
 MAC = ROOT / "bench" / "results" / "mac"
-DEFAULT_HEIGHT = 738
+DEFAULT_HEIGHT = 772
 
 
 def main() -> None:
@@ -39,8 +39,10 @@ def main() -> None:
         f"and loopy both draft up to {extra['llama_draft_len']} tokens per step. llama.cpp runs a "
         f"{extra['llama_ctx']} context, loopy a 2304 one. "
         "Both engines prefill random token ids, llama-bench's default. "
-        f"loopy: medians of {rounds} rounds; llama.cpp: one stored run, 5 samples per synthetic case ({date_str}). "
-        "The two engines' 128-token greedy outputs part ways after 18 to 74 tokens at near-tied logits. "
+        f"loopy numbers are medians of {rounds} rounds on {date_str}. llama.cpp numbers come from one stored run "
+        f"on {extra['llama_date']}, 5 samples per synthetic case. "
+        f"The two engines' 128-token greedy outputs part ways after {extra['shared_min']} to {extra['shared_max']} tokens. "
+        "This model has no precision reference in the repo, so the run does not show which engine is closer to exact. "
         "No multi-user row, batch decode was not measured on this model."
     )
     page = build_html(

@@ -535,6 +535,13 @@ Per token at short context (`L <= 2048`), the active parameter count is ~3.8B, r
 
 ## 7. Loopy codebase gap analysis and parallel worker split
 
+This section is the plan written before the port. It stays here as a record. The port landed with other file names and without the parity result that step 6 asks for.
+
+- The CUDA quant kernels are in `crates/loopy-cuda/kernels/qwen4_quant.cu`. The planned files `q4k_q8_gemv.cu`, `moe_q4k.cu` and `lm_head_q8.cu` were never created.
+- The MTP draft kernels are in `crates/loopy-cuda/kernels/qwen4_spec.cu`.
+- `CudaQwen4Engine` is in `crates/loopy-engine/src/cuda/qwen4.rs`, not `cuda_qwen4.rs`.
+- Step 6 asks for 100% exact greedy token parity with `llama.cpp`. The port did not reach it. In `bench/results/loopy_qwen4_5090_final.md`, `loopy:off` differs from `llama:none` on all 4 prompts. Against the f64 reference in that report, `loopy:off` matches on 1 of 4 prompts and `llama:none` on 0 of 4.
+
 ### What Loopy already has vs what must be added
 
 | Crate | Already present | Needed for Qwen4-35B-A3B |

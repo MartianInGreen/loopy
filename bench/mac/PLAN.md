@@ -142,7 +142,7 @@ How it is built:
 - Windows of 2..16 tokens run the decode kernels with `T = n`. Prefill runs 512-token chunks through the simdgroup GEMMs, the CSR MoE GEMMs, batched GDN, tiled attention and the indexer.
 - GDN and PLE conv states use A/B arenas with one parity bit, so verify and replay can be added without snapshot copies.
 
-Greedy 128 tokens, `--spec off` (`bench/results/mac_eng/prompts_v2.json`), first divergence:
+Greedy 128 tokens, `--spec off`, first divergence. `bench/results/mac_eng/prompts_v1.json` holds the f64 reference column. The llama.cpp columns have no result file in that directory.
 
 | Prompt | vs f64 reference | vs llama.cpp | llama.cpp vs f64 |
 | --- | --- | --- | --- |
@@ -918,7 +918,7 @@ The window reads weights at about 125 GB/s of the 200 the box can do, and the no
 | all three | 54.34 | 70.64 | 25.01 / 25.25 |
 | none | 54.87 | 71.99 | 24.59 / 24.86 |
 
-No site helps and all three together are the slowest. The gdn off number (57.76) comes from a 3-run set spread from 52.2 to 58.0 and its MTP run is below both controls. The warm-up reads either land in a cache too small to hold them until use, or compete with the weight kernels for bandwidth. The kernel and knob stay out of the default path. Note also the spread between the two controls (74.2 against 72.0 MTP), larger than in earlier jobs; the other agent's builds share the VM's CPUs, so every verdict here rests on adjacent controls.
+No site helps and all three together are the slowest. The gdn off number (57.76) comes from a 3-run set spread from 52.2 to 58.0 and its MTP run is below both controls. The warm-up reads either land in a cache too small to hold them until use, or compete with the weight kernels for bandwidth. The kernel and knob stay out of the default path. Note also the spread between the two controls (74.2 against 72.0 MTP), larger than in earlier jobs; another job's builds share the VM's CPUs, so every verdict here rests on adjacent controls.
 
 ### 2026-12-07 12:10 UTC: draft head scans the shortlist plus the context's own tokens (accepted)
 

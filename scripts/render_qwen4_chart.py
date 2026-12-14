@@ -7,6 +7,7 @@ Usage:
 Reads bench/results/comparison_qwen4_5090.json (loopy vs llama.cpp, from bench/compare.py) and
 bench/results/ollama_qwen4_5090.json (Ollama, from bench/bench_ollama.py), writes an HTML page
 next to the PNG and, when Google Chrome is installed, screenshots it with headless Chrome.
+The Ollama file is a separate run with its own date. The footer prints both dates.
 
 The top row holds the three headline numbers (decode with MTP, prefill at 2048 tokens, 16
 concurrent users). The cards below break each one down.
@@ -204,7 +205,7 @@ def build(d):
     return heroes, decode, prefill, batch
 
 
-def page(heroes, decode, prefill, batch, subtitle, rounds):
+def page(heroes, decode, prefill, batch, subtitle, rounds, cmp_date, oll_rounds, oll_date):
     legend = "".join(f'<span><i style="background:{COLORS[e]}"></i>{NAMES[e]}</span>' for e in COLORS)
 
     def card(title, sub, groups):
@@ -254,7 +255,7 @@ small {{ font-size:10.5px; font-weight:400; color:var(--mut); }}
 {card("Prefill and time to first token", "Prefill tok/s (higher is better), TTFT ms (lower is better, uncached)", prefill)}
 {card("Concurrent serving", "Mixed prompt suite, 128 tokens per stream, 8192 context per slot", batch)}
 </div>
-<div class="foot">Medians of {rounds} interleaved rounds on the same box and GGUF. Ratios are loopy vs llama.cpp / loopy vs Ollama. Ollama prefill is measured through its API (prompt_eval_count / prompt_eval_duration).</div>
+<div class="foot">loopy and llama.cpp numbers are medians of {rounds} interleaved rounds on the same GGUF, {cmp_date}. Ollama numbers are medians of {oll_rounds} rounds from a separate run on {oll_date}. Ratios are loopy vs llama.cpp / loopy vs Ollama. Ollama prefill is measured through its API (prompt_eval_count / prompt_eval_duration).</div>
 </body></html>"""
 
 
@@ -269,7 +270,10 @@ def main():
     d = Data(cmp_, oll)
     heroes, decode, prefill, batch = build(d)
     html_path = args.png.with_suffix(".html")
-    html_path.write_text(page(heroes, decode, prefill, batch, args.subtitle, cmp_.get("rounds", "?")))
+    html_path.write_text(page(
+        heroes, decode, prefill, batch, args.subtitle, cmp_.get("rounds", "?"),
+        str(cmp_.get("generated_at_utc", ""))[:10], oll.get("rounds", "?"), str(oll.get("generated_at_utc", ""))[:10],
+    ))
     chrome = next((c for c in CHROME_CANDIDATES if Path(c).exists() or shutil.which(c)), None)
     if chrome is None:
         print(f"wrote {html_path}; no Chrome found, skipping PNG")

@@ -2,12 +2,15 @@
 """Renders the Inkling 2 Mini Mac mini summary image in the dark card style.
 
 Usage:
-    python3 scripts/render_inkling2_mac_card.py [--png out.png] [--height 706]
+    python3 scripts/render_inkling2_mac_card.py [--png out.png] [--height 736]
 
 Reads bench/results/mac/comparison_inkling2_mac_dspark.json,
 bench/results/mac/comparison_inkling2_mac_dspark_batch16.json and the llama.cpp draft-dspark runs
 bench/results/mac/llama_inkling2_mac_dspark_r*.json (bench/run_llama_baseline.py --dspark), then
 captures a 2x PNG at 760px CSS width with headless Chrome.
+
+The comparison JSON holds 5 loopy rounds next to one stored llama.cpp run, which supplies the
+llama.cpp prefill and 8-user rows. The llama.cpp decode rows come from the r*.json runs.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from render_qwen4_card import COLORS, NAMES, PROMPTS, med, screenshot
 
 ROOT = Path(__file__).resolve().parent.parent
 MAC = ROOT / "bench" / "results" / "mac"
-DEFAULT_HEIGHT = 716
+DEFAULT_HEIGHT = 736
 
 
 def llama_spec_mean(paths: list[Path], mode: str) -> float:
@@ -40,7 +43,7 @@ def llama_spec_mean(paths: list[Path], mode: str) -> float:
 
 def load_metrics(
     cmp_path: Path, b16_path: Path, llama_dspark: list[Path]
-) -> tuple[list[dict], str, int, dict[str, float]]:
+) -> tuple[list[dict], str, int, dict]:
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     b16 = json.loads(b16_path.read_text(encoding="utf-8"))
     batches = {b["batch_size"]: b["modes"] for b in cmp_.get("batches", [])}
@@ -81,7 +84,18 @@ def load_metrics(
     ]
     date_str = str(cmp_.get("generated_at_utc", ""))[:10]
     rounds = int(cmp_.get("rounds", 5))
+    stored = ROOT / str(cmp_.get("parity_reference", ""))
+    stored_date = (
+        str(json.loads(stored.read_text(encoding="utf-8")).get("generated_at_utc", ""))[:10]
+        if stored.is_file()
+        else "an earlier date"
+    )
+    dspark_dates = sorted(
+        {str(json.loads(p.read_text(encoding="utf-8")).get("generated_at_utc", ""))[:10] for p in llama_dspark}
+    )
     extra = {
+        "llama_stored_date": stored_date,
+        "llama_dspark_dates": " and ".join(dspark_dates),
         "off_loopy": single_decode("loopy:off"),
         "off_llama": llama_spec_mean(llama_dspark, "none"),
         "n_llama_runs": len(llama_dspark),
@@ -297,8 +311,10 @@ def main() -> None:
         "same GGUF and the same dspark-Inkling-2-Mini-Q8_0.gguf drafter for both engines, up to 3 draft tokens per step. "
         f"Without speculation loopy decodes {extra['off_loopy']:.1f} tok/s and llama.cpp {extra['off_llama']:.1f}. "
         "llama.cpp patched to run on this VM's GPU. "
-        f"loopy: medians of {rounds} interleaved rounds; llama.cpp decode: medians of {extra['n_llama_runs']} runs "
-        f"({date_str}). At 8 users llama.cpp's 13.9 GB RSS swaps, so that ratio mostly measures memory; "
+        f"loopy numbers are medians of {rounds} rounds on {date_str}. llama.cpp decode is the median of "
+        f"{extra['n_llama_runs']} runs on {extra['llama_dspark_dates']}, and its prefill and 8-user numbers come from "
+        f"stored runs on {extra['llama_stored_date']}. "
+        "At 8 users llama.cpp's 13.9 GB RSS swaps, so that ratio mostly measures memory; "
         f"loopy reaches {extra['b16_loopy']:.1f} tok/s at 16 users ({extra['b16_rss']:.1f} GB RSS)."
     )
     page = build_html(

@@ -24,7 +24,7 @@ MAC = ROOT / "bench" / "results" / "mac"
 DEFAULT_HEIGHT = 738
 
 
-def load_metrics(cmp_path: Path, llama_path: Path) -> tuple[list[dict], str, int, dict[str, float]]:
+def load_metrics(cmp_path: Path, llama_path: Path) -> tuple[list[dict], str, int, dict]:
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     base = json.loads(llama_path.read_text(encoding="utf-8"))
 
@@ -61,10 +61,15 @@ def load_metrics(cmp_path: Path, llama_path: Path) -> tuple[list[dict], str, int
             **close,
         },
     ]
+    # Tokens the two engines' plain greedy outputs share before they first differ, per prompt.
+    shared = [int(cmp_["prompts"][p]["loopy:off"].get("parity", {}).get("matched_prefix", 0)) for p in PROMPTS]
     extra = {
         "llama_draft_len": int(base.get("draft_len", 3)),
         "llama_ctx": int(base.get("ctx_size", 4096)),
         "llama_commit": str(base.get("llama_version", "")).split("commit ")[-1].rstrip(")"),
+        "llama_date": str(base.get("generated_at_utc", ""))[:10],
+        "shared_min": min(shared),
+        "shared_max": max(shared),
     }
     date_str = str(cmp_.get("generated_at_utc", ""))[:10]
     rounds = int(cmp_.get("rounds", 5))
@@ -87,7 +92,8 @@ def main() -> None:
         f"{extra['llama_draft_len']} tokens per step with a {extra['llama_ctx']} context. "
         "loopy drafts 6 per step and runs a 2304 context, which is what fits next to the weights. "
         "Prefill matmuls round activations to f16 in both engines, llama.cpp rounds the weights too. "
-        f"loopy: medians of {rounds} rounds; llama.cpp: one stored run, 5 samples per synthetic case ({date_str}). "
+        f"loopy numbers are medians of {rounds} rounds on {date_str}. llama.cpp numbers come from one stored run "
+        f"on {extra['llama_date']}, 5 samples per synthetic case. "
         "No multi-user row because more K/V caches do not fit in 16 GB."
     )
     page = build_html(

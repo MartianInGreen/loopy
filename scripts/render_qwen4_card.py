@@ -4,9 +4,10 @@
 Usage:
     python3 scripts/render_qwen4_card.py [--png out.png] [--theme dark|light]
 
-Reads bench/results/comparison_qwen4_5090.json and bench/results/ollama_qwen4_5090.json,
-writes a temporary HTML page next to the PNG, and captures a 1520x1280 screenshot
-(760x640 CSS pixels at 2x) with headless Chrome.
+Reads bench/results/loopy_qwen4_5090_final.json (loopy and llama.cpp, interleaved rounds) and
+bench/results/ollama_qwen4_5090.json (Ollama, a separate run), writes a temporary HTML page
+next to the PNG, and captures a 1520x1320 screenshot (760x660 CSS pixels at 2x) with
+headless Chrome.
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ def med(entry: dict | None, key: str) -> float | None:
     return v.get("median") if isinstance(v, dict) else v
 
 
-def load_metrics(cmp_path: Path, oll_path: Path) -> tuple[list[dict], str, int]:
+def load_metrics(cmp_path: Path, oll_path: Path) -> tuple[list[dict], str, int, dict]:
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     oll = json.loads(oll_path.read_text(encoding="utf-8")) if oll_path.exists() else {}
 
@@ -105,9 +106,14 @@ def load_metrics(cmp_path: Path, oll_path: Path) -> tuple[list[dict], str, int]:
         },
     ]
 
-    date_str = str(cmp_.get("generated_at_utc", ""))[:10] or "2026-12-06"
+    date_str = str(cmp_.get("generated_at_utc", ""))[:10]
     rounds = int(cmp_.get("rounds", 5))
-    return cards, date_str, rounds
+    ollama = {
+        "version": str(oll.get("ollama_version", "")),
+        "date": str(oll.get("generated_at_utc", ""))[:10],
+        "rounds": int(oll.get("rounds", 0)),
+    }
+    return cards, date_str, rounds, ollama
 
 
 def render_card(card: dict, bar_colors: dict[str, str], ratio_label: str = "vs next best") -> str:
@@ -151,23 +157,27 @@ def build_html(
     title: str = "Qwen4-35B-A3B on one RTX 5090",
     legend_items: list[tuple[str, str]] | None = None,
     footnote: str | None = None,
-    height: int = 640,
+    height: int = 660,
     card_height: int = 148,
     ratio_label: str = "vs next best",
+    ollama: dict | None = None,
 ) -> str:
     t = THEMES[theme_name]
     bar_colors = t["colors"]
+    ollama = ollama or {}
+    ollama_name = f"Ollama {ollama['version']}" if ollama.get("version") else "Ollama"
     if legend_items is None:
         legend_items = [
             ("loopy", "loopy"),
             ("llama", "llama.cpp"),
-            ("ollama", "Ollama 0.40.21"),
+            ("ollama", ollama_name),
         ]
     if footnote is None:
         footnote = (
             "Qwen4-35B-A3B Q4_K_M on one RTX 5090, same GGUF for every engine, MTP on for all three. "
-            f"Medians of {rounds} interleaved rounds per engine ({date_str}). "
-            "Ollama 0.40.21 prefill measured through its API."
+            f"loopy and llama.cpp numbers are medians of {rounds} interleaved rounds on {date_str}. "
+            f"{ollama_name} was measured separately on {ollama.get('date', '')}, medians of "
+            f"{ollama.get('rounds', 0)} rounds, with prefill read through its API."
         )
     legend = "".join(
         f'<span><i style="background:{bar_colors[k]}"></i>{html.escape(label)}</span>'
@@ -310,13 +320,13 @@ h1 {{
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--png", type=Path, default=RESULTS / "loopy_qwen4_5090_final.png")
-    ap.add_argument("--comparison", type=Path, default=RESULTS / "comparison_qwen4_5090.json")
+    ap.add_argument("--comparison", type=Path, default=RESULTS / "loopy_qwen4_5090_final.json")
     ap.add_argument("--ollama", type=Path, default=RESULTS / "ollama_qwen4_5090.json")
     ap.add_argument("--theme", choices=["dark", "light"], default="dark")
     args = ap.parse_args()
 
-    cards, date_str, rounds = load_metrics(args.comparison, args.ollama)
-    screenshot(build_html(cards, date_str, rounds, args.theme), args.png, 640)
+    cards, date_str, rounds, ollama = load_metrics(args.comparison, args.ollama)
+    screenshot(build_html(cards, date_str, rounds, args.theme, ollama=ollama), args.png, 660)
 
 
 def screenshot(page: str, png: Path, height: int) -> None:

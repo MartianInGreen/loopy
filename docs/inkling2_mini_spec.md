@@ -1,6 +1,6 @@
 # Inkling 2 Mini technical specification for loopy (Rust + CUDA)
 
-This document pins down the architecture, GGUF schema, tensor layout, forward pass, tokenizer rules, memory budget and bandwidth roofline for Inkling 2 Mini (`general.architecture = "inkling2_loop"`, Thinking Machines Lab). It is also the handoff for the first GPU run. Nothing in this port has run on a GPU yet.
+This document pins down the architecture, GGUF schema, tensor layout, forward pass, tokenizer rules, memory budget and bandwidth roofline for Inkling 2 Mini (`general.architecture = "inkling2_loop"`, Thinking Machines Lab). Sections 1 to 12 were written before the first GPU run and were its handoff. The port has since run on an RTX 5090 with CUDA and on a Mac mini M4 Pro with Metal. Section 13 has the status and the measured numbers.
 
 Where the facts come from:
 
@@ -8,7 +8,7 @@ Where the facts come from:
 - Metadata and tensor inventory: parsed from the first 12 MB of `Inkling-2-Mini-NVFP4.gguf` on Hugging Face (the GGUF header, 59 keys and 744 tensor records). No weights were downloaded.
 - Model config and chat template: `config.json` and `chat_template.jinja` in `thinkingmachines/Inkling-2-Mini`. The template embedded in the GGUF is byte-identical to `chat_template.jinja`.
 
-Section 12 lists what is still unverified.
+Section 12 lists what was unverified before the first run and says which items are still open.
 
 ---
 
@@ -445,25 +445,35 @@ Two properties of this model that Qwen4 did not have:
 
 ## 10. Follow-ups
 
+This section was written before the first box run. All three follow-ups have since shipped. Each one ends with its current state.
+
 ### DSpark drafter
 
 A separate GGUF, `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB) in `unsloth/Inkling-2-Mini-GGUF`, converted from `mtp.safetensors`. From `mtp_config` in `config.json`: 3 layers, hidden 2304, 24 Q heads and 8 KV heads of dim 128, intermediate size 9216, RoPE theta 1e6, sliding window 1024 on layers 0 and 2, `block_size = 8`, `markov_rank = 256`, `markov_head_type = "rnn_hidden"`, and `target_layer_ids = [5, 23, 41, 48]`, which are the visit indexes from section 4.8. llama.cpp implements it in `src/models/dspark.cpp` on its DFlash backbone with tensors `markov_w1`, `markov_w2`, `conf_proj`, `joint_proj`, `markov_ctx_mix`, `markov_ctx_norm` and `mask_embd`.
 
-It drafts blocks of up to 8 tokens from the target model's features, so it needs the stream captured at visits 5, 23 and 41 plus the final norm output. Only the first 140 of 1,011 lines of `dspark.cpp` have been read. The port is a second engine and is not part of this change. The main engine should expose those four feature taps so the drafter can attach later.
+It drafts blocks of up to 8 tokens from the target model's features, so it needs the stream captured at visits 5, 23 and 41 plus the final norm output. When this was written, only the first 140 of 1,011 lines of `dspark.cpp` had been read and the port was left for later.
+
+Current state: the drafter is ported. The CPU reference is `crates/loopy-core/src/dspark_cpu_ref.rs`, the CUDA kernels are `crates/loopy-cuda/kernels/inkling2_dspark.cu`, and the Metal side is `crates/loopy-metal/src/inkling2_dspark.rs`. `--spec mtp --assistant <dspark.gguf>` runs it. Section 13 has the measured speed.
 
 ### Metal backend
 
-The Qwen4 Metal engine lives on another branch (`t3/qwen-mac-mini-speedup`). An Inkling Metal port would reuse its design: no-copy mmap chunks, A/B state arenas, lane-per-key attention, word loads. The 16.4 GiB of weights fit a 32 GB Mac and do not fit a 16 GB one. Not part of this change.
+The plan was to reuse the Qwen4 Metal engine's design: no-copy mmap chunks, A/B state arenas, lane-per-key attention, word loads. The 16.4 GiB of NVFP4 weights fit a 32 GB Mac and do not fit a 16 GB one.
+
+Current state: the Qwen4 Metal engine and the Inkling Metal port are both in this repo, in `crates/loopy-metal/src/inkling2_ops.rs`, `inkling2_quant.rs` and `crates/loopy-engine/src/inkling2.rs`. The Mac mini M4 Pro runs the 11.7 GB `Inkling-2-Mini-UD-IQ3_XXS.gguf`, not the NVFP4 file. Results are in `bench/results/mac/comparison_inkling2_mac_dspark.md`.
 
 ### Batched slots
 
-`loopy serve` with more than one concurrent stream needs batched decode kernels. Deferred. The bench runs single stream.
+`loopy serve` with more than one concurrent stream needs batched decode kernels. The first run left them out and benched single stream only.
+
+Current state: `BatchInkling2Engine` serves up to 128 concurrent sequences on CUDA. Section 13 describes the batched path and its measured numbers.
 
 ---
 
 ## 11. Validation plan for the first box run
 
-Nothing below has run. Do the steps in order and stop at the first failure.
+This is the plan as written before the first box run. The run has since happened on the RTX 5090 box. Section 13 records its build, test suites, reference comparison and bench. Nothing in the repo shows the tokenizer diff in step 3 or the Ollama leg in step 8. The plan stays here as the record of what the run checked.
+
+Do the steps in order and stop at the first failure.
 
 The Instabox wrapper's Inkling subcommands never stop, pause or remove the box and ignore `--auto-stop`. Create or start the box with `LOOPY_AUTO_SUSPEND=0 scripts/instabox_5090.sh up`, because the script's own default is a 5 minute auto-suspend.
 
@@ -487,6 +497,8 @@ Checks that catch the likely mistakes early:
 ---
 
 ## 12. Unverified items
+
+This list dates from before the first box run. Three items are settled. The drafter is ported and runs, see section 10. The bench prompts have measured token counts in `bench/results/comparison_inkling2_5090.json`, for example 3,055 for `long_context`. The real-model tests pass on the box, see section 13. The first three items are still open.
 
 - The PR numbers 32694 and 32704 come from earlier reading and are not visible in the shallow clone. The pinned commit does contain `inkling2-loop.cpp` and the slot-sharing code.
 - Which unsloth files load on mainline llama.cpp, and the claim that their root files use `block_count = 48`.
@@ -526,7 +538,7 @@ On the real NVFP4 file (sha256 `d4fcaf47...bd37`) and the real DSpark drafter, t
 
 `bench/results/inkling2_f32_reference.json` holds the f64 CPU reference for the four bench prompts, 128 greedy tokens each with the top 5 logits per step. All four answers read coherently, including `long_context` at 3,055 prompt tokens, which runs well past the 1,024-token sliding window and relative extent. It took 73 minutes on an M1 Max. The smallest top-2 margins are 0.008 to 0.035 logits, so teacher-forced comparisons on the box should expect a few divergences at those steps.
 
-DSpark acceptance on 4 short chat prompts at thinking effort 0, 64 new tokens each, draft length 7: 251 tokens in 91 verify steps, so 2.70 tokens per step and 25% of drafted tokens accepted. The per-prompt range was 2.30 to 3.69. Most of that text is the model's thinking, which the drafter predicts poorly. Run it again with `cargo test --release -p loopy-core --test dspark_tests real_dspark_cpu_acceptance -- --ignored --nocapture` (`LOOPY_DSPARK_MAX_NEW`, `LOOPY_DSPARK_PROMPTS`).
+DSpark acceptance on the CPU reference, measured before the GPU drafter existed, on 4 short chat prompts at thinking effort 0, 64 new tokens each, draft length 7: 251 tokens in 91 verify steps, so 2.70 tokens per step and 25% of drafted tokens accepted. The GPU bench in "Box results" uses draft length 3 on other prompts and accepts 53.6% to 81.9%. The per-prompt range was 2.30 to 3.69. Most of that text is the model's thinking, which the drafter predicts poorly. Run it again with `cargo test --release -p loopy-core --test dspark_tests real_dspark_cpu_acceptance -- --ignored --nocapture` (`LOOPY_DSPARK_MAX_NEW`, `LOOPY_DSPARK_PROMPTS`).
 
 ### Device weight layout
 
@@ -575,12 +587,14 @@ Profiling: `LOOPY_INKLING2_PROFILE`, `LOOPY_INKLING2_PREFILL_PROFILE`. Tests rea
 
 ### Box results
 
-RTX 5090, CUDA 13.0, llama.cpp at the pinned commit, `compare.py` with 5 interleaved rounds (`2026-12-13 22:38 UTC`). Reports are in `bench/results/comparison_inkling2_5090.md` and `bench/results/comparison_inkling2_dspark_5090.md`.
+RTX 5090, CUDA 13.0, llama.cpp at the pinned commit, `compare.py` with 5 interleaved rounds (`2026-12-13 22:38 UTC`). Reports are in `bench/results/comparison_inkling2_5090.md` and `bench/results/comparison_inkling2_dspark_5090.md`. The DSpark report is a `loopy`-only run of 5 rounds with no llama.cpp leg, written at 22:39 UTC the same day.
+
+Some numbers below are in neither report. They come from standalone `loopy bench` runs and test runs on 2026-12-13 whose raw output is not in the repo. They are the `--repack all` numbers 242.83, 236.20, 257.33, 300.22 and 6,561.02, the `B=32`, `B=64`, `B=96` and `B=128` rows 1,833.0, 3,223.7, 4,678.0, 5,832.0 and 6,405.8, and the three prefill tier triples from `test_real_inkling2_mini_fast_prefill`. The `12-08` column is the earlier run of this bench. The `12-13` run overwrote its result file, so its numbers are not in the repo either. The repo also holds no log of the `llama-server` out-of-memory failure at `B=32`.
 
 | Case | llama.cpp tok/s | loopy prior (`12-08`) | loopy current (`12-13`) | vs llama.cpp |
 |---|---:|---:|---:|---:|
 | `pp128` | 3,585.2 | 2,770.4 | 4,813.6 | 1.34x |
-| `pp512` | 7,654.4 | 6,178.9 | 11,548.8 | 1.51x |
+| `pp512` | 7,654.4 | 6,178.9 | 11,548.7 | 1.51x |
 | `pp2048` | 6,757.5 | 9,334.6 | 17,590.2 | 2.60x |
 | `tg128` | 133.1 | 210.8 | 211.7 | 1.59x |
 | `tg256` | 134.1 | 209.9 | 210.7 | 1.57x |
@@ -590,8 +604,8 @@ End to end across the 4 bench prompts (`short_qa`, `code_refactor`, `long_contex
 - Plain decode (`loopy:off`): 201.0 to 210.7 tok/s (mean 206.7) vs `llama:none` at 123.1 to 128.7 tok/s (mean 126.4). Long-context prefill (3,055 tokens) hits 16,306.0 tok/s (`187.4 ms` TTFT) vs `llama:none` at 5,255.1 tok/s (`621.4 ms` TTFT).
 - DSpark decode (`loopy:mtp`): 219.4 to 288.9 tok/s (mean 246.7 tok/s, 1.95x vs `llama:none`), accepting 2.28 to 3.32 tokens per verify step (`53.6%` to `81.9%`). Keeping `blk.0..2` and `target_out` as `Q8_0` plus switching `markov_w2` and `joint_proj` to `Q8_0` (`825 MiB`) and disabling shortlist/suffix overrides keeps DSpark ahead on all four prompts.
 - Real-model prefill tiers in `test_real_inkling2_mini_fast_prefill` (`pp128` / `pp512` / `pp2048`): `int` hits 3,564 / 7,454 / 9,274 tok/s, `nvfp4x2` hits 4,041 / 11,296 / 14,422 tok/s, and `nvfp4` hits 5,129 / 13,907 / 18,164 tok/s.
-- Opt-in load-time Q8-to-NVFP4 repack (`--repack all`, standalone `loopy bench`): plain `tg128` reaches 242.83 tok/s (4-prompt mean 236.20), DSpark reaches a 4-prompt mean of 257.33 tok/s (`300.22 tok/s` on `long_context`), and `batch128` `synthetic64` reaches `6,561.02 agg tok/s`.
-- Batched concurrent decode (5 interleaved rounds vs `llama-server` for `B=8, 16`, plus standalone `loopy bench` for `B=32, 64, 128` since `llama-server` OOMs at `B=32` trying to allocate 7,680 MiB of KV cache):
+- Opt-in load-time Q8-to-NVFP4 repack (`--repack all`, standalone `loopy bench`, raw output not in the repo): plain `tg128` reaches 242.83 tok/s (4-prompt mean 236.20), DSpark reaches a 4-prompt mean of 257.33 tok/s (`300.22 tok/s` on `long_context`), and `batch128` `synthetic64` reaches `6,561.02 agg tok/s`.
+- Batched concurrent decode (5 interleaved rounds vs `llama-server` for `B=8, 16`, plus standalone `loopy bench` for `B=32, 64, 96, 128`, raw output not in the repo. `llama-server` ran out of memory at `B=32` while allocating 7,680 MiB of KV cache, and no log of that is in the repo):
 
 | Batch size | `llama-server` agg tok/s | `loopy` agg tok/s | Speedup | Notes |
 |---|---:|---:|---:|---|
@@ -602,7 +616,9 @@ End to end across the 4 bench prompts (`short_qa`, `code_refactor`, `long_contex
 | `B=96` | OOM | 4,678.0 | n/a | `FP8 KV` standalone on 3 short prompts (`long_context` > `2,752` VRAM ctx cap); `synthetic64` hits `5,832.0` |
 | `B=128` | OOM | 6,405.8 | n/a | `FP8 KV` standalone on `synthetic64` (`6,561.0` with `--repack all`) |
 
-Parity against `bench/results/inkling2_f32_reference.json`: `loopy:off`, `loopy:suffix`, and `loopy:mtp` each show 4/4 divergences at reference near-ties (margin 0.03 to 0.09 logits); `llama:none` and `llama:ngram-simple` show 3/4 near-ties plus non-near-tie divergences on `story_gen` (margin 0.31 and 0.48).
+Parity against `bench/results/inkling2_f32_reference.json`: no engine matches the reference on any of the 4 prompts. `loopy:off`, `loopy:suffix`, and `loopy:mtp` each leave it on 4/4 prompts at near-ties (margin 0.03 to 0.09 logits). `llama:none` and `llama:ngram-simple` leave it at near-ties on 3/4 prompts and past the 0.25 near-tie cutoff on `story_gen` (margin 0.31 and 0.48).
+
+The rest of "Box results" is the log of three earlier tuning rounds. They predate the `12-13` run and end at 209.7 tok/s, close to the `12-08` column's 210.8 on `tg128`. Their tok/s numbers describe the builds of those rounds, not the current one, and no raw output for them is in the repo. The current plain decode numbers are the `12-13` column and the bullets above.
 
 Decode tuning on the box, in order, real model, graph decode:
 
@@ -653,7 +669,7 @@ Fixes from the first run:
 
 ### Speed expectations
 
-Planning numbers from before the box run, next to the measured ones.
+Planning numbers from before the box run, next to the measured ones. The `12-08` column, the `--repack all` numbers and the `B=32` and larger batch numbers have no raw output in the repo, as "Box results" explains.
 
 | Metric | Planned, first run | Planned, after tuning | Measured (`12-08`) | Measured (`12-13`) | Ceiling |
 |---|---:|---:|---:|---:|---:|

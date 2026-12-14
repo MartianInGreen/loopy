@@ -2,12 +2,16 @@
 """Renders the compact 3-card Inkling 2 Mini RTX 5090 summary image.
 
 Usage:
-    python3 scripts/render_inkling2_card.py [--png out.png] [--theme dark|light]
+    python3 scripts/render_inkling2_card.py [--png out.png] [--theme dark|light] [--height 594]
 
-Reads bench/results/comparison_inkling2_5090.json and (when present)
-bench/results/comparison_inkling2_dspark_5090.json, writes a temporary HTML page
-next to the PNG, and captures a 2x screenshot (760px CSS width) with headless
-Chrome. Uses the same palette and layout as scripts/render_qwen4_card.py.
+Reads bench/results/comparison_inkling2_5090.json (loopy and llama.cpp, interleaved
+rounds) and, when present, bench/results/comparison_inkling2_dspark_5090.json (a
+loopy-only run with the DSpark drafter). Writes a temporary HTML page next to the
+PNG and captures a 2x screenshot (760px CSS width) with headless Chrome. Uses the
+same palette and layout as scripts/render_qwen4_card.py.
+
+The 1-user card puts loopy with DSpark next to llama.cpp plain decode, because the
+comparison file holds no llama.cpp run with a drafter. The footer says so.
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ def load_metrics(
     loopy_plain_override: float | None = None,
     loopy_pp2048_override: float | None = None,
     loopy_batch16_override: float | None = None,
-) -> tuple[list[dict], str, int, float | None, float]:
+) -> tuple[list[dict], str, int, float | None, float, dict]:
     """Load comparison JSON metrics and apply any in-memory CLI overrides."""
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     ds = json.loads(dspark_path.read_text(encoding="utf-8")) if dspark_path and dspark_path.exists() else {}
@@ -114,9 +118,16 @@ def load_metrics(
         card3,
     ]
 
-    date_str = str(cmp_.get("generated_at_utc", ""))[:10] or "2026-12-13"
+    date_str = str(cmp_.get("generated_at_utc", ""))[:10]
     rounds = int(cmp_.get("rounds", 5))
-    return cards, date_str, rounds, (loopy_mtp if use_mtp else None), loopy_plain
+    dspark_run = {
+        "date": str(ds.get("generated_at_utc", ""))[:10],
+        "rounds": int(ds.get("rounds", 0)),
+        "llama_ngram": decode_mean(prompts, "llama:ngram-simple"),
+        "llama_plain": llama_plain,
+        "overridden": loopy_mtp_override is not None,
+    }
+    return cards, date_str, rounds, (loopy_mtp if use_mtp else None), loopy_plain, dspark_run
 
 
 def render_card(card: dict, bar_colors: dict[str, str]) -> str:
@@ -167,7 +178,8 @@ def build_html(
     title: str = DEFAULT_TITLE,
     subtitle: str | None = DEFAULT_SUBTITLE,
     footnote: str | None = None,
-    height: int = 576,
+    height: int = 594,
+    dspark_run: dict | None = None,
 ) -> str:
     """Build the self-contained HTML page for headless Chrome screenshotting."""
     t = THEMES[theme_name]
@@ -184,16 +196,27 @@ def build_html(
     cards_html = "".join(render_card(c, bar_colors) for c in cards)
     subhead_html = f'<div class="subhead">{html.escape(subtitle)}</div>\n' if subtitle else ""
     if footnote is None:
+        ds_run = dspark_run or {}
         if loopy_mtp is not None:
             decode_note = (
-                f"loopy 1-user uses DSpark Q8_0 drafter, plain decode {round(loopy_plain):,} tok/s; "
-                "llama.cpp uses plain decode since n-gram is slower."
+                f"The 1-user card is loopy with its DSpark Q8_0 drafter against llama.cpp plain decode. "
+                f"loopy decodes {round(loopy_plain):,} tok/s without the drafter. "
+                f"llama.cpp ran no drafter in this comparison, and its n-gram mode was slower "
+                f"at {round(ds_run.get('llama_ngram', 0.0)):,} tok/s."
             )
+            if ds_run.get("overridden"):
+                ds_note = " The DSpark number was passed on the command line."
+            else:
+                ds_note = (
+                    f" The DSpark number is from a loopy-only run of {ds_run.get('rounds', 0)} rounds "
+                    f"on {ds_run.get('date', '')}."
+                )
         else:
             decode_note = "Speculative decoding off."
+            ds_note = ""
         footnote = (
             f"Same GGUF and F16 KV cache on one RTX 5090. {decode_note} "
-            f"Medians of {rounds} interleaved rounds, {date_str}."
+            f"loopy and llama.cpp numbers are medians of {rounds} interleaved rounds on {date_str}.{ds_note}"
         )
 
     return f"""<!doctype html>
@@ -352,10 +375,10 @@ def main() -> None:
     ap.add_argument("--loopy-pp2048", type=float, default=None)
     ap.add_argument("--loopy-batch16", type=float, default=None)
     ap.add_argument("--footnote", type=str, default=None)
-    ap.add_argument("--height", type=int, default=576)
+    ap.add_argument("--height", type=int, default=594)
     args = ap.parse_args()
 
-    cards, date_str, rounds, loopy_mtp, loopy_plain = load_metrics(
+    cards, date_str, rounds, loopy_mtp, loopy_plain, dspark_run = load_metrics(
         args.comparison,
         args.dspark,
         loopy_mtp_override=args.loopy_mtp,
@@ -374,6 +397,7 @@ def main() -> None:
         subtitle=args.subtitle or None,
         footnote=args.footnote,
         height=args.height,
+        dspark_run=dspark_run,
     )
     screenshot(page, args.png, args.height)
 

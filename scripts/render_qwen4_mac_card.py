@@ -4,8 +4,10 @@
 Usage:
     python3 scripts/render_qwen4_mac_card.py [--png out.png]
 
-Reads bench/results/mac/comparison_qwen4_mac.json (loopy vs llama.cpp on the instabox M4 Pro VM)
-and captures a 1520x1380 screenshot (760x690 CSS pixels at 2x) with headless Chrome.
+Reads bench/results/mac/comparison_qwen4_mac.json: 5 loopy rounds next to one stored llama.cpp
+run on the instabox M4 Pro VM (bench/mac/jobs/qwen4_compare.sh). The llama.cpp date comes from
+the stored baseline JSON that file names. Captures a 1520x1420 screenshot (760x710 CSS pixels
+at 2x) with headless Chrome.
 """
 
 from __future__ import annotations
@@ -19,10 +21,18 @@ from render_qwen4_card import PROMPTS, build_html, med, screenshot
 
 ROOT = Path(__file__).resolve().parent.parent
 MAC = ROOT / "bench" / "results" / "mac"
-HEIGHT = 690
+HEIGHT = 710
 
 
-def load_cards(cmp_path: Path) -> tuple[list[dict], str, int, tuple[float, float]]:
+def stored_llama_date(cmp_: dict) -> str:
+    """Date of the stored llama.cpp run a Mac comparison JSON was scored against."""
+    ref = ROOT / str(cmp_.get("parity_reference", ""))
+    if not ref.is_file():
+        return "an earlier date"
+    return str(json.loads(ref.read_text(encoding="utf-8")).get("generated_at_utc", ""))[:10]
+
+
+def load_cards(cmp_path: Path) -> tuple[list[dict], str, int, tuple[float, float], str]:
     cmp_ = json.loads(cmp_path.read_text(encoding="utf-8"))
     batches = {b["batch_size"]: b["modes"] for b in cmp_.get("batches", [])}
 
@@ -62,7 +72,7 @@ def load_cards(cmp_path: Path) -> tuple[list[dict], str, int, tuple[float, float
         med(batches[16]["llama:np16"], "aggregate_decode_tok_s"),
         med(batches[16]["loopy:batch16"], "aggregate_decode_tok_s"),
     )
-    return cards, date_str, int(cmp_.get("rounds", 5)), b16
+    return cards, date_str, int(cmp_.get("rounds", 5)), b16, stored_llama_date(cmp_)
 
 
 def main() -> None:
@@ -71,11 +81,12 @@ def main() -> None:
     ap.add_argument("--comparison", type=Path, default=MAC / "comparison_qwen4_mac.json")
     args = ap.parse_args()
 
-    cards, date_str, rounds, (b16_llama, b16_loopy) = load_cards(args.comparison)
+    cards, date_str, rounds, (b16_llama, b16_loopy), llama_date = load_cards(args.comparison)
     footnote = (
         "Qwen4-35B-A3B IQ2_XS (2-bit, about 2.5 bits per expert weight) on an instabox Mac mini VM (M4 Pro, 16 GB, Metal), same GGUF for both "
         "engines, built-in MTP head for both. llama.cpp patched to run on this VM's GPU. "
-        f"Medians of {rounds} interleaved rounds ({date_str}). At 16 users llama.cpp runs out of "
+        f"loopy numbers are medians of {rounds} rounds on {date_str}, each timed case after one untimed pass. "
+        f"llama.cpp numbers come from one stored run on {llama_date}. At 16 users llama.cpp runs out of "
         f"memory and swaps ({b16_llama:.1f} tok/s vs {b16_loopy:.0f})."
     )
     page = build_html(
