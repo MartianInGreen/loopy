@@ -29,7 +29,7 @@ Rows marked "separate run" come from standalone runs on 2026-12-13 whose raw out
 
 ## Quickstart
 
-Prebuilt macOS Apple Silicon and Linux CUDA 12.8 tarballs with SHA-256 checksums live on [GitHub Releases](https://github.com/itsthecsguy/loopy/releases). Building from source requires Rust 1.88 or newer, plus CUDA Toolkit 12.8+ on Linux NVIDIA hosts or Xcode Command Line Tools on Apple Silicon.
+Prebuilt macOS Apple Silicon and Linux CUDA 12.9 tarballs with SHA-256 checksums live on [GitHub Releases](https://github.com/itsthecsguy/loopy/releases). Building from source requires Rust 1.88 or newer, plus CUDA Toolkit 12.8 or newer on Linux NVIDIA hosts, with 12.9 or newer recommended for Blackwell 256-bit loads, or Xcode Command Line Tools on Apple Silicon.
 
 ```sh
 cargo build --release -p loopy-cli
@@ -49,7 +49,7 @@ Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging 
 
 ## Docker
 
-`Dockerfile` builds a multi-arch CUDA 12.8 binary for `LOOPY_CUDA_ARCHS=80,86,89,90,120` onto `nvidia/cuda:12.8.0-runtime-ubuntu24.04`.
+`Dockerfile` builds a multi-arch CUDA 12.9 binary for `LOOPY_CUDA_ARCHS=80,86,89,90,120a` onto `nvidia/cuda:12.9.2-runtime-ubuntu24.04`.
 
 ```sh
 mkdir -p ./models

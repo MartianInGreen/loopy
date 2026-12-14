@@ -20,7 +20,7 @@ All notable changes to loopy live in this file.
 - Canonical Qwen4 and Gemma 4 tool calling and reasoning separation across OpenAI `reasoning_content` and Anthropic `thinking` blocks.
 - Single-binary Web UI served at `/` with chat threads, thinking toggle, sampler controls, live speed telemetry, SDK snippets, and server status monitoring.
 - CLI subcommands `pull`, `models`, `serve`, `run`, `inspect`, `pack`, `bench`, `compare`, and `reference`, including `inkling2-mini` and `inkling2-mini-dspark` aliases.
-- Multi-stage CUDA 12.8 `Dockerfile`, `docker-compose.yml`, GitHub Actions CI, release workflows, and dual MIT / Apache-2.0 licensing.
+- Multi-stage CUDA 12.9 `Dockerfile`, `docker-compose.yml`, GitHub Actions CI, release workflows, and dual MIT / Apache-2.0 licensing.
 
 ### Security
 

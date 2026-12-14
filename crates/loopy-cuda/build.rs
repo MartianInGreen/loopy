@@ -103,6 +103,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=LOOPY_NVCC_THREADS");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_FMAD");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_INKLING2_TRIG_RUNTIME");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -140,6 +141,11 @@ fn main() {
     ];
     let ink2_fmad = env::var("LOOPY_CUDA_INKLING2_FMAD").is_ok_and(|v| v.trim() == "1");
     let ink2_trig_rt = env::var("LOOPY_CUDA_INKLING2_TRIG_RUNTIME").is_ok_and(|v| v.trim() == "1");
+    let nvcc_threads = env::var("LOOPY_NVCC_THREADS")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "2".to_string());
 
     let mut objs = Vec::with_capacity(cu_files.len());
     for file in &cu_files {
@@ -150,6 +156,8 @@ fn main() {
             .arg("-O3")
             .arg("-std=c++17")
             .arg("--generate-line-info")
+            .arg("--threads")
+            .arg(&nvcc_threads)
             .arg("-Xcompiler")
             .arg("-fPIC")
             .arg(format!("-I{}", kernels_dir.display()));

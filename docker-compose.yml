@@ -3,7 +3,7 @@ services:
     build:
       context: .
       args:
-        LOOPY_CUDA_ARCHS: ${LOOPY_CUDA_ARCHS:-80,86,89,90,120}
+        LOOPY_CUDA_ARCHS: ${LOOPY_CUDA_ARCHS:-80,86,89,90,120a}
     image: loopy:latest
     # The port is published on the host loopback only, so other machines cannot
     # reach it. Set LOOPY_PUBLISH_ADDR=0.0.0.0 to expose it on the network, and

@@ -7,7 +7,7 @@ Thank you for wanting to contribute to loopy.
 Requirements:
 
 - Rust 1.88 or newer
-- CUDA Toolkit 12.8+ when building GPU kernels on Linux; set `LOOPY_CUDA_ARCHS=80,86,89,90,120` for multi-architecture fatbins, or omit for native `sm_120` on CUDA 12.8+
+- CUDA Toolkit 12.8 or newer on Linux when building GPU kernels, with 12.9 or newer recommended for Blackwell; set `LOOPY_CUDA_ARCHS=80,86,89,90,120a` for multi-architecture fatbins, or omit for native `sm_120a` on CUDA 12.8+
 - Apple Silicon macOS with Xcode Command Line Tools when working on Metal kernels
 - Node.js 20+ for embedded Web UI script checks
 
