@@ -14,25 +14,30 @@ description = "CLI, OpenAI/Anthropic HTTP server, embedded Web UI, and benchmark
 name = "loopy"
 path = "src/main.rs"
 
+[features]
+default = ["native"]
+native = ["dep:loopy-engine", "dep:loopy-metal", "dep:loopy-cuda", "dep:axum", "dep:tokio", "dep:tokio-stream"]
+vulkan = []
+
 [dependencies]
 loopy-gguf.workspace = true
 loopy-core.workspace = true
-loopy-engine.workspace = true
+loopy-engine = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "io-util", "net"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "signal", "sync", "io-util", "net"] }
+tokio-stream = { version = "0.1", optional = true, features = ["sync"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-loopy-metal.workspace = true
+loopy-metal = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-loopy-cuda = { workspace = true, features = ["cuda"] }
+loopy-cuda = { workspace = true, features = ["cuda"], optional = true }
 
 [dev-dependencies]
 loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }

@@ -1,5 +1,29 @@
 # loopy
 
+## Linux Vulkan build (this fork)
+
+This build keeps Loopy's `pull`, `models`, `inspect`, `pack` and GGUF path/alias resolution. `run` and `serve` launch Vulkan-enabled llama.cpp instead of Loopy's CUDA/Metal engine. The UI, chat template, API behavior and generation settings come from llama.cpp. Native speculative decoding, `bench`, `compare` and `reference` are not included. The upstream benchmarks below **do not apply** to this backend.
+
+Install a Vulkan driver (e.g. Mesa RADV for AMD), Vulkan development files, `glslc`, CMake, a C++ compiler and Rust. With a recent llama.cpp checkout (tested at `b1c56cf72`):
+
+```sh
+export LLAMA_SRC=/path/to/llama.cpp
+cmake -S "$LLAMA_SRC" -B "$LLAMA_SRC/build" -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build "$LLAMA_SRC/build" --target llama-cli llama-server -j 6
+export LOOPY_LLAMA_BIN="$LLAMA_SRC/build/bin"  # omit if both binaries are on PATH
+"$LOOPY_LLAMA_BIN/llama-server" --list-devices
+
+# From this repository. Disable the default native feature to avoid CUDA.
+cargo test --locked -p loopy-cli --no-default-features --features vulkan
+cargo build --release --locked -p loopy-cli --no-default-features --features vulkan
+./target/release/loopy run /path/to/model.gguf --prompt 'Hello!'
+./target/release/loopy serve /path/to/model.gguf --port 8080
+```
+
+Defaults: `Vulkan0`, all layers requested on GPU, 4096 context tokens, one server slot and loopback only. Use `--vulkan-device 1` for `Vulkan1`. Set `LLAMA_ARG_LOG_VERBOSITY=4` to check actual offload in server logs. Set `LOOPY_API_KEY` before exposing the server beyond localhost; check llama.cpp's CORS settings rather than relying on upstream Loopy defaults. Run `loopy run --help` or `loopy serve --help` for supported flags. Model support depends on your llama.cpp build.
+
+## Upstream Loopy (native build)
+
 [![CI](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml/badge.svg)](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/v/release/itsthecsguy/loopy?label=version)](https://github.com/itsthecsguy/loopy/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)

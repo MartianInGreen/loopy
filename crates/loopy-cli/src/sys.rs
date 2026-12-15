@@ -13,6 +13,7 @@ pub const RTX_5090_BANDWIDTH_GB_S: f64 = 1792.0;
 pub const RTX_5090_SMS: usize = 170;
 
 /// Returns peak resident set size of the current process in bytes.
+#[cfg(any(feature = "native", test))]
 pub fn peak_rss_bytes() -> u64 {
     #[cfg(unix)]
     unsafe {
