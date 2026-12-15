@@ -1,25 +1,13 @@
-#[cfg(feature = "native")]
 mod bench;
-#[cfg(feature = "native")]
 mod common;
-#[cfg(feature = "native")]
 mod compare;
 mod inspect;
 mod models;
 mod pack;
-#[cfg(feature = "native")]
 mod reference;
-#[cfg(feature = "native")]
 mod run;
-#[cfg(feature = "native")]
 mod serve;
 mod sys;
-#[cfg(not(feature = "native"))]
-mod vulkan;
-#[cfg(not(feature = "native"))]
-use vulkan::{run, serve};
-#[cfg(not(any(feature = "native", feature = "vulkan")))]
-compile_error!("Select the native or vulkan feature");
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -28,7 +16,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "loopy",
     version,
-    about = if cfg!(feature = "native") { "High-throughput local LLM inference engine for CUDA and Apple Silicon Metal" } else { "Loopy with Vulkan inference via llama.cpp" }
+    about = "High-throughput local LLM inference engine for CUDA and Apple Silicon Metal"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -48,17 +36,14 @@ pub enum Commands {
     /// Start an OpenAI- and Anthropic-compatible local HTTP server.
     Serve(serve::ServeArgs),
     /// Run standardized microbenchmarks and prompt suite evaluations.
-    #[cfg(feature = "native")]
     Bench(bench::BenchArgs),
     /// Run or display side-by-side comparison benchmarks against llama.cpp.
-    #[cfg(feature = "native")]
     Compare(compare::CompareArgs),
     /// Prebuild or inspect a 16 KiB aligned .loopy-pack weight cache.
     Pack(pack::PackArgs),
     /// Qwen4 or Inkling 2 high-precision reference (CPU, or for Qwen4 the f64 CUDA kernels with
     /// --device gpu; the Inkling 2 path is CPU only and slow): greedy
     /// tokens and top-2 margins for a prompt suite.
-    #[cfg(feature = "native")]
     Reference(reference::ReferenceArgs),
 }
 
@@ -91,17 +76,14 @@ fn main() -> anyhow::Result<()> {
         Commands::Inspect(args) => inspect::execute(args),
         Commands::Run(args) => run::execute(args),
         Commands::Serve(args) => serve::execute(args),
-        #[cfg(feature = "native")]
         Commands::Bench(args) => bench::execute(args),
-        #[cfg(feature = "native")]
         Commands::Compare(args) => compare::execute(args),
         Commands::Pack(args) => pack::execute(args),
-        #[cfg(feature = "native")]
         Commands::Reference(args) => reference::execute(args),
     }
 }
 
-#[cfg(all(test, feature = "native"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
