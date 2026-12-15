@@ -148,23 +148,21 @@ impl Mat {
         })
     }
 
-    fn apply(&self, gguf: &GgufFile, x: &[f32]) -> Result<Vec<f32>> {
-        self.apply_rows(gguf, x, self.rows)
+    fn apply(&self, model: &CpuInkling2Model, x: &[f32]) -> Result<Vec<f32>> {
+        self.apply_rows(model, x, self.rows)
     }
 
     /// Computes only the first `n_rows` output rows.
-    fn apply_rows(&self, gguf: &GgufFile, x: &[f32], n_rows: usize) -> Result<Vec<f32>> {
+    fn apply_rows(&self, model: &CpuInkling2Model, x: &[f32], n_rows: usize) -> Result<Vec<f32>> {
         debug_assert!(n_rows <= self.rows);
         let row_bytes = self.t.ggml_type.row_byte_size(self.cols as u64)?;
+        let data = &self.t.bytes(&model.gguf)[..n_rows * row_bytes];
         let mut out = vec![0.0f32; n_rows];
-        matvec_quant(
-            self.t.ggml_type,
-            &self.t.bytes(gguf)[..n_rows * row_bytes],
-            n_rows,
-            self.cols,
-            x,
-            &mut out,
-        )?;
+        if let Some(device) = &model.projections {
+            device.project(self.t.ggml_type, data, self.cols, &[0], x, &mut out)?;
+        } else {
+            matvec_quant(self.t.ggml_type, data, n_rows, self.cols, x, &mut out)?;
+        }
         if let Some(s) = &self.scale {
             if s.len() == 1 {
                 for o in out.iter_mut() {
@@ -243,6 +241,11 @@ impl ExpertMat {
         let data = &self.t.bytes(gguf)[expert * stride..(expert + 1) * stride];
         let mut out = vec![0.0f32; self.rows];
         matvec_quant(self.t.ggml_type, data, self.rows, self.cols, x, &mut out)?;
+        self.rescale(expert, &mut out);
+        Ok(out)
+    }
+
+    fn rescale(&self, expert: usize, out: &mut [f32]) {
         match &self.scale {
             ExpertScale::None => {}
             ExpertScale::PerTensor(s) => out.iter_mut().for_each(|o| *o *= *s),
@@ -256,6 +259,14 @@ impl ExpertMat {
                     *o *= v;
                 }
             }
+        }
+    }
+
+    fn batch(&self, device: &dyn InklingProjections, gguf: &GgufFile, ids: &[usize], x: &[f32]) -> Result<Vec<f32>> {
+        let mut out = vec![0.0; self.rows * ids.len()];
+        device.project(self.t.ggml_type, self.t.bytes(gguf), self.cols, ids, x, &mut out)?;
+        for (&id, y) in ids.iter().zip(out.chunks_exact_mut(self.rows)) {
+            self.rescale(id, y);
         }
         Ok(out)
     }
@@ -405,8 +416,15 @@ impl CpuInkling2State {
     }
 }
 
-/// FP32 CPU reference for Inkling 2.
+/// Optional projection accelerator. Matrix stacks are indexed by `ids`; `x` is
+/// either shared or one vector per id. Results are contiguous in selection order.
+pub trait InklingProjections: Send + Sync {
+    fn project(&self, ty: GgmlType, data: &[u8], cols: usize, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()>;
+}
+
+/// FP32 CPU reference for Inkling 2, optionally with accelerated projections.
 pub struct CpuInkling2Model {
+    projections: Option<Arc<dyn InklingProjections>>,
     gguf: Arc<GgufFile>,
     config: Inkling2Config,
     schedule: Vec<Inkling2Visit>,
@@ -543,28 +561,37 @@ impl CpuInkling2Model {
         let mut loops = Vec::new();
         if config.has_loop() {
             let rank = config.loop_gate_rank;
+            let global_queries = if config.arch == "inkling2" {
+                let n = 2 * config.loop_len();
+                Some((load_2d(&gguf, "loop_res_query.weight", d, n)?,
+                      load_2d(&gguf, "loop_kv_res_query.weight", d, n)?))
+            } else {
+                None
+            };
             for il in config.loop_start..config.loop_end {
                 let p = format!("blk.{il}");
                 let mut ctrl_down = Vec::with_capacity(INKLING2_CTRL_COUNT);
                 let mut ctrl_gain = Vec::with_capacity(INKLING2_CTRL_COUNT);
                 let mut ctrl_forget = Vec::with_capacity(INKLING2_CTRL_COUNT);
-                for c in INKLING2_CTRL_NAMES {
-                    ctrl_down.push(Mat::load(&gguf, &format!("{p}.loop_{c}_ctrl_down"), 2 * d, rank)?);
-                    ctrl_gain.push(Mat::load(&gguf, &format!("{p}.loop_{c}_ctrl_gain"), rank, d)?);
-                    ctrl_forget.push(Mat::load(
-                        &gguf,
-                        &format!("{p}.loop_{c}_ctrl_forget"),
-                        rank,
-                        d,
-                    )?);
+                for (idx, c) in INKLING2_CTRL_NAMES.iter().enumerate() {
+                    let prefix = if global_queries.is_some() {
+                        format!("{p}.loop_{}", ["attn", "k", "v", "mlp"][idx])
+                    } else {
+                        format!("{p}.loop_{c}_ctrl")
+                    };
+                    ctrl_down.push(Mat::load(&gguf, &format!("{prefix}_down"), 2 * d, rank)?);
+                    ctrl_gain.push(Mat::load(&gguf, &format!("{prefix}_gain"), rank, d)?);
+                    ctrl_forget.push(Mat::load(&gguf, &format!("{prefix}_forget"), rank, d)?);
                 }
+                let msg_query = if let Some((attn, kv)) = &global_queries {
+                    // Global rows are (attention, MLP) and (K, V); mix wants Q,K,V,FFN.
+                    let i = (il - config.loop_start) * 2 * d;
+                    [&attn[i..i+d], &kv[i..i+2*d], &attn[i+d..i+2*d]].concat()
+                } else {
+                    load_2d(&gguf, &format!("{p}.loop_msg_query.weight"), d, INKLING2_CTRL_COUNT)?
+                };
                 loops.push(LoopWeights {
-                    msg_query: load_2d(
-                        &gguf,
-                        &format!("{p}.loop_msg_query.weight"),
-                        d,
-                        INKLING2_CTRL_COUNT,
-                    )?,
+                    msg_query,
                     ctrl_down,
                     ctrl_gain,
                     ctrl_forget,
@@ -574,6 +601,7 @@ impl CpuInkling2Model {
 
         let schedule = config.visit_schedule();
         Ok(Self {
+            projections: None,
             gguf,
             config,
             schedule,
@@ -585,6 +613,11 @@ impl CpuInkling2Model {
             layers,
             loops,
         })
+    }
+
+    pub fn with_projections(mut self, device: Arc<dyn InklingProjections>) -> Self {
+        self.projections = Some(device);
+        self
     }
 
     pub fn config(&self) -> &Inkling2Config {
@@ -775,7 +808,7 @@ impl CpuInkling2Model {
         let logits = if want_logits {
             let mut logits = self
                 .output
-                .apply_rows(&self.gguf, &hidden, cfg.vocab_size_unpadded)?;
+                .apply_rows(self, &hidden, cfg.vocab_size_unpadded)?;
             let cap = cfg.final_logit_softcap;
             if cap != 0.0 {
                 let inv = 1.0f32 / cap;
@@ -803,9 +836,9 @@ impl CpuInkling2Model {
             rms_norm(cur, None, MIX_EPS, a);
             rms_norm(message, None, MIX_EPS, b);
         }
-        let g = lw.ctrl_down[ctrl].apply(&self.gguf, &gate_in)?;
-        let gain = lw.ctrl_gain[ctrl].apply(&self.gguf, &g)?;
-        let forget = lw.ctrl_forget[ctrl].apply(&self.gguf, &g)?;
+        let g = lw.ctrl_down[ctrl].apply(self, &gate_in)?;
+        let gain = lw.ctrl_gain[ctrl].apply(self, &g)?;
+        let forget = lw.ctrl_forget[ctrl].apply(self, &g)?;
         let mut out = vec![0.0f32; d];
         for i in 0..d {
             out[i] = (cur[i] - forget[i].tanh() * cur[i]) + gain[i].tanh() * message[i];
@@ -872,7 +905,7 @@ impl CpuInkling2Model {
         }
 
         let attn = self.attention(lw, pos, tau, &normed, slot)?;
-        let attn_proj = lw.wo.apply(&self.gguf, &attn)?;
+        let attn_proj = lw.wo.apply(self, &attn)?;
         let offs = cfg.conv_offsets();
         let attn_out = convolve(cfg, &attn_proj, &lw.attn_post_conv, None, &mut slot.conv, offs[2]);
 
@@ -936,20 +969,20 @@ impl CpuInkling2Model {
         let offs = cfg.conv_offsets();
         let (in_q, in_k, in_v) = (&inputs[0], &inputs[1], &inputs[2]);
 
-        let mut q = lw.wq.apply(&self.gguf, in_q)?;
-        let k_raw = lw.wk.apply(&self.gguf, in_k)?;
+        let mut q = lw.wq.apply(self, in_q)?;
+        let k_raw = lw.wk.apply(self, in_k)?;
         let k_dyn = match &lw.k_conv_proj {
-            Some(m) => Some(m.apply(&self.gguf, in_k)?),
+            Some(m) => Some(m.apply(self, in_k)?),
             None => None,
         };
         let mut k = convolve(cfg, &k_raw, &lw.k_conv, k_dyn.as_deref(), &mut slot.conv, offs[0]);
-        let v_raw = lw.wv.apply(&self.gguf, in_v)?;
+        let v_raw = lw.wv.apply(self, in_v)?;
         let v_dyn = match &lw.v_conv_proj {
-            Some(m) => Some(m.apply(&self.gguf, in_v)?),
+            Some(m) => Some(m.apply(self, in_v)?),
             None => None,
         };
         let v_conv = convolve(cfg, &v_raw, &lw.v_conv, v_dyn.as_deref(), &mut slot.conv, offs[1]);
-        let mut r = lw.rel.apply(&self.gguf, in_q)?;
+        let mut r = lw.rel.apply(self, in_q)?;
 
         // Per head: Q and R get a learned per-channel scale, then an L2 clip. K gets the clip
         // alone. V gets a weightless RMS norm.
@@ -979,7 +1012,7 @@ impl CpuInkling2Model {
             q.iter_mut().for_each(|x| *x *= tau);
             r.iter_mut().for_each(|x| *x *= tau);
         }
-        let sinks = lw.sink_proj.apply(&self.gguf, in_q)?;
+        let sinks = lw.sink_proj.apply(self, in_q)?;
 
         // Store this token's K and V, then drop keys that left the sliding window for good.
         if kv_f16_rounding() {
@@ -1060,7 +1093,7 @@ impl CpuInkling2Model {
             }
         }
 
-        let gate = lw.w_gate.apply(&self.gguf, in_q)?;
+        let gate = lw.w_gate.apply(self, in_q)?;
         for (o, &g) in out.iter_mut().zip(gate.iter()) {
             *o *= sigmoid(g);
         }
@@ -1075,7 +1108,7 @@ impl CpuInkling2Model {
         let ff = cfg.expert_ff_dim;
         let top_k = cfg.n_experts_used;
 
-        let logits = lw.router.apply(&self.gguf, x)?;
+        let logits = lw.router.apply(self, x)?;
         let probs: Vec<f32> = logits.iter().map(|&l| sigmoid(l)).collect();
         let mut ranked: Vec<(usize, f32)> = match &lw.exp_probs_b {
             Some(b) => probs.iter().zip(b.iter()).map(|(&p, &bb)| p + bb).enumerate().collect(),
@@ -1105,9 +1138,7 @@ impl CpuInkling2Model {
 
         let beta = cfg.situ_beta;
         let lb = cfg.situ_linear_beta;
-        let expert_out = |e: usize| -> Result<Vec<f32>> {
-            let gate_up = lw.gate_up.apply(&self.gguf, e, x)?;
-            let mut act = vec![0.0f32; ff];
+        let activate = |gate_up: &[f32], act: &mut [f32]| {
             for j in 0..ff {
                 let g = gate_up[j];
                 let u = gate_up[ff + j];
@@ -1115,6 +1146,26 @@ impl CpuInkling2Model {
                 let u = if lb > 0.0 { (u * (1.0 / lb)).tanh() * lb } else { u };
                 act[j] = a * u;
             }
+        };
+        if let Some(device) = self.projections.as_deref() {
+            let gates = lw.gate_up.batch(device, &self.gguf, &selected, x)?;
+            let mut acts = vec![0.0; top_k * ff];
+            for (g, a) in gates.chunks_exact(2 * ff).zip(acts.chunks_exact_mut(ff)) {
+                activate(g, a);
+            }
+            let ys = lw.down.batch(device, &self.gguf, &selected, &acts)?;
+            let mut out = vec![0.0; d];
+            for (y, w) in ys.chunks_exact(d).zip(weights) {
+                for (o, v) in out.iter_mut().zip(y) {
+                    *o += v * w;
+                }
+            }
+            return Ok(out);
+        }
+        let expert_out = |e: usize| -> Result<Vec<f32>> {
+            let gate_up = lw.gate_up.apply(&self.gguf, e, x)?;
+            let mut act = vec![0.0f32; ff];
+            activate(&gate_up, &mut act);
             lw.down.apply(&self.gguf, e, &act)
         };
         let outs: Vec<Result<Vec<f32>>> = if ref_threads() > 1 {

@@ -1,5 +1,19 @@
 # loopy
 
+## Experimental Linux Vulkan runner (this fork)
+
+For Inkling 2 Mini on an AMD iGPU, install Rust, `glslc` (shaderc) and a Vulkan 1.1 driver with compute subgroup arithmetic. No CUDA or llama.cpp required.
+
+```sh
+cargo build --release --locked -p loopy-vulkan
+./target/release/loopy-vulkan run /path/to/inkling.gguf --chat
+./target/release/loopy-vulkan bench /path/to/inkling.gguf -n 32 -r 2
+```
+
+This prototype uses Loopy's reference forward pass with native Vulkan dense and batched expert projections. Attention, KV cache, normalization, routing and sampling remain on CPU. Packed weights are uploaded once, not zero-copy. Only greedy single-stream CLI generation is supported; no server, speculative decoding or continuous batching yet. The upstream performance figures below do not describe this runner.
+
+## Upstream CUDA and Metal builds
+
 [![CI](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml/badge.svg)](https://github.com/itsthecsguy/loopy/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/v/release/itsthecsguy/loopy?label=version)](https://github.com/itsthecsguy/loopy/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)

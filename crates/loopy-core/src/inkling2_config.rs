@@ -111,7 +111,7 @@ impl Inkling2Config {
         }
         let p = arch.as_str();
 
-        let n_phys_layers = req_usize(gguf, p, "block_count")?;
+        let mut n_phys_layers = req_usize(gguf, p, "block_count")?;
         let hidden_size = req_usize(gguf, p, "embedding_length")?;
         // The real GGUF stores both head counts as per-layer arrays. Every layer must agree.
         let n_heads = uniform_usize(gguf, p, "attention.head_count", n_phys_layers)?.ok_or_else(
@@ -146,7 +146,7 @@ impl Inkling2Config {
         let log_scale_alpha = req_f32(gguf, p, "attention.log_scale_alpha")?;
 
         let pattern_key = format!("{p}.attention.sliding_window_pattern");
-        let layer_is_swa = gguf
+        let mut layer_is_swa = gguf
             .get_metadata(&pattern_key)
             .and_then(bool_vec)
             .ok_or_else(|| {
@@ -198,6 +198,26 @@ impl Inkling2Config {
                 req_usize(gguf, p, "loop.count")?,
                 req_usize(gguf, p, "loop.gate_rank")?,
             )
+        } else if let Some(count) = opt_usize(gguf, p, "num_loops").filter(|&n| n > 1) {
+            // Newer Inkling GGUFs count visits (including repeated core layers),
+            // not physical tensors. Collapse the repeated SWA patterns too.
+            let start = req_usize(gguf, p, "loop.core_start")?;
+            let end = req_usize(gguf, p, "loop.core_end")?;
+            let invalid = || CoreError::InvalidConfig("invalid expanded Inkling loop".into());
+            let len = end.checked_sub(start).filter(|&n| n > 0).ok_or_else(invalid)?;
+            let extra = len.checked_mul(count - 1).ok_or_else(invalid)?;
+            let physical = n_phys_layers.checked_sub(extra).ok_or_else(invalid)?;
+            if end > physical || layer_is_swa.len() != n_phys_layers {
+                return Err(invalid());
+            }
+            for pass in layer_is_swa[end..end + extra].chunks_exact(len) {
+                if pass != &layer_is_swa[start..end] {
+                    return Err(invalid());
+                }
+            }
+            layer_is_swa.drain(end..end + extra);
+            n_phys_layers = physical;
+            (start, end, count, req_usize(gguf, p, "loop.gate_rank")?)
         } else {
             (n_phys_layers, n_phys_layers, 1, 0)
         };
@@ -313,7 +333,7 @@ impl Inkling2Config {
     }
 
     pub fn has_loop(&self) -> bool {
-        self.arch == "inkling2_loop"
+        self.arch == "inkling2_loop" || self.loop_count > 1
     }
 
     /// Core layers per pass.

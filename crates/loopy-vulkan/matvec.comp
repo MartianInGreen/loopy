@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// One workgroup per row, one dispatch for all routed experts. Specialization
+// removes the other GGML formats from the inner loop at pipeline creation.
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint fmt=0;
+layout(binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(binding=1,std430) readonly buffer Input { float x[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+layout(binding=3,std430) readonly buffer Tables { float lut[]; };
+layout(push_constant) uniform Params {
+    uint cols, rows, rowBytes, xStride;
+    uint ids[16];
+};
+uint b(uint i) { return bitfieldExtract(w[i/4],int(8*(i%4)),8); }
+int sb(uint i) { return bitfieldExtract(int(w[i/4]),int(8*(i%4)),8); }
+uint u16(uint i) { return b(i) | (b(i+1)<<8); }
+float hf(uint i) { return unpackHalf2x16(u16(i)).x; }
+uint nib(uint v,uint high) { return (v>>(4*high))&15; }
+float signedVal(float v,uint s,uint j) { return ((s>>j)&1)!=0 ? -v : v; }
+
+float weight(uint base,uint col) {
+    if(fmt==0) return uintBitsToFloat(w[base/4+col]);
+    if(fmt==43) return lut[15776+b(base+col)];
+    if(fmt==1) return hf(base+2*col);
+    if(fmt==30) return uintBitsToFloat(u16(base+2*col)<<16);
+    uint p, i=col%256, g=i/32, l=i%32, t=i/16;
+    if(fmt==20) { // IQ4_NL
+        p=base+18*(col/32);
+        return hf(p)*lut[15488+nib(b(p+2+l%16),l/16)];
+    }
+    if(fmt==14) { // Q6_K
+        p=base+210*(col/256);
+        uint q=nib(b(p+(i/128)*64+i%64),(i/64)%2);
+        q|=((b(p+128+(i/128)*32+l)>>(2*(g%4)))&3)<<4;
+        return hf(p+208)*float(sb(p+192+t))*float(int(q)-32);
+    }
+    if(fmt==11) { // Q3_K
+        p=base+110*(col/256);
+        uint sc=nib(b(p+96+t%8),t/8)|(((b(p+104+t%4)>>(2*(t/4)))&3)<<4);
+        int q=int((b(p+32+32*(i/128)+l)>>(2*(g%4)))&3);
+        if(((b(p+l)>>g)&1)==0) q-=4;
+        return hf(p+108)*float(int(sc)-32)*float(q);
+    }
+    uint k=i/8, j=i%8;
+    if(fmt==17 || fmt==22) { // IQ2_XS / IQ2_S
+        p=base+(fmt==17?74u:82u)*(col/256);
+        uint idx, signs;
+        if(fmt==17) {
+            uint q=u16(p+2+2*k);
+            idx=128+8*(q&511); signs=uint(lut[q>>9]);
+        } else {
+            uint q=b(p+2+k)|(((b(p+66+g)>>(2*(k%4)))&3)<<8);
+            idx=4224+8*q; signs=b(p+34+k);
+        }
+        uint sc=nib(b(p+(fmt==17?66u:74u)+g),t%2);
+        return hf(p)*(0.5+float(sc))*0.25*signedVal(lut[idx+j],signs,j);
+    }
+    if(fmt==18) { // IQ3_XXS
+        p=base+98*(col/256);
+        uint a=p+66+4*g, bits=u16(a)|(u16(a+2)<<16);
+        uint signs=uint(lut[(bits>>(7*(k%4)))&127]);
+        float v=lut[12416+4*b(p+2+i/4)+i%4];
+        return hf(p)*(0.5+float(bits>>28))*0.5*signedVal(v,signs,j);
+    }
+    // IQ3_S
+    p=base+110*(col/256);
+    uint idx=b(p+2+i/4)|(((b(p+66+g)>>((i/4)%8))&1)<<8);
+    float v=lut[13440+4*idx+i%4];
+    return hf(p)*float(1+2*nib(b(p+106+g/2),g%2))*signedVal(v,b(p+74+k),j);
+}
+
+// Decode multiple columns per lane. Reuse scale loads across the low and
+// high nibbles, and keep the packed-weight reads contiguous within a wave.
+float dotPacked(uint base,uint offset) {
+    float acc=0;
+    if(fmt==40) { // NVFP4: four independent UE4M3 scales per block
+        for(uint i=gl_LocalInvocationIndex;i<cols/8;i+=64) {
+            uint p=base/4+9*(i/8);
+            uint bits=w[p+1+i%8];
+            uint scale=bitfieldExtract(w[p],int(8*((i/2)%4)),8);
+            uint c=offset+(i/2)*16+4*(i%2);
+            float v=0;
+            for(uint j=0;j<4;j++) {
+                v=fma(lut[15504+(bits&15)],x[c+j],v);
+                v=fma(lut[15504+((bits>>4)&15)],x[c+j+8],v);
+                bits>>=8;
+            }
+            acc=fma(lut[15520+scale],v,acc);
+        }
+    } else if(fmt==8) { // Q8_0
+        for(uint i=gl_LocalInvocationIndex;i<cols/4;i+=64) {
+            uint p=base+34*(i/8), q=p+2+4*(i%8);
+            float v=0;
+            for(uint j=0;j<4;j++) v=fma(float(sb(q+j)),x[offset+4*i+j],v);
+            acc=fma(hf(p),v,acc);
+        }
+    } else if(fmt==12 || fmt==13) { // Q4_K / Q5_K
+        for(uint i=gl_LocalInvocationIndex;i<cols/8;i+=64) {
+            uint p=base+(fmt==12?144u:176u)*(i/32), l=i%32;
+            uint hi=fmt==13?b(p+16+l):0;
+            vec2 dm=unpackHalf2x16(w[p/4]);
+            for(uint g=0;g<8;g++) {
+                uint sc, mn;
+                if(g<4) { sc=b(p+4+g)&63; mn=b(p+8+g)&63; }
+                else {
+                    sc=(b(p+8+g)&15)|((b(p+g)>>6)<<4);
+                    mn=(b(p+8+g)>>4)|((b(p+4+g)>>6)<<4);
+                }
+                uint q=nib(b(p+(fmt==12?16u:48u)+32*(g/2)+l),g%2)|(((hi>>g)&1)<<4);
+                float v=dm.x*float(sc)*float(q)-dm.y*float(mn);
+                acc=fma(v,x[offset+(i/32)*256+32*g+l],acc);
+            }
+        }
+    } else {
+        for(uint c=gl_LocalInvocationIndex;c<cols;c+=64)
+            acc=fma(weight(base,c),x[offset+c],acc);
+    }
+    return acc;
+}
+
+shared float partial[64];
+void main() {
+    uint row=gl_WorkGroupID.x+gl_WorkGroupID.z*gl_NumWorkGroups.x;
+    if(row>=rows) return;
+    uint e=gl_WorkGroupID.y;
+    uint base=(ids[e]*rows+row)*rowBytes;
+    float sum=dotPacked(base,e*xStride);
+    sum=subgroupAdd(sum);
+    if(gl_NumSubgroups>1) {
+        if(subgroupElect()) partial[gl_SubgroupID]=sum;
+        barrier();
+        if(gl_LocalInvocationIndex==0) for(uint s=1;s<gl_NumSubgroups;s++) sum+=partial[s];
+    }
+    if(gl_LocalInvocationIndex==0) y[e*rows+row]=sum;
+}
